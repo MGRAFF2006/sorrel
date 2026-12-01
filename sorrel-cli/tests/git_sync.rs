@@ -646,11 +646,282 @@ fn export_refuses_a_branch_that_a_detached_worktree_is_rebasing() {
     ] {
         let stderr = sorrel_failure(root, args);
         assert!(
-            stderr.contains("rebase of Git branch 'topic' is in progress"),
+            stderr.contains("rebase is in progress"),
             "unexpected error: {stderr}"
         );
         assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/topic"]), before);
     }
+
+    // The state directory alone refuses: nothing in it is parsed.
+    std::fs::remove_file(root.join(".git/worktrees/checkout/rebase-merge/head-name")).unwrap();
+    let stderr = sorrel_failure(root, &["git", "export", "--branch", "topic", "--json"]);
+    assert!(
+        stderr.contains("rebase is in progress"),
+        "unexpected error: {stderr}"
+    );
+    assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/topic"]), before);
+}
+
+/// Runs `git` expecting it to fail (for example a conflicting cherry-pick).
+fn git_failing(cwd: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Mirror")
+        .env("GIT_AUTHOR_EMAIL", "mirror@example.com")
+        .env("GIT_COMMITTER_NAME", "Mirror")
+        .env("GIT_COMMITTER_EMAIL", "mirror@example.com")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("spawn git");
+    assert!(!status.success(), "git {args:?} unexpectedly succeeded");
+}
+
+#[test]
+fn export_and_sync_refuse_a_branch_checked_out_unborn_in_a_linked_worktree() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let linked_temp = TempDir::new().expect("linked");
+    let linked = linked_temp.path().join("checkout");
+    imported_checkout(root);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--orphan",
+            "-b",
+            "topic",
+            linked.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+
+    for args in [
+        &["git", "export", "--branch", "topic", "--json"][..],
+        &["git", "sync", "--branch", "topic", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("'topic' is checked out in the worktree"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            git_stdout(root, &["for-each-ref", "refs/heads/topic"]).trim(),
+            "",
+            "the unborn branch stays unborn"
+        );
+        assert_eq!(git_stdout(&linked, &["status", "--porcelain"]).trim(), "");
+    }
+}
+
+#[test]
+fn export_refuses_worktree_metadata_without_a_gitdir_backlink() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let linked_temp = TempDir::new().expect("linked");
+    let linked = linked_temp.path().join("checkout");
+    imported_checkout(root);
+    git(root, &["branch", "topic"]);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().unwrap(),
+            "topic",
+        ],
+    );
+    // Git still serves the checkout without its backlink.
+    std::fs::remove_file(root.join(".git/worktrees/checkout/gitdir")).unwrap();
+    assert_eq!(
+        git_stdout(&linked, &["branch", "--show-current"]).trim(),
+        "topic"
+    );
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/topic"]);
+
+    for args in [
+        &["git", "export", "--branch", "topic", "--json"][..],
+        &["git", "sync", "--branch", "topic", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("no valid `gitdir` file"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/topic"]), before);
+        assert_eq!(git_stdout(&linked, &["status", "--porcelain"]).trim(), "");
+    }
+}
+
+#[test]
+fn export_refuses_a_git_administrative_directory_as_destination() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let linked_temp = TempDir::new().expect("linked");
+    let linked = linked_temp.path().join("checkout");
+    imported_checkout(root);
+    git(root, &["branch", "topic"]);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().unwrap(),
+            "topic",
+        ],
+    );
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["for-each-ref"]);
+
+    for dest in [".git/worktrees/checkout", ".git", ".git/refs"] {
+        let dest = root.join(dest);
+        let dest_arg = dest.to_str().unwrap();
+        for args in [
+            &["git", "export", dest_arg, "--json"][..],
+            &["git", "sync", dest_arg, "--json"][..],
+        ] {
+            let stderr = sorrel_failure(root, args);
+            assert!(
+                stderr.contains("not a Git work tree or bare repository"),
+                "unexpected error for {dest_arg}: {stderr}"
+            );
+            assert_eq!(git_stdout(root, &["for-each-ref"]), before);
+            assert_eq!(git_stdout(&linked, &["status", "--porcelain"]).trim(), "");
+        }
+    }
+}
+
+#[test]
+fn export_and_sync_refuse_a_paused_cherry_pick_sequence() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    git(root, &["switch", "--quiet", "-c", "side"]);
+    std::fs::write(root.join("a.txt"), b"side\n").unwrap();
+    git(root, &["commit", "--quiet", "-am", "side edit"]);
+    std::fs::write(root.join("d.txt"), b"dee\n").unwrap();
+    git(root, &["add", "d.txt"]);
+    git(root, &["commit", "--quiet", "-m", "side add"]);
+    git(root, &["switch", "--quiet", "master"]);
+    std::fs::write(root.join("a.txt"), b"master\n").unwrap();
+    git(root, &["commit", "--quiet", "-am", "master edit"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    // The first pick conflicts; dropping it leaves a clean index and no
+    // CHERRY_PICK_HEAD, but `git cherry-pick --continue/--abort` still acts.
+    git_failing(root, &["cherry-pick", "side~1", "side"]);
+    git(root, &["reset", "--quiet", "--merge"]);
+    assert!(root.join(".git/sequencer").is_dir());
+    assert!(!root.join(".git/CHERRY_PICK_HEAD").exists());
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--untracked-files=no"]).trim(),
+        ""
+    );
+
+    std::fs::write(root.join("b.txt"), b"bee\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/master"]);
+    for args in [
+        &["git", "export", "--json"][..],
+        &["git", "sync", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("cherry-pick or revert sequence is in progress"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            git_stdout(root, &["rev-parse", "refs/heads/master"]),
+            before
+        );
+    }
+}
+
+#[test]
+fn sync_refuses_a_locked_index_before_moving_the_branch() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    colocated_workspace(root);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/main"]);
+    let map_before = std::fs::read(root.join(".sorrel/git-map.json")).unwrap();
+    std::fs::write(root.join(".git/index.lock"), b"").unwrap();
+
+    for args in [
+        &["git", "sync", "--json"][..],
+        &["git", "export", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(stderr.contains("is locked"), "unexpected error: {stderr}");
+        assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/main"]), before);
+        assert_eq!(
+            std::fs::read(root.join(".sorrel/git-map.json")).unwrap(),
+            map_before
+        );
+    }
+
+    std::fs::remove_file(root.join(".git/index.lock")).unwrap();
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn sync_finishes_an_interrupted_index_refresh() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    colocated_workspace(root);
+    let previous = git_stdout(root, &["rev-parse", "refs/heads/main"]);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let pushed = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(pushed["status"], "pushed");
+    let record = root.join(".sorrel/git-index-refresh.json");
+    assert!(!record.exists(), "a completed refresh leaves no record");
+
+    // The state a sync leaves when the refresh fails after the branch and
+    // the map moved: the index still holds the previous tip.
+    git(root, &["read-tree", previous.trim()]);
+    std::fs::write(
+        &record,
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": "sorrel.protocol.v0",
+            "kind": "GitIndexRefresh",
+            "worktree": std::fs::canonicalize(root).unwrap(),
+            "branch": "main",
+            "previousTip": previous.trim(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        "MM a.txt"
+    );
+
+    let again = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(again["status"], "up-to-date");
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+    assert!(!record.exists());
 }
 
 #[test]

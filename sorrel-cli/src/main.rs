@@ -2202,6 +2202,7 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     // A first export into this checkout's own Git repository writes working
     // files, which would mix into a partial conflict resolution.
     refuse_during_pending_merge("exporting to Git")?;
+    git_finish_pending_refresh()?;
 
     let tip = if let Some(hex) = args.snapshot.as_deref() {
         to_io(parse_object_id_hex(hex))?
@@ -2239,8 +2240,14 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     options.branch = default_git_branch(&git_path, args.branch);
     options.snapshot_to_git = snapshot_to_git;
     let checked_out_tip = git_guard_checked_out_index(&git_path, &options.branch)?;
+    if let Some(previous_tip) = &checked_out_tip {
+        git_record_pending_refresh(&git_path, &options.branch, previous_tip)?;
+    }
 
-    let exported = to_io(git_export_with_force(&store, options, args.force))?;
+    let exported = git_export_recording_refresh(
+        git_export_with_force(&store, options, args.force),
+        checked_out_tip.is_some(),
+    )?;
     let created = exported.commits.iter().filter(|c| c.created).count();
 
     let commits_json: Vec<Value> = exported
@@ -2271,7 +2278,7 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     });
     repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
     if let Some(previous_tip) = checked_out_tip {
-        git_refresh_checked_out_index(
+        git_complete_refresh(
             &git_path,
             &exported.branch,
             &previous_tip,
@@ -2331,6 +2338,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         head,
     } = open_repo()?;
     refuse_during_pending_merge("syncing with Git")?;
+    git_finish_pending_refresh()?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
 
@@ -2561,7 +2569,11 @@ fn git_sync_push(
     options.branch = branch.to_owned();
     options.snapshot_to_git = snapshot_to_git;
     let checked_out_tip = git_guard_checked_out_index(git_path, branch)?;
-    let exported = to_io(git_export(store, options))?;
+    if let Some(previous_tip) = &checked_out_tip {
+        git_record_pending_refresh(git_path, branch, previous_tip)?;
+    }
+    let exported =
+        git_export_recording_refresh(git_export(store, options), checked_out_tip.is_some())?;
 
     let mut merged = sha_map.clone();
     for (id, sha) in &exported.snapshot_to_git {
@@ -2571,9 +2583,10 @@ fn git_sync_push(
 
     // Colocated checkouts keep the synced branch checked out; refresh the Git
     // index so `git status` stays clean after the ref moved (worktree already
-    // matches the exported content).
+    // matches the exported content). The map is already written because the
+    // ref moved; a failed refresh stays recorded for the next sync to finish.
     if let Some(previous_tip) = checked_out_tip {
-        git_refresh_checked_out_index(git_path, branch, &previous_tip, &exported.head_git_sha)?;
+        git_complete_refresh(git_path, branch, &previous_tip, &exported.head_git_sha)?;
     }
 
     let created = exported.commits.iter().filter(|c| c.created).count();
@@ -2919,11 +2932,23 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// Whether `path` exists, without following a symlink there; errors other
+/// than "not found" are reported, so a guard never skips what it cannot see.
+fn path_present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The per-worktree Git directories of the repository whose common Git
-/// directory is `common_dir`: the main one first, then every linked worktree
-/// Git knows about (each `worktrees/<id>` with a `gitdir` file, including
-/// locked and prunable ones). Reading them directly works with every Git
-/// version and identifies worktrees by Git directory, not by checkout path.
+/// directory is `common_dir`: the main one first, then every entry under
+/// `worktrees/`, locked and prunable ones included. Reading them directly
+/// works with every Git version and identifies worktrees by Git directory,
+/// not by checkout path. An entry that is not a directory or has no usable
+/// `gitdir` backlink is refused: Git may still serve a checkout from it, and
+/// export cannot tell which one.
 fn git_worktree_dirs(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs = vec![common_dir.to_path_buf()];
     let entries = match fs::read_dir(common_dir.join("worktrees")) {
@@ -2934,9 +2959,23 @@ fn git_worktree_dirs(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut linked = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if path.join("gitdir").is_file() {
-            linked.push(fs::canonicalize(path)?);
+        let backlink = if path.is_dir() {
+            read_optional(&path.join("gitdir"))?
+        } else {
+            None
+        };
+        if backlink
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(io::Error::other(format!(
+                "the Git worktree metadata {} has no valid `gitdir` file, so export cannot \
+                 tell which checkout uses it; run `git worktree repair` in that checkout, or \
+                 `git worktree prune` if it no longer exists, then export again",
+                path.display()
+            )));
         }
+        linked.push(fs::canonicalize(path)?);
     }
     linked.sort();
     dirs.extend(linked);
@@ -2944,7 +2983,7 @@ fn git_worktree_dirs(common_dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// The full ref HEAD points at in the worktree whose Git directory is
-/// `git_dir`, or `None` when it is detached.
+/// `git_dir` (also when that branch is unborn), or `None` when it is detached.
 fn git_worktree_head_ref(git_path: &Path, git_dir: &Path) -> io::Result<Option<String>> {
     let git_dir_arg = format!("--git-dir={}", git_dir.display());
     let output = git_output(git_path, &[&git_dir_arg, "symbolic-ref", "--quiet", "HEAD"])?;
@@ -2976,56 +3015,52 @@ fn describe_git_worktree(git_dir: &Path) -> String {
         Some(worktree) if git_dir.file_name() == Some(".git".as_ref()) => {
             format!("the worktree {}", worktree.display())
         }
-        _ => format!("the worktree of Git directory {}", git_dir.display()),
+        _ => format!("the Git directory {}", git_dir.display()),
     }
 }
 
-/// A Git operation recorded in the per-worktree Git directory `git_dir` that
-/// will rewrite or restore `refname` (`refs/heads/<branch>`) when it finishes
-/// or is aborted, even though that worktree is detached meanwhile: a rebase of
-/// the branch (or one updating it via `--update-refs`), or a bisect started
-/// from it.
-fn git_operation_on_branch(
-    git_dir: &Path,
-    branch: &str,
-    refname: &str,
-) -> io::Result<Option<&'static str>> {
-    for head_name in ["rebase-merge/head-name", "rebase-apply/head-name"] {
-        if read_optional(&git_dir.join(head_name))?
-            .as_deref()
-            .map(str::trim)
-            == Some(refname)
-        {
-            return Ok(Some("rebase"));
-        }
-    }
-    if let Some(update_refs) = read_optional(&git_dir.join("rebase-merge/update-refs"))? {
-        if update_refs.lines().any(|line| line.trim() == refname) {
-            return Ok(Some("rebase"));
-        }
-    }
-    if let Some(start) = read_optional(&git_dir.join("BISECT_START"))? {
-        if [branch, refname].contains(&start.trim()) {
-            return Ok(Some("bisect"));
-        }
-    }
-    Ok(None)
-}
+/// State files Git keeps in a per-worktree Git directory while an operation
+/// is in progress. When it finishes or is aborted, such an operation may
+/// rewrite or restore any branch, detached worktrees included (a rebase with
+/// `--update-refs`, `git rebase --abort`, `git bisect reset`), so their
+/// presence alone refuses an export; their contents are never parsed.
+const GIT_OPERATION_STATE: &[(&str, &str)] = &[
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase or `git am`"),
+    ("update-refs", "rebase"),
+    ("sequencer", "cherry-pick or revert sequence"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("BISECT_START", "bisect"),
+    ("BISECT_LOG", "bisect"),
+];
 
-/// The Git operation (merge, cherry-pick, revert or rebase) in progress in
-/// the worktree whose Git directory is `git_dir`, if any.
-fn git_operation_in_progress(git_dir: &Path) -> Option<&'static str> {
-    const MARKERS: &[(&str, &str)] = &[
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-    ];
-    MARKERS
-        .iter()
-        .find(|(marker, _)| git_dir.join(marker).exists())
-        .map(|(_, operation)| *operation)
+/// Refuses while the per-worktree Git directory `git_dir` records a Git
+/// operation in progress or a locked index.
+fn git_refuse_operation_state(git_dir: &Path) -> io::Result<()> {
+    for (marker, operation) in GIT_OPERATION_STATE {
+        if path_present(&git_dir.join(marker))? {
+            return Err(io::Error::other(format!(
+                "a Git {operation} is in progress in {} ({} exists), and finishing or \
+                 aborting it may rewrite or restore any branch of that repository; finish \
+                 or abort it in Git first, then export again",
+                describe_git_worktree(git_dir),
+                git_dir.join(marker).display()
+            )));
+        }
+    }
+    let lock = git_dir.join("index.lock");
+    if path_present(&lock)? {
+        return Err(io::Error::other(format!(
+            "the Git index of {} is locked ({} exists), so export could not keep it in step \
+             with the branch it moves; wait for the Git command using it to finish, or \
+             remove the lock if no Git process is running, then export again",
+            describe_git_worktree(git_dir),
+            lock.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses an index the post-move refresh cannot update faithfully: a sparse
@@ -3062,56 +3097,76 @@ fn git_refuse_unusual_index(git_path: &Path, branch: &str) -> io::Result<()> {
 
 /// Guards moving `branch` in the Git repository at `git_path`, before any
 /// ref moves. Each worktree has its own index; one that still matches the old
-/// tip would present the exported change, reversed, as staged changes, and
-/// Git operations in progress would later restore or rewrite the branch.
-/// Only the worktree at `git_path` itself is refreshed after the move (see
+/// tip would present the exported change, reversed, as staged changes, and a
+/// Git operation in progress could later restore or rewrite the branch. Only
+/// the worktree at `git_path` itself is refreshed after the move (see
 /// [`git_refresh_checked_out_index`]), so this fails closed, refusing when:
 ///
-/// - any worktree (detached ones included) is rebasing the branch or
-///   bisecting from it;
-/// - the branch is checked out in another worktree;
-/// - in the checkout at `git_path`, a Git merge, cherry-pick, revert or
-///   rebase is in progress, sparse checkout is on, an index entry is marked
-///   skip-worktree, assume-unchanged or unmerged, or the index has staged
-///   changes, intent-to-add entries included.
+/// - `git_path` is a Git administrative directory (`.git`, a directory
+///   inside it, or a linked worktree's metadata) rather than a work tree or
+///   a bare repository;
+/// - any worktree's Git directory, detached ones included, records a Git
+///   operation in progress or a locked index (see [`GIT_OPERATION_STATE`]),
+///   or a linked worktree has no usable `gitdir` backlink;
+/// - the branch is checked out in another worktree, even while unborn there;
+/// - in the checkout at `git_path`, sparse checkout is on, an index entry is
+///   marked skip-worktree, assume-unchanged or unmerged, or the index has
+///   staged changes, intent-to-add entries included.
 ///
 /// Returns the validated tip when the caller must refresh the index after the
-/// move; `None` when `git_path` is not an existing repository, the branch does
-/// not exist yet, or no worktree has it checked out.
+/// move; `None` when `git_path` is not an existing repository or no worktree
+/// has the branch checked out, or when it is checked out unborn at `git_path`
+/// itself (the first checkout in Core then aligns the index).
 fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Option<String>> {
-    if !is_git_repository_root(git_path) {
+    if !git_path.is_dir() {
         return Ok(None);
     }
-    let refname = format!("refs/heads/{branch}");
-    let tip = git_output(
-        git_path,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{refname}^{{commit}}"),
-        ],
-    )?;
-    if !tip.status.success() {
+    // Paths Core would open as an existing repository rather than initialize.
+    let looks_like_repository =
+        is_git_repository_root(git_path) || path_present(&git_path.join("commondir"))?;
+    let probe = match git_output(git_path, &["rev-parse", "--is-inside-git-dir"]) {
+        Ok(probe) => probe,
+        Err(_) if !looks_like_repository => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !probe.status.success() {
+        if looks_like_repository {
+            return Err(io::Error::other(format!(
+                "could not inspect the Git repository at {} ({})",
+                git_path.display(),
+                String::from_utf8_lossy(&probe.stderr).trim()
+            )));
+        }
         return Ok(None);
     }
-    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+    let inside_git_dir = String::from_utf8_lossy(&probe.stdout).trim() == "true";
 
+    let destination = fs::canonicalize(git_path)?;
     let own_git_dir = git_rev_parse_dir(git_path, "--absolute-git-dir")?;
     let common_dir = git_rev_parse_dir(git_path, "--git-common-dir")?;
     let common_dir_arg = format!("--git-dir={}", common_dir.display());
     let bare = git_config_bool(git_path, &[&common_dir_arg], "core.bare")?;
-
-    let mut checked_out_here = false;
-    for git_dir in git_worktree_dirs(&common_dir)? {
-        if let Some(operation) = git_operation_on_branch(&git_dir, branch, &refname)? {
+    if inside_git_dir {
+        if !(bare && destination == own_git_dir && own_git_dir == common_dir) {
             return Err(io::Error::other(format!(
-                "a {operation} of Git branch '{branch}' is in progress in {}, and finishing \
-                 or aborting it would rewrite or restore that branch; finish or abort it in \
-                 Git first, or pass --branch to update a different branch",
-                describe_git_worktree(&git_dir)
+                "{} is inside the Git directory {}, not a Git work tree or bare repository; \
+                 export to the checkout that uses it instead",
+                git_path.display(),
+                own_git_dir.display()
             )));
         }
+    } else if git_rev_parse_dir(git_path, "--show-toplevel")? != destination {
+        // A plain directory inside some other checkout: Core creates a new
+        // repository there and never moves that checkout's branches.
+        return Ok(None);
+    }
+
+    let refname = format!("refs/heads/{branch}");
+    let mut checked_out_here = false;
+    let mut found_own = false;
+    for git_dir in git_worktree_dirs(&common_dir)? {
+        git_refuse_operation_state(&git_dir)?;
+        found_own |= git_dir == own_git_dir;
         // A bare repository's HEAD names no checkout.
         if bare && git_dir == common_dir {
             continue;
@@ -3131,17 +3186,32 @@ fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Opti
             )));
         }
     }
+    if !found_own {
+        return Err(io::Error::other(format!(
+            "the Git directory {} of {} is not among the worktrees of {}, so export cannot \
+             check who has '{branch}' checked out",
+            own_git_dir.display(),
+            git_path.display(),
+            common_dir.display()
+        )));
+    }
     if !checked_out_here {
         return Ok(None);
     }
-
-    if let Some(operation) = git_operation_in_progress(&own_git_dir) {
-        return Err(io::Error::other(format!(
-            "a Git {operation} is in progress in {} on checked-out branch '{branch}'; \
-             finish or abort it in Git first, or pass --branch to update a different branch",
-            git_path.display()
-        )));
+    let tip = git_output(
+        git_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{refname}^{{commit}}"),
+        ],
+    )?;
+    if !tip.status.success() {
+        return Ok(None);
     }
+    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+
     git_refuse_unusual_index(git_path, branch)?;
     // `--ignore-submodules=none` overrides `diff.ignoreSubmodules` and
     // `.gitmodules` settings that would hide staged gitlinks;
@@ -3174,6 +3244,131 @@ fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Opti
             git_path.display()
         ))),
     }
+}
+
+/// `.sorrel/` record of a checked-out Git index that still needs refreshing
+/// after export moved its branch. It is written before the ref moves and
+/// removed once the refresh succeeds, so an export interrupted in between
+/// (the refresh failing, or the process dying) is completed by the next
+/// `git export` or `git sync` instead of leaving the Sorrel↔Git map claiming
+/// an up-to-date mirror while `git status` shows the change reversed.
+const GIT_INDEX_REFRESH_FILE: &str = "git-index-refresh.json";
+
+fn git_index_refresh_path() -> PathBuf {
+    repo::sorrel_dir().join(GIT_INDEX_REFRESH_FILE)
+}
+
+/// Records, before `branch` moves, that the index of the checkout at
+/// `git_path` matches `previous_tip` and must follow the branch.
+fn git_record_pending_refresh(git_path: &Path, branch: &str, previous_tip: &str) -> io::Result<()> {
+    repo::write_json_atomic(
+        &git_index_refresh_path(),
+        &json!({
+            "schemaVersion": PROTOCOL_VERSION,
+            "kind": "GitIndexRefresh",
+            "worktree": fs::canonicalize(git_path)?,
+            "branch": branch,
+            "previousTip": previous_tip,
+        }),
+    )
+}
+
+/// Passes on Core's export result. When it failed, the branch did not move
+/// (Core moves the ref last), so a refresh recorded for it is dropped.
+fn git_export_recording_refresh<T, E: std::fmt::Display>(
+    result: Result<T, E>,
+    recorded: bool,
+) -> io::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            if recorded {
+                match fs::remove_file(git_index_refresh_path()) {
+                    Ok(()) => {}
+                    Err(remove) if remove.kind() == io::ErrorKind::NotFound => {}
+                    Err(remove) => return Err(remove),
+                }
+            }
+            to_io(Err(error))
+        }
+    }
+}
+
+/// Moves the index at `git_path` from `previous_tip` to `new_tip` (see
+/// [`git_refresh_checked_out_index`]) and clears the pending-refresh record.
+fn git_complete_refresh(
+    git_path: &Path,
+    branch: &str,
+    previous_tip: &str,
+    new_tip: &str,
+) -> io::Result<()> {
+    git_refresh_checked_out_index(git_path, branch, previous_tip, new_tip)?;
+    fs::remove_file(git_index_refresh_path())
+}
+
+/// Completes the index refresh an earlier export or sync left pending, before
+/// this one compares anything. Nothing is left to do (and the record is
+/// cleared) when the branch never moved, is no longer checked out there, or
+/// the checkout is gone; otherwise the index moves from the recorded tip to
+/// the branch's current tip, and a failure keeps the record and stops.
+fn git_finish_pending_refresh() -> io::Result<()> {
+    let record_path = git_index_refresh_path();
+    let Some(text) = read_optional(&record_path)? else {
+        return Ok(());
+    };
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is not a valid pending Git index refresh; check `git status` in the Git \
+                 checkout Sorrel exports to, then remove that file",
+                record_path.display()
+            ),
+        )
+    };
+    let record: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    let field = |name: &str| record.get(name).and_then(Value::as_str).ok_or_else(invalid);
+    let (worktree, branch, previous_tip) = (
+        Path::new(field("worktree")?),
+        field("branch")?,
+        field("previousTip")?,
+    );
+    let refname = format!("refs/heads/{branch}");
+    // Running `git` here is required: skipping the refresh would drop it.
+    let checked_out = worktree.is_dir()
+        && is_git_repository_root(worktree)
+        && String::from_utf8_lossy(
+            &git_output(worktree, &["symbolic-ref", "--quiet", "HEAD"])?.stdout,
+        )
+        .trim_end_matches('\n')
+            == refname;
+    if checked_out {
+        let tip = git_output(
+            worktree,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{refname}^{{commit}}"),
+            ],
+        )?;
+        if tip.status.success() {
+            let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+            return git_complete_refresh(worktree, branch, previous_tip, &tip).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "an earlier Sorrel export moved Git branch '{branch}' but did not \
+                         finish refreshing the index of {}: {error}. After fixing it (for \
+                         example with `git reset`, which keeps the files), run the command \
+                         again",
+                        worktree.display()
+                    ),
+                )
+            });
+        }
+    }
+    fs::remove_file(record_path)
 }
 
 /// Refreshes the index of the worktree at `git_path` after `branch` moved

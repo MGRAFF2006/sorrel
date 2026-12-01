@@ -111,32 +111,46 @@ updates that checkout's Git index to the new commit, leaving its working tree
 and every other ref untouched, so Git does not present the previous tree as
 staged changes. Unstaged working-tree differences from the new commit still
 show in `git status`. To keep staged Git content and in-progress Git work safe,
-export checks the destination before it moves any ref and refuses to move a
-branch while:
+export checks the destination before it moves any ref and refuses:
 
-- the branch is checked out there and its index has staged changes against
-  the branch tip, including gitlinks (whatever `diff.ignoreSubmodules` says)
-  and `git add -N` intent-to-add entries; commit or unstage them in Git first;
-- the branch is checked out there and a Git merge, cherry-pick, revert or
-  rebase is in progress; finish or abort it first;
-- the branch is checked out in a sparse checkout, or its index has entries
-  marked skip-worktree, assume-unchanged or unmerged, which the index update
-  cannot keep; restore a full checkout first (`git sparse-checkout disable`);
-- the branch is checked out in a different, linked worktree (for example of a
-  bare destination), whose index export does not update; switch that worktree
-  to another branch first;
-- any worktree, even a detached one, is rebasing the branch (or updating it
-  with `git rebase --update-refs`) or bisecting from it, because finishing or
-  aborting that would rewrite or restore the branch; finish or abort it first.
+- when the destination is a Git administrative directory (`.git`, a directory
+  inside it, or a linked worktree's `.git/worktrees/<id>`) instead of a work
+  tree or bare repository; export to the checkout itself;
+- while any worktree of the repository, detached ones and ones on unrelated
+  branches included, has a Git operation in progress (rebase, `git am`,
+  merge, cherry-pick or revert, including a paused cherry-pick or revert
+  sequence, or bisect) or a locked index (`index.lock`), because finishing or
+  aborting the operation may rewrite or restore any branch and a locked index
+  cannot be updated; finish or abort it, or wait for the Git command holding
+  the lock, first. Export only checks that this state exists and does not
+  read it, so `--branch` does not avoid this refusal;
+- while a linked worktree's metadata has no usable `gitdir` backlink; run
+  `git worktree repair` in that checkout, or `git worktree prune`;
+- while the branch is checked out in a different worktree (for example of a
+  bare destination), even if it is still unborn there, because export does
+  not update that worktree's index; switch that worktree to another branch
+  first;
+- while the branch is checked out in the destination and its index has
+  staged changes against the branch tip, including gitlinks (whatever
+  `diff.ignoreSubmodules` says) and `git add -N` intent-to-add entries; commit
+  or unstage them in Git first;
+- while the branch is checked out in the destination in a sparse checkout, or
+  its index has entries marked skip-worktree, assume-unchanged or unmerged,
+  which the index update cannot keep; restore a full checkout first
+  (`git sparse-checkout disable`).
 
-Alternatively pass `--branch` to update a branch that is not checked out. The
-index update keeps anything staged while the export ran; if such an entry
-conflicts with the exported change, or the index is locked, the branch has
-already moved and export reports that the index was left unchanged: check
-`git status` and `git diff --cached` there. Do not switch branches in the
-destination while export runs: the index update only checks that the branch is
-still checked out just before it runs, so a switch at that moment can leave the
-newly checked-out branch with the exported commit's index. To inspect an
+The last three refusals do not apply to a branch that is not checked out, so
+`--branch` can update such a branch instead. The index update keeps anything
+staged while the export ran. If it fails after the branch moved (for example
+because an entry staged meanwhile conflicts with the exported change), export
+reports that the index was left unchanged and records the pending update in
+`.sorrel/git-index-refresh.json`; the next `git export` or `git sync` finishes
+it before doing anything else, and stops with the same advice until it can
+(`git reset` in the destination clears conflicting staged entries and keeps
+the files). Do not switch branches in the destination while export runs: the
+index update only checks that the branch is still checked out just before it
+runs, so a switch at that moment can leave the newly checked-out branch with
+the exported commit's index. To inspect an
 existing destination, export and sync run the `git` executable and stop if it
 is not available.
 
@@ -178,10 +192,12 @@ Notes:
   `--force` is passed.
 - When the synced branch is checked out, a push updates the Git index to the
   new commit so Git shows no staged reversal of it. A push applies the same
-  safeguards as export (see above): for example, it refuses to move a
-  checked-out branch while its index has staged changes, the checkout is
-  sparse or a Git merge, cherry-pick, revert or rebase is in progress, or while
-  another worktree has the branch checked out or is rebasing it.
+  safeguards as export (see above): for example, it refuses while any
+  worktree has a Git operation in progress or a locked index, while another
+  worktree has the branch checked out, or while the checked-out branch's index
+  has staged changes or the checkout is sparse. It also finishes an index
+  update an earlier export or sync left pending before comparing the two
+  sides.
 
 Flags:
 
