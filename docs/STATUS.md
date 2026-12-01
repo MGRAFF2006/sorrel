@@ -18,7 +18,7 @@ build of `main`.
 | Capability | `v0.1.0-alpha.2` | `main` |
 | --- | :---: | :---: |
 | Local history, lanes, stacks, three-way merge | ✓ | ✓ |
-| Git import, export, colocated sync | ✓ | ✓ first import, Hub pull and restore protect unfinished work |
+| Git import, export, colocated sync | ✓ | ✓ first import (without `--force`), Hub pull and restore protect unfinished work |
 | CLI ↔ Hub push/pull, `lane submit` review proposals | ✓ | ✓ |
 | Hub web UI | ✓ | ✓ recorded before/after review comparison, file browsing |
 | Secret references, local workflows, redacted run logs | ✓ | ✓ |
@@ -61,9 +61,9 @@ clients; it is not a security sandbox. See
 caller-supplied owner IDs, without authentication or enforcement. See
 [claim lifecycle and limitations](../sorrel-agents/README.md#claim-lifecycle).
 
-**Data safety.** First Git import and Hub pull refuse to overwrite unfinished
-work, non-fast-forward pulls are rejected, and restore checks paths and objects
-before deleting files. Regression coverage is in
+**Data safety.** First Git import without `--force` and Hub pull refuse to
+overwrite unfinished work, non-fast-forward pulls are rejected, and restore
+checks paths and objects before deleting files. Regression coverage is in
 [`git_import.rs`](../sorrel-cli/tests/git_import.rs),
 [`restore_safety.rs`](../sorrel-cli/tests/restore_safety.rs),
 [`sync.rs`](../sorrel-cli/tests/sync.rs), and

@@ -110,20 +110,26 @@ The `v0.1.0-alpha.2` release includes a Compose file for the Hub API and web
 UI. The flags below turn on development authentication with broad demo grants,
 so the example pins both ports to `127.0.0.1`: use it only on your own machine.
 Run Compose from a directory next to `sorrel-demo`, not inside it, so the
-download does not dirty the checkout.
+download does not dirty the checkout. The separate project name
+`sorrel-demo-hub` keeps this demo from reconfiguring or stopping another Sorrel
+stack on the same machine.
 
 ```sh
-mkdir ../sorrel-hub && cd ../sorrel-hub
-curl --proto '=https' --tlsv1.2 -LO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml
-
+mkdir ../sorrel-hub && cd ../sorrel-hub &&
+curl --proto '=https' --tlsv1.2 -fLO \
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml &&
 SORREL_VERSION=0.1.0-alpha.2 \
 SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_AUTH=dev \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
-docker compose -f sorrel-server.compose.yml up -d --wait
+docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
+```
 
+Continue only if that reports both containers healthy. If ports 3000 or 5180
+are already taken, stop here rather than pushing to whatever is listening.
+
+```sh
 # Back in sorrel-demo: push, then submit a lane as a review proposal
 cd ../sorrel-demo
 sorrel remote add origin http://127.0.0.1:3000
@@ -138,7 +144,7 @@ sorrel lane switch lane_main
 
 Open <http://127.0.0.1:5180> to see the project and its open review. To stop
 the stack, run
-`SORREL_VERSION=0.1.0-alpha.2 docker compose -f sorrel-server.compose.yml down`
+`SORREL_VERSION=0.1.0-alpha.2 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
 in `../sorrel-hub`. For anything beyond a local demo, read the
 [deployment guide](docs/GETTING_STARTED.md#host-a-release-server).
 
@@ -192,7 +198,7 @@ save unfinished edits, ignored files, or remote state. Details:
 | --- | :---: | :---: |
 | Local history: init, status, diff, change, log | ✓ | ✓ |
 | Lanes, stacks, three-way merge with explicit conflicts | ✓ | ✓ |
-| Git import, export, and colocated sync | ✓ | ✓ first import protects unfinished work |
+| Git import, export, and colocated sync | ✓ | ✓ first import without `--force` protects unfinished work |
 | Push/pull to a Hub; submit a lane for review | ✓ | ✓ |
 | Hub web UI with projects and review proposals | ✓ | ✓ with recorded before/after comparison |
 | Secret references (SecretSpec), local workflows, redacted run logs | ✓ | ✓ |
