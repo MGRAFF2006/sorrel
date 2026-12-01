@@ -48,6 +48,7 @@ export function createApp(options = {}) {
       authMode: authAdapter.mode,
       browserLogin: Boolean(browserAuth),
       cliLogin: deviceFlow ? 'device' : 'none',
+      cliTokenTtlDays: Math.round(cliTokens.ttlMs / (24 * 60 * 60 * 1000)),
       env: options.env,
       objectStorage: store.sync instanceof FsRepoSyncStore ? 'fs' : 'memory',
       convexEnabled: convexMirror.enabled === true,
@@ -171,12 +172,14 @@ export function createApp(options = {}) {
         };
 
         if (isCliAuthPath(url.pathname)) {
-          return await serialize(async () => {
+          // Anonymous device-login routes read their bodies before queueing.
+          const queued = work => serialize(async () => {
             assertWiring();
             datasetLease?.assert();
             assertSessionLive();
-            return await handleCliAuthRoute(request, response, { url, session, cliTokens, deviceFlow });
+            return await work();
           });
+          return await handleCliAuthRoute(request, response, { url, session, cliTokens, deviceFlow, serialize: queued });
         }
 
         if (!session) {

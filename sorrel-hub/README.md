@@ -204,7 +204,8 @@ request waits in the Hub writer queue is rejected when that request starts.
 
 When browser sign-in is configured, `GET /capabilities` and `GET /session`
 advertise `auth.cliLogin: "device"` (otherwise `"none"`, and these routes return
-`404 cli_login_unavailable`). The flow follows RFC 8628 with JSON bodies:
+`404 cli_login_unavailable`); `GET /capabilities` then also reports
+`auth.cliTokenTtlDays`, the lifetime of issued tokens. The flow follows RFC 8628 with JSON bodies:
 
 1. `POST /auth/cli/device` with an optional `{ "label": "work laptop" }` returns
    `device_code`, `user_code` (`XXXX-XXXX`), `verification_uri`

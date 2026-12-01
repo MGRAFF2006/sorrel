@@ -17,7 +17,7 @@ function installHub(options: { signedIn: boolean; tokens?: unknown[]; approve?: 
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     calls.push({ url, method, body });
     const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
-    if (url === '/api/capabilities') return json({ data: { deploy: 'saas', auth: { mode: 'workos', browserLogin: true, cliLogin: 'device' }, modules: { core: true }, convex: { enabled: false } } });
+    if (url === '/api/capabilities') return json({ data: { deploy: 'saas', auth: { mode: 'workos', browserLogin: true, cliLogin: 'device', cliTokenTtlDays: 7 }, modules: { core: true }, convex: { enabled: false } } });
     if (url === '/api/session') return json({ data: { auth: { mode: 'workos', cliLogin: 'device' }, session: options.signedIn ? { principal } : null } });
     if (url === '/api/auth/cli/approve') return options.approve?.(body) ?? json({ data: { status: body.decision === 'approve' ? 'approved' : 'denied', label: 'work laptop' } });
     if (url === '/api/auth/cli/tokens') return json({ data: tokens });
@@ -53,6 +53,7 @@ test('approving sends only the code and decision and confirms the result', async
   render(() => <HubApp platform={createWebPlatform()} />);
   expect(await screen.findByRole('heading', { name: 'Approve CLI sign-in' })).toBeInTheDocument();
   expect(screen.getByText(/workos:user_fixture/)).toBeInTheDocument();
+  expect(screen.getByText(/for 7 days/)).toBeInTheDocument();
   const input = screen.getByLabelText('Code from your terminal') as HTMLInputElement;
   expect(input.value).toBe('BCDF-GHJK');
   fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
@@ -92,4 +93,30 @@ test('profile lists CLI tokens and revokes an active one', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Revoke work laptop' }));
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Revoke work laptop' })).not.toBeInTheDocument());
   expect(calls.some(call => call.method === 'DELETE' && call.url === '/api/auth/cli/tokens/abc123')).toBe(true);
+});
+
+test('the code field always shows the code that would be sent', async () => {
+  const calls = installHub({ signedIn: true });
+  window.history.pushState({}, '', '/cli/activate?code=BCDF-GHJK');
+  render(() => <HubApp platform={createWebPlatform()} />);
+  const input = await screen.findByLabelText('Code from your terminal') as HTMLInputElement;
+  // An extra character leaves the normalized code unchanged; the field must not keep showing it.
+  fireEvent.input(input, { target: { value: 'BCDF-GHJKX' } });
+  expect(input.value).toBe('BCDF-GHJK');
+  fireEvent.input(input, { target: { value: 'bcdf-ghjm' } });
+  expect(input.value).toBe('BCDF-GHJM');
+  fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+  await screen.findByText(/Approved/);
+  expect(calls.filter(call => call.url === '/api/auth/cli/approve').map(call => call.body))
+    .toEqual([{ user_code: input.value, decision: 'approve' }]);
+});
+
+test('pressing Enter in a prefilled code field does not approve it', async () => {
+  const calls = installHub({ signedIn: true });
+  window.history.pushState({}, '', '/cli/activate?code=BCDF-GHJK');
+  render(() => <HubApp platform={createWebPlatform()} />);
+  const input = await screen.findByLabelText('Code from your terminal');
+  fireEvent.submit(input.closest('form')!);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(calls.some(call => call.url === '/api/auth/cli/approve')).toBe(false);
 });

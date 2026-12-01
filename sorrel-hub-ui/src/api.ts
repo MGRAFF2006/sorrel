@@ -19,6 +19,8 @@ export type HubCapabilities = {
     browserLogin?: boolean;
     /** `device` when `sorrel login` can be approved in this browser. */
     cliLogin?: 'device' | 'none';
+    /** Lifetime in days of tokens issued by `sorrel login`. */
+    cliTokenTtlDays?: number;
   };
   convex: {
     enabled: boolean;
