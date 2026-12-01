@@ -94,7 +94,7 @@ then run `sorrel lane create --name agent/docs` and `sorrel lane list`, set
 `LANE=<id>`, and continue from `sorrel lane switch "$LANE"`.
 
 ```sh
-mkdir sorrel-demo && cd sorrel-demo &&
+mkdir sorrel-demo && cd ./sorrel-demo &&
 sorrel init &&
 echo "hello" > notes.txt &&
 sorrel change create -m "Add notes" &&
