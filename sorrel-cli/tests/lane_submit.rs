@@ -113,6 +113,145 @@ fn lane_submit_authenticates_discovery_creation_sync_and_collaboration() {
     run_lane_submit(true);
 }
 
+/// A FIFO in place of the active lane's record must not block the default
+/// title lookup (the workspace lock is held); the title falls back to the id.
+#[cfg(unix)]
+#[test]
+fn lane_submit_title_falls_back_to_lane_id_when_record_is_a_fifo() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    sorrel(path, false).arg("init").assert().success();
+    std::fs::write(path.join("README.md"), b"main\n").unwrap();
+    sorrel(path, false)
+        .args(["change", "create", "-m", "main"])
+        .assert()
+        .success();
+    let status: Value = serde_json::from_slice(
+        &sorrel(path, false)
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let repo_id = status["repoId"].as_str().unwrap();
+    sorrel(path, false)
+        .args(["remote", "add", "origin", hub.url(), "--repo-id", repo_id])
+        .assert()
+        .success();
+
+    let record = path.join(".sorrel/lanes/lane_main.json");
+    std::fs::remove_file(&record).unwrap();
+    let made = Command::new("mkfifo").arg(&record).status().unwrap();
+    assert!(made.success());
+
+    let output = sorrel(path, false)
+        .args(["lane", "submit", "--json"])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "lane submit failed or timed out: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let submit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(submit["status"], "submitted");
+    assert_eq!(submit["proposal"]["title"], "Submit lane_main");
+}
+
+/// A legacy alpha `HEAD` may hold a noncanonical lane selector whose
+/// sanitized filename matches another lane's record (`lane+main` sanitizes to
+/// `lane_main`). The default title must not borrow that record's name.
+#[test]
+fn lane_submit_title_ignores_record_for_noncanonical_head_lane() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    init_with_remote(path, hub.url());
+
+    let head_path = path.join(".sorrel/HEAD");
+    let mut head: Value = serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
+    head["lane"] = Value::from("lane+main");
+    std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
+
+    let submit = submit_json(path);
+    assert_eq!(submit["proposal"]["sourceLane"], "lane+main");
+    assert_eq!(submit["proposal"]["title"], "Submit lane+main");
+}
+
+/// A registry file whose record belongs to another lane must not supply the
+/// default title: the record's id has to match the submitted lane id.
+#[test]
+fn lane_submit_title_ignores_record_with_mismatched_id() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    init_with_remote(path, hub.url());
+    let feature: Value = serde_json::from_slice(
+        &sorrel(path, false)
+            .args(["lane", "create", "--name", "feature", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let feature_id = feature["object"]["id"].as_str().unwrap();
+    let lanes = path.join(".sorrel/lanes");
+    std::fs::copy(
+        lanes.join(format!("{feature_id}.json")),
+        lanes.join("lane_main.json"),
+    )
+    .unwrap();
+
+    let submit = submit_json(path);
+    assert_eq!(submit["proposal"]["sourceLane"], "lane_main");
+    assert_eq!(submit["proposal"]["title"], "Submit lane_main");
+}
+
+/// Initializes a repository with one change on `lane_main` and adds `hub` as
+/// its `origin` remote.
+fn init_with_remote(path: &Path, hub_url: &str) {
+    sorrel(path, false).arg("init").assert().success();
+    std::fs::write(path.join("README.md"), b"main\n").unwrap();
+    sorrel(path, false)
+        .args(["change", "create", "-m", "main"])
+        .assert()
+        .success();
+    let status: Value = serde_json::from_slice(
+        &sorrel(path, false)
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let repo_id = status["repoId"].as_str().unwrap();
+    sorrel(path, false)
+        .args(["remote", "add", "origin", hub_url, "--repo-id", repo_id])
+        .assert()
+        .success();
+}
+
+/// Runs `lane submit --json`, asserting success, and returns its output.
+fn submit_json(path: &Path) -> Value {
+    let output = sorrel(path, false)
+        .args(["lane", "submit", "--json"])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "lane submit failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let submit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(submit["status"], "submitted");
+    submit
+}
+
 fn sorrel(path: &Path, authenticated: bool) -> AssertCommand {
     let mut command = AssertCommand::cargo_bin("sorrel").unwrap();
     command.current_dir(path).env_remove("SORREL_HUB_TOKEN");
@@ -202,6 +341,8 @@ fn run_lane_submit(authenticated: bool) {
         .unwrap()
         .starts_with("prop_"));
     assert_eq!(submit["proposal"]["status"], "open");
+    // The default title names the lane, not its 64-character id.
+    assert_eq!(submit["proposal"]["title"], "Submit feature");
     assert_eq!(submit["proposal"]["syncRepoId"], repo_id);
     assert!(submit["uploaded"].as_u64().unwrap() > 0);
     assert!(submit["proposal"]["targetSnapshot"].is_string());

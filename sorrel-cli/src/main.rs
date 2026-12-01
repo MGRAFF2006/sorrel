@@ -187,7 +187,7 @@ enum CheckpointCommand {
 
 #[derive(Debug, Args)]
 struct MergeArgs {
-    /// Lane id to merge into the active lane.
+    /// Lane name or id to merge into the active lane (from `sorrel lane list`).
     lane_id: Option<String>,
 
     /// Abort an in-progress conflicted merge and restore the pre-merge tree.
@@ -350,14 +350,14 @@ enum LaneCommand {
 
 #[derive(Debug, Args)]
 struct LaneCreateArgs {
-    /// Name for the new Lane.
-    #[arg(long, default_value = "agent/mock-lane")]
+    /// Name for the new Lane (for example `feature/login` or `agent/docs`).
+    #[arg(long)]
     name: String,
 }
 
 #[derive(Debug, Args)]
 struct LaneSwitchArgs {
-    /// Lane id to activate (from `sorrel lane list`).
+    /// Lane name or id to activate (from `sorrel lane list`).
     lane_id: String,
 }
 
@@ -375,7 +375,7 @@ struct LaneSubmitArgs {
     #[arg(long, default_value = "org_local")]
     organization_id: String,
 
-    /// Proposal title (defaults to "Submit <lane>").
+    /// Proposal title (defaults to "Submit <lane name>").
     #[arg(long)]
     title: Option<String>,
 
@@ -1915,12 +1915,14 @@ fn lane_list_output() -> io::Result<CommandOutput> {
     })
 }
 
-fn lane_switch_output(args: LaneSwitchArgs) -> io::Result<CommandOutput> {
+fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
         store,
     } = open_repo()?;
+    let selector = std::mem::take(&mut args.lane_id);
+    args.lane_id = repo::resolve_lane(&selector)?;
     workspace::check_head_lane(&args.lane_id)?;
     refuse_during_pending_merge("switching lanes")?;
     repo::ensure_heads_migrated()?;
@@ -1974,10 +1976,20 @@ fn lane_switch_output(args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         }),
         human: format!(
             "Switched to lane {} at {}",
-            args.lane_id,
+            lane_label(&selector, &args.lane_id),
             &target_snapshot_hex[..target_snapshot_hex.len().min(12)]
         ),
     })
+}
+
+/// Human label for a lane the user selected: the id alone when they typed it,
+/// otherwise the typed name followed by the resolved id.
+fn lane_label(selector: &str, lane_id: &str) -> String {
+    if selector == lane_id {
+        lane_id.to_owned()
+    } else {
+        format!("{selector} ({lane_id})")
+    }
 }
 
 fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
@@ -2018,7 +2030,7 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
 
     let title = args
         .title
-        .unwrap_or_else(|| format!("Submit {source_lane}"));
+        .unwrap_or_else(|| format!("Submit {}", repo::lane_display_name(&source_lane)));
     let result = hub::lane_submit_with_target_snapshot(
         &remote,
         &project_id,
@@ -3348,7 +3360,7 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
+fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
@@ -3362,12 +3374,8 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
         ));
     }
 
-    if !repo::lane_exists(lane_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("lane `{lane_id}` does not exist"),
-        ));
-    }
+    let lane_id = repo::resolve_lane(selector)?;
+    let lane_id = lane_id.as_str();
 
     if lane_id == head.lane {
         return Err(io::Error::other(format!(
@@ -3434,8 +3442,9 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
                 "change": Value::Null,
             }),
             human: format!(
-                "Fast-forwarded to {} (merged {lane_id})",
-                &theirs_hex[..theirs_hex.len().min(12)]
+                "Fast-forwarded to {} (merged {})",
+                &theirs_hex[..theirs_hex.len().min(12)],
+                lane_label(selector, lane_id)
             ),
         });
     }
@@ -3522,7 +3531,10 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
                 "diff": changes,
             },
         }),
-        human: format!("Merged {lane_id} ({change_id}; {total} path(s))"),
+        human: format!(
+            "Merged {} ({change_id}; {total} path(s))",
+            lane_label(selector, lane_id)
+        ),
     })
 }
 
