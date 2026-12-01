@@ -1970,15 +1970,25 @@ fn load_head_raw() -> io::Result<Option<Head>> {
 /// Resolves a user-supplied lane selector to a lane id.
 ///
 /// An exact lane id resolves through that lane's own registry record, so other
-/// lanes' records never affect id-based commands. Any other selector must be
-/// the name of exactly one registered lane. Name resolution reads every lane
-/// record and fails, naming the record, when one cannot be read: skipping it
-/// could resolve a name to the wrong lane.
+/// lanes' records never affect id-based commands. The selector counts as an id
+/// only when it equals, byte for byte, the id stored in the record found under
+/// its filename: on a case-insensitive volume `LANE_MAIN.json` opens
+/// `lane_main.json`, and a lane named `LANE_MAIN` must not resolve to the
+/// default lane. Any other selector must be the name of exactly one registered
+/// lane. Name resolution reads every lane record and fails, naming the record,
+/// when one cannot be read or a matching record has no id: skipping it could
+/// resolve a name to the wrong lane.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
-    if valid_component(selector) && lane_exists(selector) {
-        return Ok(selector.to_owned());
-    }
     let dir = registry_dir(LANES_DIR);
+    if valid_component(selector) {
+        let stored_id = fs::read(dir.join(format!("{selector}.json")))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned));
+        if stored_id.as_deref() == Some(selector) {
+            return Ok(selector.to_owned());
+        }
+    }
     let mut files: Vec<PathBuf> = if dir.is_dir() {
         fs::read_dir(&dir)?
             .filter_map(Result::ok)
@@ -2003,8 +2013,17 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
                 )
             })?;
         if entry.get("name").and_then(Value::as_str) == Some(selector) {
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                named.push(id.to_owned());
+            match entry.get("id").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() => named.push(id.to_owned()),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "cannot resolve lane name `{selector}`: lane record {} has no lane id; pass the lane id instead",
+                            file.display()
+                        ),
+                    ));
+                }
             }
         }
     }

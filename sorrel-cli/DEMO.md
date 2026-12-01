@@ -11,6 +11,10 @@ Download the installer for your release and platform from
 Node.js toolchain is required. Contributors can instead build from source with
 `cargo build -p sorrel-cli` from the monorepo root.
 
+Selecting lanes by name (`lane switch agent/feature`, `merge agent/feature` in
+sections 6–7) needs a build newer than `v0.1.0-alpha.2`, which accepts only
+lane ids; until a later release ships, build from source as above.
+
 ## 1. Initialize a repository
 
 ```bash
