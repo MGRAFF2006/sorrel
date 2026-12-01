@@ -659,16 +659,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                     command: GitCommand::Import(_)
                 }
         );
-    // A Git import that has to create the workspace must not leave a
-    // half-initialized `.sorrel` behind when the import itself fails.
-    let import_bootstraps_workspace = !root.exists()
-        && matches!(
-            &command,
-            Commands::Git {
-                command: GitCommand::Import(_)
-            }
-        );
-    let workspace_lock = if matches!(&command, Commands::Workflow { .. })
+    let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
@@ -677,7 +668,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
-    let result = match command {
+    match command {
         Commands::Workspace { command } => {
             let json = match command {
                 WorkspaceCommand::Enable { apply } => workspace::enable(apply)?,
@@ -748,22 +739,6 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             GitCommand::Export(args) => git_export_output(args),
             GitCommand::Sync(args) => git_sync_output(args),
         },
-    };
-    drop(workspace_lock);
-    match result {
-        Err(error) if import_bootstraps_workspace && root.exists() => {
-            Err(match fs::remove_dir_all(&root) {
-                Ok(()) => error,
-                Err(cleanup) => io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error} (could not remove the partially created {}: {cleanup})",
-                        root.display()
-                    ),
-                ),
-            })
-        }
-        result => result,
     }
 }
 
@@ -1995,6 +1970,61 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
 }
 
 fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
+    // `execute` holds the workspace lock, so no other writer is inside the
+    // metadata directory. Only a directory that holds nothing but that lock is
+    // ours to discard: anything else, including a workspace another command
+    // initialized before this one took the lock, is kept.
+    let root = workspace::common_dir();
+    let owns_bootstrap = !repo::is_initialized() && holds_only_write_lock(&root)?;
+    let mut checkout_touched = false;
+    match git_import_into_workspace(args, &mut checkout_touched) {
+        // Once the checkout may have changed, the workspace and its recovery
+        // state describe those files; keep them and let the error stand.
+        Err(error) if owns_bootstrap && !checkout_touched => {
+            Err(discard_bootstrapped_workspace(&root, error))
+        }
+        result => result,
+    }
+}
+
+fn holds_only_write_lock(root: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        if entry?.file_name() != "write.lock" {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Move the workspace aside while still holding its lock, so a later command
+/// can only ever see no workspace or a fresh one, then delete the moved copy.
+fn discard_bootstrapped_workspace(root: &Path, error: io::Error) -> io::Error {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let mut name = root.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".failed-import-{}-{stamp}", std::process::id()));
+    let parked = root.with_file_name(name);
+    let problem = match fs::rename(root, &parked) {
+        Ok(()) => match fs::remove_dir_all(&parked) {
+            Ok(()) => return error,
+            Err(cleanup) => format!(
+                "the partially created workspace was moved to {} but could not be deleted: {cleanup}",
+                parked.display()
+            ),
+        },
+        Err(cleanup) => format!(
+            "could not remove the partially created {}: {cleanup}",
+            root.display()
+        ),
+    };
+    io::Error::new(error.kind(), format!("{error} ({problem})"))
+}
+
+fn git_import_into_workspace(
+    args: GitImportArgs,
+    checkout_touched: &mut bool,
+) -> io::Result<CommandOutput> {
     let git_path = if args.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -2082,7 +2112,12 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         "git import",
         None,
     )?;
-    restore_worktree_to_snapshot(&store, &previous, &imported.head_snapshot)?;
+    restore_worktree_to_snapshot_tracked(
+        &store,
+        &previous,
+        &imported.head_snapshot,
+        checkout_touched,
+    )?;
 
     for commit in &imported.commits {
         repo::append_changes_index(&repo::ChangesIndexEntry {
@@ -3304,6 +3339,17 @@ fn restore_worktree_to_snapshot(
     current: &ObjectId,
     target: &ObjectId,
 ) -> io::Result<()> {
+    restore_worktree_to_snapshot_tracked(store, current, target, &mut false)
+}
+
+/// Restore the checkout; `touched` becomes true before the first file changes,
+/// so callers can tell a validation refusal from a partial restore.
+fn restore_worktree_to_snapshot_tracked(
+    store: &FileObjectStore,
+    current: &ObjectId,
+    target: &ObjectId,
+    touched: &mut bool,
+) -> io::Result<()> {
     if let Some(layout) = workspace::current() {
         workspace::validate_snapshot_secrets(layout, store, target)?;
     }
@@ -3402,6 +3448,7 @@ fn restore_worktree_to_snapshot(
         }
     }
 
+    *touched = true;
     for path in current_files.keys() {
         if !target_files.contains_key(path) {
             match fs::remove_file(path) {

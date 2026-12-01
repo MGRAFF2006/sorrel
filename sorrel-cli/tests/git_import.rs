@@ -179,6 +179,109 @@ fn failed_import_keeps_a_workspace_it_did_not_create() {
     assert!(root.join(".sorrel/manifest.json").is_file());
 }
 
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn import_fails(cwd: &Path, args: &[&str]) {
+    Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(cwd)
+        .args(args)
+        .assert()
+        .failure();
+}
+
+#[test]
+fn failed_import_removes_only_metadata_that_holds_nothing_but_the_lock() {
+    // Uninitialized metadata with other content is not this import's to remove.
+    let foreign = TempDir::new().unwrap();
+    std::fs::create_dir(foreign.path().join(".sorrel")).unwrap();
+    std::fs::write(foreign.path().join(".sorrel/notes.txt"), b"keep\n").unwrap();
+    import_fails(foreign.path(), &["git", "import"]);
+    assert_eq!(
+        std::fs::read(foreign.path().join(".sorrel/notes.txt")).unwrap(),
+        b"keep\n"
+    );
+
+    // A directory holding only a stale lock file carries no state.
+    let stale = TempDir::new().unwrap();
+    std::fs::create_dir(stale.path().join(".sorrel")).unwrap();
+    std::fs::write(stale.path().join(".sorrel/write.lock"), b"").unwrap();
+    import_fails(stale.path(), &["git", "import"]);
+    assert!(entries(stale.path()).is_empty());
+}
+
+#[test]
+fn first_import_refused_before_restore_removes_workspace_and_can_retry() {
+    let source = make_git_repo();
+    let destination = TempDir::new().unwrap();
+    let root = destination.path();
+    let source_arg = source.path().to_str().unwrap();
+    std::fs::write(root.join("readme.txt"), b"mine\n").unwrap();
+
+    // Restore refuses to overwrite the untracked file before changing anything.
+    import_fails(root, &["git", "import", source_arg]);
+    assert_eq!(entries(root), ["readme.txt"]);
+    assert_eq!(std::fs::read(root.join("readme.txt")).unwrap(), b"mine\n");
+
+    std::fs::remove_file(root.join("readme.txt")).unwrap();
+    let imported = command_json(root, &["git", "import", source_arg, "--json"]);
+    assert_eq!(imported["createdWorkspace"], true);
+    assert_eq!(imported["importedCommits"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn first_import_keeps_workspace_once_restore_changed_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = make_git_repo();
+    std::fs::create_dir(source.path().join("zlocked")).unwrap();
+    std::fs::write(source.path().join("zlocked/inner.txt"), b"inner\n").unwrap();
+    git(source.path(), &["add", "zlocked/inner.txt"]);
+    git(source.path(), &["commit", "-m", "add locked file"]);
+    let source_arg = source.path().to_str().unwrap();
+
+    let destination = TempDir::new().unwrap();
+    let root = destination.path();
+    let locked = root.join("zlocked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), b"").is_ok() {
+        eprintln!("skipping: directory permissions are not enforced for this user");
+        return;
+    }
+
+    // Restore writes readme.txt and note.txt, then cannot write zlocked/inner.txt.
+    import_fails(root, &["git", "import", source_arg]);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        std::fs::read(root.join("readme.txt")).unwrap(),
+        b"hello world\n"
+    );
+    // The workspace that describes those restored files stays for recovery.
+    assert!(root.join(".sorrel/manifest.json").is_file());
+    assert!(!root.join(".sorrel/git-map.json").exists());
+
+    // Restored files are untracked against the still-empty HEAD, so restore
+    // refuses to overwrite them until they are moved aside.
+    import_fails(root, &["git", "import", source_arg, "--force"]);
+    std::fs::remove_file(root.join("readme.txt")).unwrap();
+    std::fs::remove_file(root.join("note.txt")).unwrap();
+    let imported = command_json(root, &["git", "import", source_arg, "--force", "--json"]);
+    assert_eq!(imported["createdWorkspace"], false);
+    assert_eq!(
+        std::fs::read(root.join("zlocked/inner.txt")).unwrap(),
+        b"inner\n"
+    );
+}
+
 #[test]
 fn first_import_requires_explicit_force_to_discard_work() {
     let git_dir = make_git_repo();

@@ -145,9 +145,13 @@ git -C ./out.git log --oneline
 
 - Symlinks and submodule gitlinks are rejected on import
 - A failed import that had to create the workspace (for example outside a Git
-  repository, with an unknown `--ref`, or with uncommitted Git edits) removes
-  that new `.sorrel/` again, so a corrected retry starts fresh. An existing
-  workspace is never removed.
+  repository, with an unknown `--ref`, an unsupported entry, uncommitted Git
+  edits, or files that restore would overwrite) removes that new `.sorrel/`
+  again, so a corrected retry starts fresh. This applies only while the
+  checkout is still untouched. If restoring files has begun, the workspace and
+  any recovery state are kept and the error stands; restored files are then
+  untracked, so move them aside before retrying with `git import --force`. An
+  existing workspace is never removed.
 - Merge commits are imported/exported; Change base uses the first parent on import
 - Mapping under `.sorrel/git-map.json` links Git SHAs ↔ Sorrel snapshot ids
 - Export keeps one flat current mapping rather than embedding earlier map files.
