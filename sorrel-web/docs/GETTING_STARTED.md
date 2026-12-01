@@ -149,11 +149,16 @@ are not available yet.
 ## Record your first change
 
 Lane commands take the lane id, not the name. The example reads it with
-[`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name feature`,
-then `sorrel lane list`, and set `LANE=<id>` yourself. The block is one `&&`
-chain: if any step fails (for example because `/tmp/sorrel-demo` already
-exists), nothing after it runs, so nothing is written or recorded in the wrong
-place.
+[`jq`](https://jqlang.org/). The block is one `&&` chain: if any step fails (for
+example because `/tmp/sorrel-demo` already exists), nothing after it runs, so
+nothing is written or recorded in the wrong place. If the block stops, fix the
+cause and start again from the top rather than running the remaining lines by
+hand.
+
+Without `jq`, run the lines up to `sorrel log`, check that `pwd` prints
+`/tmp/sorrel-demo`, then run `sorrel lane create --name feature`, set
+`LANE=<id>` from its output or `sorrel lane list`, and continue from
+`sorrel lane switch "$LANE"`.
 
 ```sh
 mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo &&

@@ -84,11 +84,14 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/
 **2. Record work and hand a task to an agent lane**
 
 Lane commands take the lane id. These examples read it with
-[`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name <name>`,
-then `sorrel lane list`, and set `LANE=<id>` yourself before continuing. The
-block is one `&&` chain: if any step fails (for example because `sorrel-demo`
-already exists), nothing after it runs, so nothing is written or recorded in
-the wrong place.
+[`jq`](https://jqlang.org/). The block is one `&&` chain: if any step fails (for
+example because `sorrel-demo` already exists), nothing after it runs, so nothing
+is written or recorded in the wrong place. If the block stops, fix the cause and
+start again from the top rather than running the remaining lines by hand.
+
+Without `jq`, run the first four lines, check that `pwd` ends in `sorrel-demo`,
+then run `sorrel lane create --name agent/docs` and `sorrel lane list`, set
+`LANE=<id>`, and continue from `sorrel lane switch "$LANE"`.
 
 ```sh
 mkdir sorrel-demo && cd sorrel-demo &&
