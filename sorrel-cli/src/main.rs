@@ -981,7 +981,12 @@ fn status_output() -> io::Result<CommandOutput> {
     // `.sorrel/`) and diff it against HEAD.
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
     let merge_in_progress = repo::merge_in_progress();
-    let conflicts = if merge_in_progress {
+    // A damaged MERGE_STATE (directory, symlink) still blocks writers as a
+    // pending merge, but has no conflicts to count. Report it instead of
+    // failing, so status keeps describing the working tree.
+    let merge_state_error =
+        (merge_in_progress && !merge_state_is_regular_file()).then_some(MERGE_STATE_NOT_REGULAR);
+    let conflicts = if merge_in_progress && merge_state_error.is_none() {
         let merge_result = repo::load_merge_state()?
             .ok_or_else(|| io::Error::other("MERGE_STATE has no merge result id"))?;
         let merge_result_id = merge_result
@@ -994,7 +999,7 @@ fn status_output() -> io::Result<CommandOutput> {
         0
     };
 
-    let (worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
+    let (mut worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
         head_snapshot_id(head)
             .transpose()
             .map(|id| id.map(|id| (head, id)))
@@ -1039,7 +1044,10 @@ fn status_output() -> io::Result<CommandOutput> {
     } else {
         format!("Sorrel repository {repo_id} on lane {lane}: clean")
     };
-    if merge_in_progress {
+    if let Some(error) = merge_state_error {
+        worktree_json["mergeStateError"] = json!(error);
+        human.push_str(&format!("; {error}"));
+    } else if merge_in_progress {
         human.push_str(&format!(
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
@@ -2841,9 +2849,16 @@ fn require_regular_merge_state() -> io::Result<()> {
     if fs::symlink_metadata(repo::merge_state_path())?.is_file() {
         return Ok(());
     }
-    Err(io::Error::other(
-        "`.sorrel/MERGE_STATE` is not a regular file; inspect and remove it manually. The working tree was left unchanged",
-    ))
+    Err(io::Error::other(format!(
+        "{MERGE_STATE_NOT_REGULAR}. The working tree was left unchanged"
+    )))
+}
+
+const MERGE_STATE_NOT_REGULAR: &str =
+    "`.sorrel/MERGE_STATE` is not a regular file; inspect and remove it manually";
+
+fn merge_state_is_regular_file() -> bool {
+    fs::symlink_metadata(repo::merge_state_path()).is_ok_and(|meta| meta.is_file())
 }
 
 fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {

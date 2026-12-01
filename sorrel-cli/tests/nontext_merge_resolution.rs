@@ -284,6 +284,14 @@ fn any_merge_state_entry_blocks_head_writes() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("a merge is in progress"));
     assert_eq!(fs::read(repo.path().join(".sorrel/HEAD")).unwrap(), head);
+    // Status still reports the working tree and names the damaged state.
+    let status = command(repo.path(), &["status"]);
+    assert_eq!(status["worktree"]["mergeInProgress"], true);
+    assert_eq!(status["worktree"]["changes"]["added"][0], "a.txt");
+    assert!(status["worktree"]["mergeStateError"]
+        .as_str()
+        .unwrap()
+        .contains("not a regular file"));
     // Neither merge exit may act on it: the untracked file must survive.
     for args in [&["merge", "--abort"][..], &["merge", "--continue"][..]] {
         let output = run(repo.path(), args);
@@ -293,6 +301,16 @@ fn any_merge_state_entry_blocks_head_writes() {
             "{args:?}"
         );
         assert_eq!(fs::read(repo.path().join("a.txt")).unwrap(), b"a\n");
+    }
+
+    // A dangling symlink is reported the same way.
+    #[cfg(unix)]
+    {
+        fs::remove_dir(repo.path().join(".sorrel/MERGE_STATE")).unwrap();
+        std::os::unix::fs::symlink("missing", repo.path().join(".sorrel/MERGE_STATE")).unwrap();
+        let status = command(repo.path(), &["status"]);
+        assert_eq!(status["worktree"]["mergeInProgress"], true);
+        assert!(status["worktree"]["mergeStateError"].is_string());
     }
 
     // A leftover MERGE_STATE without a workspace manifest: neither `init` nor
