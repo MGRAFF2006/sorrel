@@ -1331,8 +1331,72 @@ fn merge_abort_keeps_and_reports_incoming_paths_for_records_without_tentative_sn
 }
 
 #[test]
+fn merge_abort_refuses_to_overwrite_a_recreated_file_for_records_without_tentative_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("a.txt"), b"base\n").unwrap();
+    std::fs::write(root.join("deleted.txt"), b"original\n").unwrap();
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    let lane = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let lane_id = lane["object"]["id"].as_str().unwrap().to_owned();
+    std::fs::write(root.join("a.txt"), b"ours\n").unwrap();
+    command_json(root, &["change", "create", "-m", "ours", "--json"]);
+    command_json(root, &["lane", "switch", &lane_id, "--json"]);
+    std::fs::write(root.join("a.txt"), b"theirs\n").unwrap();
+    std::fs::remove_file(root.join("deleted.txt")).unwrap();
+    command_json(root, &["change", "create", "-m", "theirs", "--json"]);
+    command_json(root, &["lane", "switch", "lane_main", "--json"]);
+    let merge = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["merge", &lane_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "a.txt must conflict");
+    assert!(!root.join("deleted.txt").exists(), "clean deletion applied");
+
+    // An older record cannot tell whether the merge deleted `deleted.txt`, so
+    // a file there now may be the user's own and must not be overwritten.
+    let state_path = root.join(".sorrel/MERGE_STATE");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state
+        .as_object_mut()
+        .unwrap()
+        .remove("workingSnapshot")
+        .unwrap();
+    let legacy = serde_json::to_vec(&state).unwrap();
+    std::fs::write(&state_path, &legacy).unwrap();
+    std::fs::write(root.join("deleted.txt"), b"my draft\n").unwrap();
+    let markers = std::fs::read(root.join("a.txt")).unwrap();
+
+    let stderr = failed_abort_stderr(root);
+    assert!(stderr.contains("deleted.txt"), "{stderr}");
+    assert_eq!(
+        std::fs::read(root.join("deleted.txt")).unwrap(),
+        b"my draft\n"
+    );
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), markers);
+    assert_eq!(std::fs::read(&state_path).unwrap(), legacy);
+
+    // Moving the file aside lets abort finish.
+    std::fs::rename(root.join("deleted.txt"), root.join("draft.txt")).unwrap();
+    command_json(root, &["merge", "--abort", "--json"]);
+    assert_eq!(
+        std::fs::read(root.join("deleted.txt")).unwrap(),
+        b"original\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("draft.txt")).unwrap(),
+        b"my draft\n"
+    );
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"ours\n");
+    assert!(!state_path.exists());
+}
+
+#[test]
 fn merge_abort_refuses_unreadable_state_and_keeps_it() {
-    let corruptions: [fn(&mut Value) -> Vec<u8>; 5] = [
+    let corruptions: [fn(&mut Value) -> Vec<u8>; 7] = [
         |_| b"{\"mergeResult\": \"".to_vec(),
         |state| {
             state["workingSnapshot"] = json!("not-a-snapshot-id");
@@ -1349,6 +1413,16 @@ fn merge_abort_refuses_unreadable_state_and_keeps_it() {
         },
         |state| {
             state["mergeResult"] = state["oursSnapshot"].clone();
+            serde_json::to_vec(state).unwrap()
+        },
+        // Must not pass for a HEAD that moved after the merge started.
+        |state| {
+            state["oursSnapshot"] = state["theirsSnapshot"].clone();
+            serde_json::to_vec(state).unwrap()
+        },
+        // Present but malformed is not the same as absent (older records).
+        |state| {
+            state["workingSnapshot"] = json!({ "id": state["workingSnapshot"].clone() });
             serde_json::to_vec(state).unwrap()
         },
     ];

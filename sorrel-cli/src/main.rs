@@ -2885,12 +2885,17 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
             .map_err(|error| refuse(format!("is unreadable (invalid {field}: {error})")))
     };
     let ours = parse("oursSnapshot", &state.ours_snapshot)?;
-    if ours != *head_snapshot {
-        return Ok(AbortPlan::HeadMoved { ours });
-    }
     let base = parse("baseSnapshot", &state.base_snapshot)?;
     let theirs = parse("theirsSnapshot", &state.theirs_snapshot)?;
     let result_id = parse("mergeResult", &state.merge_result)?;
+    let working = state
+        .working_snapshot
+        .as_deref()
+        .map(|id| parse("workingSnapshot", id))
+        .transpose()?;
+
+    // Check the whole record before acting on it, so an altered
+    // `oursSnapshot` cannot pass for a moved HEAD.
     let result = read_merge_result(store, &result_id)
         .map_err(|error| refuse(format!("names an unreadable merge result ({error})")))?;
     if (
@@ -2901,36 +2906,74 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     {
         return Err(refuse("does not match its stored merge result".to_owned()));
     }
-
-    let Some(working) = &state.working_snapshot else {
-        // Older CLIs did not record the tentative snapshot, and some of them
-        // did not apply clean incoming files either. Restore HEAD's tracked
-        // files only and report incoming paths instead of deleting them.
-        let head_files = to_io(read_snapshot_files(store, head_snapshot))?;
-        let left_in_place = to_io(read_snapshot_files(store, &theirs))?
-            .into_keys()
-            .filter(|path| !head_files.contains_key(path) && fs::symlink_metadata(path).is_ok())
-            .map(|path| path.to_string_lossy().into_owned())
+    if let Some(working) = &working {
+        let parents: Vec<ObjectId> = read_snapshot(store, working)
+            .map_err(|error| refuse(format!("names an unreadable tentative snapshot ({error})")))?
+            .parents
+            .iter()
+            .map(|parent| parent.id)
             .collect();
-        return Ok(AbortPlan::Restore {
-            from: *head_snapshot,
-            left_in_place,
-        });
-    };
-    let working = parse("workingSnapshot", working)?;
-    let parents: Vec<ObjectId> = to_io(read_snapshot(store, &working))?
-        .parents
-        .iter()
-        .map(|parent| parent.id)
-        .collect();
-    if parents != [ours, theirs] {
-        return Err(refuse(
-            "names a tentative snapshot that was not produced by this merge".to_owned(),
-        ));
+        if parents != [ours, theirs] {
+            return Err(refuse(
+                "names a tentative snapshot that was not produced by this merge".to_owned(),
+            ));
+        }
     }
+
+    if ours != *head_snapshot {
+        return Ok(AbortPlan::HeadMoved { ours });
+    }
+    if let Some(working) = working {
+        return Ok(AbortPlan::Restore {
+            from: working,
+            left_in_place: Vec::new(),
+        });
+    }
+
+    // Older CLIs did not record the tentative snapshot, and some of them did
+    // not apply clean incoming changes either, so it is unknown which files
+    // the merge wrote. Restore HEAD's tracked files only, report incoming
+    // additions instead of deleting them, and refuse to overwrite a file at a
+    // path the incoming lane deleted unless it still holds HEAD's bytes: the
+    // merge may have deleted it and the user created a new file there.
+    let head_files = to_io(read_snapshot_files(store, head_snapshot))?;
+    let theirs_files = to_io(read_snapshot_files(store, &theirs))?;
+    let conflict_paths = result
+        .conflicts
+        .iter()
+        .map(|id| read_conflict(store, id).map(|conflict| conflict.path))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>();
+    let conflict_paths = to_io(conflict_paths)?;
+    let mut ambiguous = Vec::new();
+    for (path, bytes) in &head_files {
+        if theirs_files.contains_key(path) || conflict_paths.contains(path) {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && fs::read(path)? == *bytes => {}
+            Ok(_) => ambiguous.push(path.to_string_lossy().into_owned()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !ambiguous.is_empty() {
+        return Err(io::Error::other(format!(
+            "cannot abort: this merge was started by an older Sorrel that did not record which files it deleted, and these paths the incoming lane deletes now differ from HEAD, so they may be files you created: {}; move them aside and run `sorrel merge --abort` again (the working tree and merge state were left unchanged)",
+            ambiguous.join(", ")
+        )));
+    }
+    let left_in_place = theirs_files
+        .into_keys()
+        .filter(|path| !head_files.contains_key(path) && fs::symlink_metadata(path).is_ok())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
     Ok(AbortPlan::Restore {
-        from: working,
-        left_in_place: Vec::new(),
+        from: *head_snapshot,
+        left_in_place,
     })
 }
 

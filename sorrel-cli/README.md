@@ -161,8 +161,12 @@ behavior has not been verified.
   conflict markers; continuing preserves those changes, and aborting restores
   the original tracked files and removes paths the merge added, while keeping
   files you created during resolution (if HEAD moved since the merge started,
-  abort only clears the pending merge). Incoming tracked files remain included even when the
-  receiving lane's ignore rules exclude them.
+  abort only clears the pending merge). For a merge started by an older Sorrel
+  that did not record its tentative tree, abort restores tracked files but
+  leaves incoming added paths in place and lists them, and refuses while a
+  changed file sits at a path the incoming lane deleted until you move it
+  aside. Incoming tracked files remain included even when the receiving lane's
+  ignore rules exclude them.
 - Git bridge: history `git import`, `git export`, and bidirectional,
   fast-forward-oriented `git sync` for colocated or separate mirrors. See
   [`GIT.md`](GIT.md).
