@@ -2011,9 +2011,11 @@ fn read_lane_record(path: &Path) -> io::Result<Value> {
 ///
 /// Every other selector is a lane name and never becomes a filename: it must
 /// be the name of exactly one registered lane. Name resolution reads every
-/// lane record and fails, naming the record, when one cannot be read, or when
-/// a record with that name has no id, an id without lane id syntax, or an id
-/// other than its filename stem. Skipping or trusting such a record could
+/// lane record. It fails, naming the lanes directory, when the directory
+/// cannot be listed completely, because a partial listing could hide a second
+/// lane with the same name. It fails, naming the record, when one cannot be
+/// read, or when a record with that name has no id, an id without lane id
+/// syntax, or an id other than its filename stem. Skipping or trusting such a record could
 /// resolve the name to the wrong lane: later lookups sanitize the id into a
 /// filename, so a hand-written `lane+main` would act on `lane_main`'s head.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
@@ -2043,15 +2045,30 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
             Err(error) => return Err(damaged(format!("is unreadable ({error})"))),
         }
     }
-    let mut files: Vec<PathBuf> = if dir.is_dir() {
-        fs::read_dir(&dir)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
-            .collect()
-    } else {
-        Vec::new()
+    // Uniqueness is only meaningful over the complete registry, so every
+    // listing error fails the lookup instead of shrinking the candidate set.
+    let listing_error = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot resolve lane name `{selector}`: cannot list lane records in {} ({error}); pass the lane id instead",
+                dir.display()
+            ),
+        )
     };
+    let mut files: Vec<PathBuf> = Vec::new();
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.map_err(listing_error)?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    files.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(listing_error(error)),
+    }
     files.sort();
     let mut named = Vec::new();
     for file in files {

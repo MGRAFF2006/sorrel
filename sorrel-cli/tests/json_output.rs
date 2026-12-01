@@ -973,6 +973,58 @@ fn ambiguous_or_unknown_lane_names_are_rejected_with_guidance() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn lane_name_lookup_fails_when_the_lane_registry_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    let created = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let feature_id = created["object"]["id"]
+        .as_str()
+        .expect("lane id")
+        .to_owned();
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+
+    // Search but not list permission: records open by id, names cannot be
+    // checked for uniqueness.
+    let lanes = root.join(".sorrel/lanes");
+    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+    if std::fs::read_dir(&lanes).is_ok() {
+        // Running with privileges that bypass directory permissions.
+        std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        return;
+    }
+    for args in [
+        ["lane", "switch", "feature"],
+        ["merge", "feature", "--json"],
+    ] {
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("cannot list lane records"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains(".sorrel/lanes"), "{args:?}: {stderr}");
+    }
+    let switched = command_json(root, &["lane", "switch", &feature_id, "--json"]);
+    assert_eq!(switched["lane"]["id"], feature_id);
+    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    command_json(root, &["lane", "switch", "lane_main", "--json"]);
+    assert_eq!(
+        head_before,
+        std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+    );
+}
+
 #[test]
 fn lane_name_differing_only_in_case_from_an_id_resolves_to_the_named_lane() {
     let temp_dir = TempDir::new().expect("temp dir is available");
