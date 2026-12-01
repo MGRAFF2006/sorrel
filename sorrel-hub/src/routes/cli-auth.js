@@ -6,6 +6,9 @@
  *   DELETE /auth/cli/tokens/current   revoke the CLI token used for this request
  *   DELETE /auth/cli/tokens/:id       revoke one of the caller's tokens
  *
+ *   POST   /auth/cli/device | /auth/cli/token | /auth/cli/approve
+ *                                     device login (see auth/cli-device.js)
+ *
  * Owners are identified only by the verified session principal. CLI-token
  * sessions may only revoke themselves; managing other tokens needs a browser
  * or identity-provider session.
@@ -18,9 +21,22 @@ export function isCliAuthPath(pathname) {
   return pathname === '/auth/cli' || pathname.startsWith('/auth/cli/');
 }
 
+/**
+ * Called outside the Hub writer queue. `context.serialize` runs work inside
+ * it: token management runs there entirely, while device-login routes read
+ * their bounded request bodies first (see auth/cli-device.js).
+ */
 export async function handleCliAuthRoute(request, response, context) {
-  const { url, session, cliTokens } = context;
+  const { url, session, cliTokens, deviceFlow, serialize } = context;
   const segments = url.pathname.split('/').filter(Boolean).slice(2);
+  if (segments.length === 1 && ['device', 'token', 'approve'].includes(segments[0])) {
+    if (!deviceFlow) throw new HttpError(404, 'CLI login is not configured on this Hub', 'cli_login_unavailable');
+    return await deviceFlow.handle(request, response, segments[0], session, serialize);
+  }
+  return await serialize(() => handleTokenRoute(request, response, segments, session, cliTokens));
+}
+
+async function handleTokenRoute(request, response, segments, session, cliTokens) {
   if (segments[0] !== 'tokens' || segments.length > 2) {
     throw new HttpError(404, 'CLI auth route not found', 'not_found');
   }
