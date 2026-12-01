@@ -50,7 +50,8 @@ and whether a merge awaits completion in `worktree.mergeInProgress`. The count
 includes conflicts without text markers and stays pending after manual editing
 until `merge --continue` or `merge --abort`. `status` still exits successfully
 when it can report the state; `status` and `worktree.dirty` continue to describe
-changes against HEAD. Human output includes a pending-merge hint.
+changes against HEAD. Human output lists every unrecorded path as added,
+modified, or deleted, and includes a pending-merge hint.
 
 ## Workspace file selection
 

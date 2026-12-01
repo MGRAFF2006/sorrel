@@ -1041,6 +1041,12 @@ fn status_output() -> io::Result<CommandOutput> {
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
     }
+    if dirty {
+        human.push_str(&status_changes_human(
+            &worktree_json["changes"],
+            merge_in_progress,
+        ));
+    }
 
     Ok(CommandOutput {
         json: json!({
@@ -4181,6 +4187,32 @@ fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
         json!({ "added": added, "modified": modified, "deleted": deleted }),
         total,
     )
+}
+
+/// Human `status` detail: every unrecorded path with its change kind, then the
+/// commands that inspect or record them. A pending merge is finished with
+/// `merge --continue` instead, which the summary line already names.
+fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
+    let mut text = String::from("\n\nUnrecorded changes:");
+    for (key, label) in [
+        ("added", "added:   "),
+        ("modified", "modified:"),
+        ("deleted", "deleted: "),
+    ] {
+        for path in changes[key].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                text.push_str(&format!("\n  {label} {path}"));
+            }
+        }
+    }
+    if merge_in_progress {
+        text.push_str("\n\nReview with `sorrel diff`.");
+    } else {
+        text.push_str(
+            "\n\nReview with `sorrel diff`; record with `sorrel change create -m \"Describe the change\"`.",
+        );
+    }
+    text
 }
 
 fn workspace_initialized() -> bool {
