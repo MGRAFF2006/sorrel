@@ -85,7 +85,10 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/
 
 The published alpha's lane commands take the lane id, so these examples read it
 with [`jq`](https://jqlang.org/). (Source builds also accept a lane name that
-matches exactly one lane, as in `sorrel lane switch agent/docs`.) The block is one `&&` chain: if any step fails (for
+matches exactly one lane, as in `sorrel lane switch agent/docs`. A selector that
+matches an existing lane id, such as `lane_main`, always selects that lane, so a
+lane whose name equals another lane's id must be selected by its own id.)
+The block is one `&&` chain: if any step fails (for
 example because `sorrel-demo` already exists), nothing after it runs, so nothing
 is written or recorded in the wrong place. If the block stops, fix the cause and
 start again from the top rather than running the remaining lines by hand.

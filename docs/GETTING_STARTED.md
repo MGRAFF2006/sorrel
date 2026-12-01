@@ -148,7 +148,9 @@ are not available yet.
 The published alpha's lane commands take the lane id, not the name, so the
 example reads it with [`jq`](https://jqlang.org/). Source builds also accept a
 lane name that matches exactly one lane; an ambiguous name lists the matching
-ids. The block is one `&&` chain: if any step fails (for
+ids. A selector that matches an existing lane id, such as `lane_main`, always selects
+that lane, so a lane whose name equals another lane's id must be selected by its
+own id. The block is one `&&` chain: if any step fails (for
 example because `/tmp/sorrel-demo` already exists), nothing after it runs, so
 nothing is written or recorded in the wrong place. If the block stops, fix the
 cause and start again from the top rather than running the remaining lines by
