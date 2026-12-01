@@ -67,10 +67,11 @@ async function withHub(t, options = {}) {
     const text = await response.text();
     return { status: response.status, headers: response.headers, body: text ? JSON.parse(text) : null };
   }
-  return { app, store, cliTokens, audits, seen, call, advance(ms) { now += ms; }, get now() { return now; } };
+  return { app, store, cliTokens, audits, seen, call, port: server.address().port, advance(ms) { now += ms; }, get now() { return now; } };
 }
 
 const bearer = token => `Bearer ${token}`;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** The secret part of `srl_cli_<24 hex id>_<secret>`; base64url secrets may contain `_`. */
 const secretOf = token => token.slice('srl_cli_'.length + 25);
 
@@ -91,8 +92,10 @@ test('CLI token authenticates the issuing principal; Core grants still decide ac
 
   assert.equal((await hub.call('/repo_a/refs', { authorization: bearer(token) })).status, 200);
   const write = await hub.call('/repo_a/refs/main', { method: 'POST', authorization: bearer(token), body: { snapshot: 'a'.repeat(64), grantRefs: [] } });
-  assert.notEqual(write.status, 401);
-  assert.notEqual(write.status, 403, 'push-scope writes pass the token ceiling and reach Core');
+  // The snapshot is intentionally missing: passing the token ceiling and Core
+  // grants is what lets the write reach the ref-closure check.
+  assert.equal(write.status, 409, 'push-scope writes pass the token ceiling and reach the sync store');
+  assert.equal(write.body.error.code, 'closure_incomplete');
 
   // A token for a principal without grants authenticates but Core denies.
   const stranger = hub.cliTokens.issue({ principal: other, authMode: 'workos' }).token;
@@ -267,4 +270,67 @@ test('token lifetime and issuance bounds', t => {
   assert.throws(() => tokens.issue({ principal: owner }), error => error.code === 'cli_token_limit');
   tokens.revoke(owner, record.id);
   assert.ok(tokens.issue({ principal: owner }).token, 'revoking frees capacity');
+});
+
+test('a request queued behind an owner revocation is refused with 401', async t => {
+  const hub = await withHub(t);
+  const { token, record } = hub.cliTokens.issue({ principal: owner, authMode: 'workos' });
+  // Hold the shared writer queue with an authenticated request whose body is still arriving.
+  const held = http.request({ host: '127.0.0.1', port: hub.port, method: 'POST', path: '/repo_a/refs/main',
+    headers: { authorization: ownerJwt, 'content-type': 'application/json', 'transfer-encoding': 'chunked' } });
+  const heldDone = new Promise(resolve => held.on('response', response => { response.resume(); response.on('end', resolve); }));
+  held.write('{');
+  await delay(50);
+  const revoke = hub.call(`/auth/cli/tokens/${record.id}`, { method: 'DELETE', authorization: ownerJwt });
+  await delay(50);
+  // Session resolution happens before the queue, while the token is still active.
+  const read = hub.call('/repo_a/refs', { authorization: bearer(token) });
+  await delay(50);
+  held.end(JSON.stringify({ snapshot: 'a'.repeat(64), grantRefs: [] }).slice(1));
+  await heldDone;
+  assert.equal((await revoke).status, 200);
+  const queued = await read;
+  assert.equal(queued.status, 401, 'queued work rechecks the credential when it starts');
+  assert.equal(queued.body.error.code, 'authentication_required');
+});
+
+test('a persisted record with missing or invalid expiry never authenticates or lists as active', async t => {
+  t.mock.method(console, 'info', () => {});
+  const store = createInMemoryStore();
+  const now = Date.parse('2026-11-24T10:00:00Z');
+  const tokens = createCliTokens(store, { env: {}, now: () => now });
+  for (const expiresAt of [undefined, null, '', 'not-a-date', 4102444800000]) {
+    const { token, record } = tokens.issue({ principal: owner, authMode: 'workos' });
+    const stored = { ...store.cliCredentials.get(record.id) };
+    if (expiresAt === undefined) delete stored.expiresAt; else stored.expiresAt = expiresAt;
+    store.storeRecord('cliCredentials', stored);
+    assert.equal(tokens.resolve(bearer(token)), null, `expiresAt=${JSON.stringify(expiresAt)}`);
+    assert.notEqual(tokens.list(owner).find(entry => entry.id === record.id).status, 'active');
+  }
+});
+
+test('a CLI-prefixed bearer resolves only through the token store, whatever the scheme spacing', async t => {
+  t.mock.method(console, 'info', () => {});
+  const store = createInMemoryStore();
+  seed(store);
+  const cliTokens = createCliTokens(store, { env: {} });
+  const app = createApp({ store, cliTokens, browserAuth: null, trustedGrantsById: grants(), env: { SORREL_HUB_LOCAL_DEMO: '1' } });
+  const server = http.createServer(app.handleRequest);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); await app.close(); });
+  const session = async authorization => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/session`, { headers: { authorization } });
+    return (await response.json()).data.session;
+  };
+  const { token, record } = cliTokens.issue({ principal: owner, authMode: 'workos' });
+  for (const separator of [' ', '  ', ' \t']) {
+    const resolved = await session(`Bearer${separator}${token}`);
+    assert.deepEqual(resolved?.principal, owner, JSON.stringify(separator));
+    assert.equal(resolved.credential.kind, 'cli');
+  }
+  cliTokens.revoke(owner, record.id);
+  for (const separator of [' ', '  ', ' \t']) {
+    assert.equal(await session(`Bearer${separator}${token}`), null, `revoked token never becomes the demo user (${JSON.stringify(separator)})`);
+    assert.equal(await session(`Bearer${separator}srl_cli_garbage`), null);
+  }
 });
