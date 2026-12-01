@@ -1975,9 +1975,21 @@ fn is_lane_id_syntax(selector: &str) -> bool {
 
 /// Reads a lane registry record, refusing anything that is not a regular file
 /// (a directory or FIFO would otherwise fail obscurely or block forever).
-/// A missing record keeps the `NotFound` kind.
+/// Only a path with no directory entry at all keeps the `NotFound` kind; a
+/// dangling symbolic link is a present, damaged record.
 fn read_lane_record(path: &Path) -> io::Result<Value> {
-    if !fs::metadata(path)?.is_file() {
+    let entry = fs::symlink_metadata(path)?;
+    let target = if entry.file_type().is_symlink() {
+        fs::metadata(path).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dangling or unreadable symbolic link: {error}"),
+            )
+        })?
+    } else {
+        entry
+    };
+    if !target.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "not a regular file",
@@ -2091,13 +2103,13 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 }
 
 /// The registered name of a lane for human-facing text, falling back to its id
-/// when the lane's registry record is missing, unreadable or has an empty name.
+/// when the lane's registry record is missing, not a regular file (so a FIFO
+/// cannot block), unreadable, not JSON, or has no or an empty name.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
     let path = registry_dir(LANES_DIR).join(format!("{}.json", sanitize_id(lane_id)));
-    fs::read(path)
+    read_lane_record(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| lane_id.to_owned())

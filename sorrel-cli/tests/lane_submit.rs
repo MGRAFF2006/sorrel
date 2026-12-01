@@ -113,6 +113,54 @@ fn lane_submit_authenticates_discovery_creation_sync_and_collaboration() {
     run_lane_submit(true);
 }
 
+/// A FIFO in place of the active lane's record must not block the default
+/// title lookup (the workspace lock is held); the title falls back to the id.
+#[cfg(unix)]
+#[test]
+fn lane_submit_title_falls_back_to_lane_id_when_record_is_a_fifo() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    sorrel(path, false).arg("init").assert().success();
+    std::fs::write(path.join("README.md"), b"main\n").unwrap();
+    sorrel(path, false)
+        .args(["change", "create", "-m", "main"])
+        .assert()
+        .success();
+    let status: Value = serde_json::from_slice(
+        &sorrel(path, false)
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let repo_id = status["repoId"].as_str().unwrap();
+    sorrel(path, false)
+        .args(["remote", "add", "origin", hub.url(), "--repo-id", repo_id])
+        .assert()
+        .success();
+
+    let record = path.join(".sorrel/lanes/lane_main.json");
+    std::fs::remove_file(&record).unwrap();
+    let made = Command::new("mkfifo").arg(&record).status().unwrap();
+    assert!(made.success());
+
+    let output = sorrel(path, false)
+        .args(["lane", "submit", "--json"])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "lane submit failed or timed out: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let submit: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(submit["status"], "submitted");
+    assert_eq!(submit["proposal"]["title"], "Submit lane_main");
+}
+
 fn sorrel(path: &Path, authenticated: bool) -> AssertCommand {
     let mut command = AssertCommand::cargo_bin("sorrel").unwrap();
     command.current_dir(path).env_remove("SORREL_HUB_TOKEN");

@@ -1219,6 +1219,47 @@ fn fifo_lane_record_is_rejected_without_blocking() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_for_a_lane_id_record_is_an_id_specific_error() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    command_json(root, &["lane", "switch", "feature", "--json"]);
+    let record = root.join(".sorrel/lanes/lane_main.json");
+    std::fs::remove_file(&record).expect("remove record");
+    std::os::unix::fs::symlink("missing-target.json", &record).expect("symlink");
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+
+    for args in [
+        ["lane", "switch", "lane_main"],
+        ["merge", "lane_main", "--json"],
+    ] {
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The present-but-damaged record is reported with repair guidance,
+        // not as an unknown lane name.
+        assert!(
+            stderr.contains("cannot resolve lane `lane_main`: lane record"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("lane_main.json"), "{args:?}: {stderr}");
+        assert!(stderr.contains("symbolic link"), "{args:?}: {stderr}");
+        assert!(!stderr.contains("does not exist"), "{args:?}: {stderr}");
+    }
+    assert_eq!(
+        head_before,
+        std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+    );
+}
+
 #[test]
 fn malformed_unrelated_lane_record_does_not_break_id_selection() {
     let temp_dir = TempDir::new().expect("temp dir is available");
