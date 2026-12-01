@@ -4470,7 +4470,7 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
     ] {
         for path in changes[key].as_array().into_iter().flatten() {
             if let Some(path) = path.as_str() {
-                text.push_str(&format!("\n  {label} {path}"));
+                text.push_str(&format!("\n  {label} {}", quote_path_for_terminal(path)));
             }
         }
     }
@@ -4482,6 +4482,33 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
         );
     }
     text
+}
+
+/// Render a path as exactly one unambiguous terminal row. Paths with line
+/// breaks, other control characters (including ESC), Unicode line separators,
+/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
+/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
+/// JSON output keeps the original path.
+fn quote_path_for_terminal(path: &str) -> String {
+    let needs_quoting =
+        |c: char| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}');
+    if !path.chars().any(needs_quoting) {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if needs_quoting(c) => quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn workspace_initialized() -> bool {
