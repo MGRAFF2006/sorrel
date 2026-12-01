@@ -71,7 +71,12 @@ jobs:
       - name: Install Restic for verified pilot backup coverage
         id: restic
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends restic
+        # The Boat runner image carries third-party apt sources whose Release
+        # "Label" can change (for example a PPA marked deprecated). Accept only
+        # a Label change; origin, suite and codename changes still fail.
+        run: |
+          sudo apt-get -o Acquire::AllowReleaseInfoChange::Label=true update
+          sudo apt-get install --yes --no-install-recommends restic
       - name: Repository consistency
         id: quick
         if: ${{ !cancelled() && steps.node.outcome == 'success' && steps.restic.outcome == 'success' }}
