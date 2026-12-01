@@ -46,7 +46,12 @@ network, explicitly set both the bind address and named hosts, for example
 `HOST=0.0.0.0 SORREL_HUB_ALLOWED_HOSTS=desktop npm run dev`. A comma-separated
 host list is supported. `SORREL_HUB_ALLOWED_HOSTS=all` (or `true`) explicitly
 disables host-header checking; use that only on a trusted network. These
-settings do not change the production static server.
+host-name settings do not change the production static server.
+
+`npm start` (the production static server) also binds to `127.0.0.1` by
+default, because it proxies `/api` to a Hub that may run development auth.
+Set `HOST=0.0.0.0` only inside a container or behind a network boundary; the
+published image and Compose files already do so.
 
 Coordinated releases also publish the unprivileged Linux amd64/arm64 image as
 `ghcr.io/mgraff2006/sorrel-hub-web:<VERSION>`. Use the release-attached
