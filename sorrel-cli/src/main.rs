@@ -2066,11 +2066,13 @@ fn git_import_path(args: &GitImportArgs) -> PathBuf {
 }
 
 /// Runs, without creating or writing anything, the checks that would refuse a
-/// first import: the Git repository and ref, entries the import cannot
-/// represent, and (colocated, without `--force`) uncommitted Git edits.
+/// first import: a pending merge (checked first, so its refusal wins), the
+/// Git repository and ref, entries the import cannot represent, and
+/// (colocated, without `--force`) uncommitted Git edits.
 /// `git_import_output` repeats them under the workspace lock; anything that
 /// fails after initialization keeps the new workspace.
 fn preflight_first_git_import(args: &GitImportArgs) -> io::Result<()> {
+    refuse_during_pending_merge("importing from Git")?;
     let git_path = git_import_path(args);
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
     let mut options = GitImportOptions::new(&git_path, "git-import-preflight");
