@@ -16,11 +16,11 @@ use sorrel_core::{
     is_descendant, materialize_workspace_snapshot_with_registry, merge_base,
     merge_snapshots_with_worktree, parse_object_id_hex, read_conflict, read_merge_result,
     read_snapshot, read_snapshot_files, read_stack, read_tree, restore_snapshot_to_directory,
-    snapshot_diff, validate_snapshot_restore, write_snapshot, write_tree, ChangeOptions,
-    ConflictType, EntryMode, FileObjectStore, GitExportOptions, GitImportOptions, ImportResult,
-    ImportedCommit, LaneOptions, MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore,
-    ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions, StackOptions,
-    StatCache, Visibility,
+    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets, write_snapshot,
+    write_tree, ChangeOptions, ConflictType, EntryMode, FileObjectStore, GitExportOptions,
+    GitImportOptions, ImportResult, ImportedCommit, LaneOptions, MergeOptions, ObjectId,
+    ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind,
+    Principal, SnapshotOptions, StackOptions, StatCache, Visibility,
 };
 
 use sorrel_cli::{cli_policy, hub, linediff, repo, sync, workspace, CommandOutput};
@@ -132,6 +132,15 @@ enum Commands {
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
+    },
+    /// Sign in to a Hub in the browser and store a revocable CLI token for it.
+    Login(sorrel_cli::auth_cmd::LoginArgs),
+    /// Revoke and remove the stored CLI token for a Hub.
+    Logout(sorrel_cli::auth_cmd::LogoutArgs),
+    /// Inspect stored Hub credentials.
+    Auth {
+        #[command(subcommand)]
+        command: sorrel_cli::auth_cmd::AuthCommand,
     },
     /// Push local HEAD to a configured remote.
     Push(PushArgs),
@@ -590,6 +599,24 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
+    // Hub sign-in is per user, not per workspace: run it anywhere, without
+    // touching or locking workspace metadata.
+    let output = match cli.command {
+        Commands::Login(args) => sorrel_cli::auth_cmd::login(args)?,
+        Commands::Logout(args) => sorrel_cli::auth_cmd::logout(args)?,
+        Commands::Auth { command } => sorrel_cli::auth_cmd::status(&command)?,
+        command => return run_workspace(cli.json, command),
+    };
+    if cli.json {
+        write_json(io::stdout().lock(), &output.json)?;
+    } else {
+        writeln!(io::stdout().lock(), "{}", output.human)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
+    let cli = Cli { json, command };
     // Check before recovery, registry writes, or launching external commands.
     workspace::configure()?;
     let _ = repo::load_manifest()?;
@@ -733,6 +760,9 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             RemoteCommand::Add(args) => remote_add_output(args),
             RemoteCommand::List => remote_list_output(),
         },
+        Commands::Login(_) | Commands::Logout(_) | Commands::Auth { .. } => {
+            unreachable!("account commands run before workspace setup")
+        }
         Commands::Push(args) => push_output(args),
         Commands::Pull(args) => pull_output(args),
         Commands::Merge(args) => merge_output(args),
@@ -775,7 +805,7 @@ fn operation_log_output() -> io::Result<CommandOutput> {
 }
 
 fn require_clean_recovery(context: &RepoContext) -> io::Result<ObjectId> {
-    if repo::merge_state_path().exists() {
+    if repo::merge_in_progress() {
         return Err(io::Error::other(
             "pending merge; continue or abort it before checkpoint/recovery commands",
         ));
@@ -886,6 +916,9 @@ fn init_output() -> io::Result<CommandOutput> {
             human: format!("Sorrel repository {repo_id} already initialized in .sorrel"),
         });
     }
+    // A leftover MERGE_STATE without a manifest belongs to an unknown merge;
+    // never publish a fresh HEAD underneath it.
+    refuse_during_pending_merge("initializing")?;
 
     fs::create_dir_all(repo::sorrel_dir().join(repo::SLICES_DIR))?;
     fs::create_dir_all(repo::registry_dir(repo::LANES_DIR))?;
@@ -980,7 +1013,12 @@ fn status_output() -> io::Result<CommandOutput> {
     // `.sorrel/`) and diff it against HEAD.
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
     let merge_in_progress = repo::merge_in_progress();
-    let conflicts = if merge_in_progress {
+    // A damaged MERGE_STATE (directory, symlink) still blocks writers as a
+    // pending merge, but has no conflicts to count. Report it instead of
+    // failing, so status keeps describing the working tree.
+    let merge_state_error =
+        (merge_in_progress && !merge_state_is_regular_file()).then_some(MERGE_STATE_NOT_REGULAR);
+    let conflicts = if merge_in_progress && merge_state_error.is_none() {
         let merge_result = repo::load_merge_state()?
             .ok_or_else(|| io::Error::other("MERGE_STATE has no merge result id"))?;
         let merge_result_id = merge_result
@@ -993,7 +1031,7 @@ fn status_output() -> io::Result<CommandOutput> {
         0
     };
 
-    let (worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
+    let (mut worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
         head_snapshot_id(head)
             .transpose()
             .map(|id| id.map(|id| (head, id)))
@@ -1038,7 +1076,10 @@ fn status_output() -> io::Result<CommandOutput> {
     } else {
         format!("Sorrel repository {repo_id} on lane {lane}: clean")
     };
-    if merge_in_progress {
+    if let Some(error) = merge_state_error {
+        worktree_json["mergeStateError"] = json!(error);
+        human.push_str(&format!("; {error}"));
+    } else if merge_in_progress {
         human.push_str(&format!(
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
@@ -1063,6 +1104,18 @@ fn status_output() -> io::Result<CommandOutput> {
     })
 }
 
+/// Refuses commands that would move HEAD or record outside the merge flow
+/// while a conflicted merge is pending; its MERGE_STATE would otherwise
+/// describe a different HEAD than the one `merge --continue/--abort` acts on.
+fn refuse_during_pending_merge(action: &str) -> io::Result<()> {
+    if repo::merge_in_progress() {
+        return Err(io::Error::other(format!(
+            "a merge is in progress; finish it with `sorrel merge --continue` or `sorrel merge --abort` before {action}"
+        )));
+    }
+    Ok(())
+}
+
 fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
     let Some(manifest) = repo::load_manifest()? else {
         return Err(io::Error::other(
@@ -1081,6 +1134,9 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
 
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
 
+    if args.paths.is_empty() {
+        refuse_during_pending_merge("recording a change")?;
+    }
     let mut stat_cache = repo::load_stat_cache();
     let new_snapshot = if args.paths.is_empty() {
         materialize_worktree(
@@ -1091,7 +1147,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
             Some(&mut stat_cache),
         )?
     } else {
-        if repo::merge_state_path().exists() {
+        if repo::merge_in_progress() {
             return Err(io::Error::other(
                 "cannot selectively record during a pending merge; use `sorrel merge --continue`",
             ));
@@ -1831,6 +1887,7 @@ fn lane_switch_output(args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         store,
     } = open_repo()?;
     workspace::check_head_lane(&args.lane_id)?;
+    refuse_during_pending_merge("switching lanes")?;
     repo::ensure_heads_migrated()?;
 
     if !repo::lane_exists(&args.lane_id) {
@@ -1979,6 +2036,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
     };
 
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
+    refuse_during_pending_merge("importing from Git")?;
 
     let created_workspace = if !repo::is_initialized() {
         let _ = init_output()?;
@@ -2135,6 +2193,9 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
         head,
         ..
     } = open_repo()?;
+    // A first export into this checkout's own Git repository writes working
+    // files, which would mix into a partial conflict resolution.
+    refuse_during_pending_merge("exporting to Git")?;
 
     let tip = if let Some(hex) = args.snapshot.as_deref() {
         to_io(parse_object_id_hex(hex))?
@@ -2258,6 +2319,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         repo_id,
         head,
     } = open_repo()?;
+    refuse_during_pending_merge("syncing with Git")?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
 
@@ -2880,16 +2942,60 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
             "no merge in progress (`.sorrel/MERGE_STATE` not found)",
         ));
     }
+    require_regular_merge_state()?;
 
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    // Conflicted merges leave marker-annotated files in the worktree but do not
-    // advance HEAD. Restore HEAD's snapshot and drop MERGE_STATE.
-    let dirty_snapshot = materialize_worktree(&store, &repo_id, None, &[], None)?;
-    restore_worktree_to_snapshot(&store, &dirty_snapshot, &head_snapshot)?;
+    let (merge_snapshot, left_in_place) = match plan_merge_abort(&store, &head_snapshot)? {
+        AbortPlan::HeadMoved { ours } => {
+            // Recording or switching lanes moved HEAD after the merge started;
+            // the working tree now belongs to that HEAD, so only drop the
+            // stale merge state.
+            repo::clear_merge_state()?;
+            return Ok(CommandOutput {
+                json: json!({
+                    "command": "merge",
+                    "mocked": false,
+                    "status": "aborted",
+                    "repoId": repo_id,
+                    "headSnapshot": { "kind": "Snapshot", "id": head_snapshot.to_hex() },
+                    "workingTree": "unchanged",
+                    "leftInPlace": [],
+                }),
+                human: format!(
+                    "Merge state cleared; HEAD ({}) moved since the merge started from {}, so the working tree was left unchanged",
+                    &head_snapshot.to_hex()[..12],
+                    &ours.to_hex()[..12]
+                ),
+            });
+        }
+        AbortPlan::Restore {
+            from,
+            left_in_place,
+        } => (from, left_in_place),
+    };
+    // Removing merge-added paths must not delete a file that is now a
+    // protected secret provider.
+    to_io(validate_workspace_snapshot_secrets(
+        &store,
+        Path::new("."),
+        &merge_snapshot,
+        &repo::registry_dir(repo::SECRETS_DIR),
+    ))?;
+    restore_worktree_to_snapshot(&store, &merge_snapshot, &head_snapshot)?;
     repo::clear_merge_state()?;
 
+    let mut human = format!(
+        "Merge aborted; restored working tree to {}",
+        &head_snapshot.to_hex()[..12]
+    );
+    if !left_in_place.is_empty() {
+        human.push_str(&format!(
+            "; this merge was started by an older Sorrel that did not record which files it wrote, so these incoming paths were left in place for review: {}",
+            left_in_place.join(", ")
+        ));
+    }
     Ok(CommandOutput {
         json: json!({
             "command": "merge",
@@ -2897,12 +3003,172 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
             "status": "aborted",
             "repoId": repo_id,
             "headSnapshot": { "kind": "Snapshot", "id": head_snapshot.to_hex() },
+            "workingTree": "restored",
+            "leftInPlace": left_in_place,
         }),
-        human: format!(
-            "Merge aborted; restored working tree to {}",
-            &head_snapshot.to_hex()[..12]
-        ),
+        human,
     })
+}
+
+/// What `merge --abort` may safely undo.
+enum AbortPlan {
+    /// HEAD no longer matches the snapshot the merge started from.
+    HeadMoved { ours: ObjectId },
+    /// Restore the working tree from `from` to HEAD. `left_in_place` lists
+    /// incoming paths that may have been written but are not removed.
+    Restore {
+        from: ObjectId,
+        left_in_place: Vec<String>,
+    },
+}
+
+/// Reads MERGE_STATE and checks it against its stored objects. A conflicted
+/// merge applies its tentative snapshot and writes conflict markers without
+/// advancing HEAD; restoring from that snapshot to HEAD undoes exactly that,
+/// removing paths the merge added while files it never wrote (for example
+/// notes created while resolving) stay. Unreadable or inconsistent records
+/// are refused with MERGE_STATE and the working tree unchanged.
+fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Result<AbortPlan> {
+    let refuse = |detail: String| {
+        io::Error::other(format!(
+            "cannot abort: `.sorrel/MERGE_STATE` {detail}; the working tree and merge state were left unchanged"
+        ))
+    };
+    let state = repo::load_merge_state_record()
+        .map_err(|error| refuse(format!("is unreadable ({error})")))?
+        .ok_or_else(|| refuse("is unreadable (missing mergeResult)".to_owned()))?;
+    let parse = |field: &str, value: &str| {
+        value
+            .parse::<ObjectId>()
+            .map_err(|error| refuse(format!("is unreadable (invalid {field}: {error})")))
+    };
+    let ours = parse("oursSnapshot", &state.ours_snapshot)?;
+    let base = parse("baseSnapshot", &state.base_snapshot)?;
+    let theirs = parse("theirsSnapshot", &state.theirs_snapshot)?;
+    let result_id = parse("mergeResult", &state.merge_result)?;
+    let working = state
+        .working_snapshot
+        .as_deref()
+        .map(|id| parse("workingSnapshot", id))
+        .transpose()?;
+
+    // Check the whole record before acting on it, so an altered
+    // `oursSnapshot` cannot pass for a moved HEAD.
+    let result = read_merge_result(store, &result_id)
+        .map_err(|error| refuse(format!("names an unreadable merge result ({error})")))?;
+    if (
+        result.base_snapshot,
+        result.ours_snapshot,
+        result.theirs_snapshot,
+    ) != (base, ours, theirs)
+    {
+        return Err(refuse("does not match its stored merge result".to_owned()));
+    }
+    if let Some(working) = &working {
+        let parents: Vec<ObjectId> = read_snapshot(store, working)
+            .map_err(|error| refuse(format!("names an unreadable tentative snapshot ({error})")))?
+            .parents
+            .iter()
+            .map(|parent| parent.id)
+            .collect();
+        if parents != [ours, theirs] {
+            return Err(refuse(
+                "names a tentative snapshot that was not produced by this merge".to_owned(),
+            ));
+        }
+    }
+
+    if ours != *head_snapshot {
+        return Ok(AbortPlan::HeadMoved { ours });
+    }
+    if let Some(working) = working {
+        return Ok(AbortPlan::Restore {
+            from: working,
+            left_in_place: Vec::new(),
+        });
+    }
+
+    // Older CLIs did not record the tentative snapshot, and some of them did
+    // not apply clean incoming changes either, so it is unknown which files
+    // the merge wrote. Restore HEAD's tracked files only, report incoming
+    // changes instead of deleting them, and refuse to overwrite a file at a
+    // path the incoming lane deleted unless it still holds HEAD's bytes: the
+    // merge may have deleted it and the user created a new file there. Only
+    // comparing against the merge base tells what the incoming lane changed.
+    let base_files = to_io(read_snapshot_files(store, &base))?;
+    let head_files = to_io(read_snapshot_files(store, head_snapshot))?;
+    let theirs_files = to_io(read_snapshot_files(store, &theirs))?;
+    let conflict_paths = result
+        .conflicts
+        .iter()
+        .map(|id| read_conflict(store, id).map(|conflict| conflict.path))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>();
+    let conflict_paths = to_io(conflict_paths)?;
+    let mut ambiguous = Vec::new();
+    for (path, bytes) in &head_files {
+        let deleted_by_incoming = base_files.contains_key(path) && !theirs_files.contains_key(path);
+        if !deleted_by_incoming || conflict_paths.contains(path) {
+            continue;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_file() && fs::read(path)? == *bytes => {}
+            Ok(_) => ambiguous.push(path.to_string_lossy().into_owned()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !ambiguous.is_empty() {
+        return Err(io::Error::other(format!(
+            "cannot abort: this merge was started by an older Sorrel that did not record which files it deleted, and these paths the incoming lane deletes now differ from HEAD, so they may be files you created: {}; move them aside and run `sorrel merge --abort` again (the working tree and merge state were left unchanged)",
+            ambiguous.join(", ")
+        )));
+    }
+    // Use the snapshot diff so mode-only changes (for example `chmod +x`)
+    // count as incoming changes too.
+    let incoming_changes = to_io(snapshot_diff(store, &base, &theirs))?;
+    let left_in_place = incoming_changes
+        .changes
+        .into_iter()
+        .filter(|change| {
+            matches!(
+                change.kind,
+                PathChangeKind::Added | PathChangeKind::Modified
+            )
+        })
+        .map(|change| change.path)
+        .filter(|path| {
+            theirs_files.contains_key(path)
+                && !head_files.contains_key(path)
+                && fs::symlink_metadata(path).is_ok()
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    Ok(AbortPlan::Restore {
+        from: *head_snapshot,
+        left_in_place,
+    })
+}
+
+/// Refuses to act on a MERGE_STATE that is not a regular file: it blocks
+/// other commands as a pending merge, but cannot describe one.
+fn require_regular_merge_state() -> io::Result<()> {
+    if fs::symlink_metadata(repo::merge_state_path())?.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{MERGE_STATE_NOT_REGULAR}. The working tree was left unchanged"
+    )))
+}
+
+const MERGE_STATE_NOT_REGULAR: &str =
+    "`.sorrel/MERGE_STATE` is not a regular file; inspect and remove it manually";
+
+fn merge_state_is_regular_file() -> bool {
+    fs::symlink_metadata(repo::merge_state_path()).is_ok_and(|meta| meta.is_file())
 }
 
 fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
@@ -2912,6 +3178,9 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
         store,
     } = open_repo()?;
     repo::ensure_heads_migrated()?;
+    if repo::merge_in_progress() {
+        require_regular_merge_state()?;
+    }
 
     let state = repo::load_merge_state_record()?.ok_or_else(|| {
         io::Error::other("no merge in progress (`.sorrel/MERGE_STATE` not found)")

@@ -27,22 +27,52 @@ test('landing page exposes its primary navigation and theme controls', async () 
   assert.match(html, /href="\.\/docs\/index\.html"/);
 });
 
-test('landing page presents the agent-native model and honest alpha status', async () => {
+test('landing page separates alpha, source-only, and future capabilities', async () => {
   const html = await readFile(resolve(ROOT, 'index.html'), 'utf8');
   assert.match(html, /id="model"/);
   assert.match(html, /id="architecture"/);
   assert.match(html, /class="lane-map"/);
-  assert.match(html, /Working now/);
-  assert.match(html, /Still ahead/);
-  assert.match(html, /Production Hub authentication/);
+  assert.match(html, /<h3><span><\/span>In the alpha<\/h3>/);
+  assert.match(html, /<h3><span><\/span>In source builds<\/h3>/);
+  assert.match(html, /<h3><span><\/span>Not yet<\/h3>/);
+  assert.match(html, /hosted pilot is invite-only/);
 });
 
-test('landing page primitive examples use shipped CLI commands', async () => {
+// Top-level commands of the published v0.1.0-alpha.2 CLI (`sorrel --help`).
+// The release is immutable, so commands labelled Alpha must come from this set.
+const ALPHA_COMMANDS = new Set([
+  'init', 'status', 'diff', 'log', 'change', 'lane', 'stack', 'slice', 'workflow',
+  'policy', 'grant', 'secret', 'env', 'run', 'remote', 'push', 'pull', 'merge', 'git',
+]);
+
+function sorrelCommands(text) {
+  return [...text.matchAll(/(?:^|\$ )sorrel ([a-z-]+)/gm)].map((match) => match[1]);
+}
+
+test('commands labelled Alpha exist in the published alpha CLI', async () => {
   const html = await readFile(resolve(ROOT, 'index.html'), 'utf8');
-  assert.match(html, /<code>sorrel lane create<\/code>/);
-  assert.match(html, /<code>sorrel slice create<\/code>/);
-  assert.match(html, /<code>sorrel workflow run &lt;job&gt;<\/code>/);
-  assert.match(html, /<code>sorrel secret get &lt;name&gt;<\/code>/);
+  const tagged = [...html.matchAll(/<li><code>([^<]+)<\/code><span class="avail avail-(alpha|source)">/g)];
+  assert.ok(tagged.length >= 8, 'expected tagged loop commands');
+  for (const [, command, availability] of tagged) {
+    if (availability !== 'alpha') continue;
+    for (const name of sorrelCommands(command)) {
+      assert.ok(ALPHA_COMMANDS.has(name), `${command} is labelled Alpha but is not an alpha command`);
+    }
+  }
+  // Source-only commands must not be presented as alpha features.
+  for (const [, command, availability] of tagged) {
+    if (/^sorrel (workspace|checkpoint|undo|operation)\b/.test(command)) {
+      assert.equal(availability, 'source', `${command} must be labelled Source`);
+    }
+  }
+
+  const quickstart = /<div class="terminal-card"[\s\S]*?<pre[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1];
+  assert.ok(quickstart, 'missing quickstart terminal');
+  const text = quickstart.replace(/<[^>]+>/g, '');
+  assert.match(text, /releases\/download\/v0\.1\.0-alpha\.2\/sorrel-cli-installer\.sh/);
+  const used = sorrelCommands(text);
+  assert.ok(used.length > 0);
+  for (const name of used) assert.ok(ALPHA_COMMANDS.has(name), `quickstart uses non-alpha command ${name}`);
 });
 
 test('every page uses the current Sorrel logo for its brand and favicon', async () => {

@@ -217,17 +217,26 @@ export function createAuthAdapterFromEnv(env = process.env) {
 }
 
 /**
- * @param {import('node:http').IncomingMessage} request
+ * The one bearer extraction rule for every Hub credential type, so that
+ * credential selection and verification always see the same token.
+ * @param {string | string[] | undefined} authorization
  * @returns {string | null}
  */
-function readBearer(request) {
-  const auth = request.headers.authorization;
-  const raw = Array.isArray(auth) ? auth[0] : auth;
-  if (!raw?.startsWith('Bearer ')) {
+export function bearerToken(authorization) {
+  const raw = Array.isArray(authorization) ? authorization[0] : authorization;
+  if (typeof raw !== 'string' || !raw.startsWith('Bearer ')) {
     return null;
   }
   const token = raw.slice('Bearer '.length).trim();
   return token || null;
+}
+
+/**
+ * @param {import('node:http').IncomingMessage} request
+ * @returns {string | null}
+ */
+function readBearer(request) {
+  return bearerToken(request.headers.authorization);
 }
 
 /**
