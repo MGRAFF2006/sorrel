@@ -2933,9 +2933,11 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     // Older CLIs did not record the tentative snapshot, and some of them did
     // not apply clean incoming changes either, so it is unknown which files
     // the merge wrote. Restore HEAD's tracked files only, report incoming
-    // additions instead of deleting them, and refuse to overwrite a file at a
+    // changes instead of deleting them, and refuse to overwrite a file at a
     // path the incoming lane deleted unless it still holds HEAD's bytes: the
-    // merge may have deleted it and the user created a new file there.
+    // merge may have deleted it and the user created a new file there. Only
+    // comparing against the merge base tells what the incoming lane changed.
+    let base_files = to_io(read_snapshot_files(store, &base))?;
     let head_files = to_io(read_snapshot_files(store, head_snapshot))?;
     let theirs_files = to_io(read_snapshot_files(store, &theirs))?;
     let conflict_paths = result
@@ -2946,7 +2948,8 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     let conflict_paths = to_io(conflict_paths)?;
     let mut ambiguous = Vec::new();
     for (path, bytes) in &head_files {
-        if theirs_files.contains_key(path) || conflict_paths.contains(path) {
+        let deleted_by_incoming = base_files.contains_key(path) && !theirs_files.contains_key(path);
+        if !deleted_by_incoming || conflict_paths.contains(path) {
             continue;
         }
         match fs::symlink_metadata(path) {
@@ -2967,9 +2970,13 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
         )));
     }
     let left_in_place = theirs_files
-        .into_keys()
-        .filter(|path| !head_files.contains_key(path) && fs::symlink_metadata(path).is_ok())
-        .map(|path| path.to_string_lossy().into_owned())
+        .iter()
+        .filter(|(path, bytes)| {
+            !head_files.contains_key(*path)
+                && base_files.get(*path) != Some(*bytes)
+                && fs::symlink_metadata(path).is_ok()
+        })
+        .map(|(path, _)| path.to_string_lossy().into_owned())
         .collect();
     Ok(AbortPlan::Restore {
         from: *head_snapshot,

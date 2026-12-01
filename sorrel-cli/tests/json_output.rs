@@ -1301,6 +1301,61 @@ fn merge_abort_keeps_files_created_while_resolving() {
 }
 
 #[test]
+fn merge_abort_ignores_current_lane_only_changes_for_records_without_tentative_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("a.txt"), b"base\n").unwrap();
+    std::fs::write(root.join("ours-deleted.txt"), b"base\n").unwrap();
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    let lane = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let lane_id = lane["object"]["id"].as_str().unwrap().to_owned();
+    // Changes made on the current lane only: the incoming lane neither
+    // deleted `ours-only.txt` (absent from the base) nor added
+    // `ours-deleted.txt` (unchanged from the base).
+    std::fs::write(root.join("a.txt"), b"ours\n").unwrap();
+    std::fs::write(root.join("ours-only.txt"), b"recorded\n").unwrap();
+    std::fs::remove_file(root.join("ours-deleted.txt")).unwrap();
+    command_json(root, &["change", "create", "-m", "ours", "--json"]);
+    command_json(root, &["lane", "switch", &lane_id, "--json"]);
+    std::fs::write(root.join("a.txt"), b"theirs\n").unwrap();
+    command_json(root, &["change", "create", "-m", "theirs", "--json"]);
+    command_json(root, &["lane", "switch", "lane_main", "--json"]);
+    let merge = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["merge", &lane_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "a.txt must conflict");
+    let state_path = root.join(".sorrel/MERGE_STATE");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state
+        .as_object_mut()
+        .unwrap()
+        .remove("workingSnapshot")
+        .unwrap();
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::write(root.join("ours-only.txt"), b"edited while resolving\n").unwrap();
+    std::fs::write(root.join("ours-deleted.txt"), b"my draft\n").unwrap();
+
+    let aborted = command_json(root, &["merge", "--abort", "--json"]);
+
+    assert_eq!(aborted["workingTree"], "restored");
+    assert_eq!(aborted["leftInPlace"], json!([]));
+    assert_eq!(
+        std::fs::read(root.join("ours-deleted.txt")).unwrap(),
+        b"my draft\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join("ours-only.txt")).unwrap(),
+        b"recorded\n"
+    );
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"ours\n");
+    assert!(!state_path.exists());
+}
+
+#[test]
 fn merge_abort_keeps_and_reports_incoming_paths_for_records_without_tentative_snapshot() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
