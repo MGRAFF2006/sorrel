@@ -955,6 +955,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().expect("test server address");
         let server = thread::spawn(move || {
+            // The last connection stays open until `hold` ends, so a stalled
+            // body really stalls instead of ending at EOF.
+            let mut last_stream = None;
             for response in responses {
                 let (mut stream, _) = listener.accept().expect("accept request");
                 let mut request = Vec::new();
@@ -968,8 +971,10 @@ mod tests {
                 }
                 stream.write_all(&response).expect("write response");
                 stream.flush().expect("flush response");
+                last_stream = Some(stream);
             }
             thread::sleep(hold);
+            drop(last_stream);
         });
 
         let remote = Remote {
@@ -1095,6 +1100,20 @@ mod tests {
             assert!(!message.contains("secret-token-123"), "{message}");
             assert!(!message.contains("/echo/"), "{message}");
         }
+    }
+
+    #[test]
+    fn sync_transport_errors_do_not_reflect_the_bearer_token() {
+        // An unparseable redirect target becomes a transport error whose text
+        // quotes the server-provided `Location`.
+        let (message, _) = list_refs_error(
+            b"HTTP/1.1 302 Found\r\nLocation: http://[secret-token-123/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            std::time::Duration::ZERO,
+            Some("secret-token-123"),
+        );
+        assert!(message.contains("Bad redirection"), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(!message.contains("secret-token-123"), "{message}");
     }
 
     #[test]

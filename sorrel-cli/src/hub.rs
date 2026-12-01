@@ -170,7 +170,8 @@ const ERROR_URL_MAX_CHARS: usize = 512;
 /// Other bodies are not shown, so a proxy that echoes request headers or
 /// uploads cannot put them in terminal or CI logs. The body read is bounded in
 /// bytes and time, server text is reduced to printable characters, and
-/// `bearer_token` is redacted from anything shown.
+/// `bearer_token` is redacted from anything shown, including transport-error
+/// text.
 pub(crate) fn http_error(
     error: ureq::Error,
     request_url: &str,
@@ -196,7 +197,13 @@ pub(crate) fn http_error(
                 None => io::Error::other(summary),
             }
         }
-        other => io::Error::other(other.to_string()),
+        // A transport error's text can carry server-provided data, such as a
+        // malformed redirect `Location`, so it gets the same treatment.
+        other => io::Error::other(printable(
+            &other.to_string(),
+            bearer_token,
+            ERROR_URL_MAX_CHARS + ERROR_MESSAGE_MAX_CHARS,
+        )),
     }
 }
 
