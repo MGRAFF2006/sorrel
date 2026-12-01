@@ -1967,22 +1967,47 @@ fn load_head_raw() -> io::Result<Option<Head>> {
     Ok(Some(Head { lane, snapshot }))
 }
 
-/// Resolves a user-supplied lane selector to a lane id. An exact lane id wins;
-/// otherwise the selector must name exactly one registered lane.
+/// Resolves a user-supplied lane selector to a lane id.
+///
+/// An exact lane id resolves through that lane's own registry record, so other
+/// lanes' records never affect id-based commands. Any other selector must be
+/// the name of exactly one registered lane. Name resolution reads every lane
+/// record and fails, naming the record, when one cannot be read: skipping it
+/// could resolve a name to the wrong lane.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
-    let entries = list_registry_entries(LANES_DIR)?;
-    let id_of = |entry: &Value| entry.get("id").and_then(Value::as_str).map(str::to_owned);
-    if entries
-        .iter()
-        .any(|entry| id_of(entry).as_deref() == Some(selector))
-    {
+    if valid_component(selector) && lane_exists(selector) {
         return Ok(selector.to_owned());
     }
-    let named: Vec<String> = entries
-        .iter()
-        .filter(|entry| entry.get("name").and_then(Value::as_str) == Some(selector))
-        .filter_map(id_of)
-        .collect();
+    let dir = registry_dir(LANES_DIR);
+    let mut files: Vec<PathBuf> = if dir.is_dir() {
+        fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    files.sort();
+    let mut named = Vec::new();
+    for file in files {
+        let entry: Value = fs::read(&file)
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot resolve lane name `{selector}`: lane record {} is unreadable ({error}); pass the lane id instead",
+                        file.display()
+                    ),
+                )
+            })?;
+        if entry.get("name").and_then(Value::as_str) == Some(selector) {
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                named.push(id.to_owned());
+            }
+        }
+    }
     match named.as_slice() {
         [lane_id] => Ok(lane_id.clone()),
         [] => Err(io::Error::new(
@@ -2002,18 +2027,14 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 }
 
 /// The registered name of a lane for human-facing text, falling back to its id
-/// when the lane has no readable registry entry or an empty name.
+/// when the lane's registry record is missing, unreadable or has an empty name.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
-    list_registry_entries(LANES_DIR)
+    let path = registry_dir(LANES_DIR).join(format!("{}.json", sanitize_id(lane_id)));
+    fs::read(path)
         .ok()
-        .and_then(|entries| {
-            entries.into_iter().find_map(|entry| {
-                (entry.get("id").and_then(Value::as_str) == Some(lane_id))
-                    .then(|| entry.get("name").and_then(Value::as_str).map(str::to_owned))
-                    .flatten()
-            })
-        })
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| lane_id.to_owned())
 }

@@ -974,6 +974,53 @@ fn ambiguous_or_unknown_lane_names_are_rejected_with_guidance() {
 }
 
 #[test]
+fn malformed_unrelated_lane_record_does_not_break_id_selection() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("base.txt"), b"base\n").expect("write");
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    let created = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let feature_id = created["object"]["id"]
+        .as_str()
+        .expect("lane id")
+        .to_owned();
+    std::fs::write(root.join(".sorrel/lanes/zz_broken.json"), b"{not json").expect("write");
+
+    let switched = command_json(root, &["lane", "switch", &feature_id, "--json"]);
+    assert_eq!(switched["lane"]["id"], feature_id);
+    std::fs::write(root.join("feature.txt"), b"feature\n").expect("write");
+    command_json(root, &["change", "create", "-m", "feature", "--json"]);
+    command_json(root, &["lane", "switch", "lane_main", "--json"]);
+    let merged = command_json(root, &["merge", &feature_id, "--json"]);
+    assert_eq!(merged["status"], "merged");
+    assert_eq!(merged["lane"]["id"], feature_id);
+
+    // A name cannot be resolved safely past an unreadable record; the error
+    // names that record and points at the id instead.
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+    for args in [
+        ["lane", "switch", "feature"],
+        ["merge", "feature", "--json"],
+    ] {
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("zz_broken.json"), "{stderr}");
+        assert!(stderr.contains("lane id"), "{stderr}");
+    }
+    assert_eq!(
+        head_before,
+        std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+    );
+}
+
+#[test]
 fn lane_create_requires_a_name() {
     let temp_dir = TempDir::new().expect("temp dir is available");
     command_json(temp_dir.path(), &["init", "--json"]);

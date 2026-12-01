@@ -138,9 +138,10 @@ sorrel lane switch main
 Switching refuses a dirty working tree (and leaves HEAD / files unchanged):
 
 ```bash
-echo dirty >> a.txt
+echo scratch > scratch.txt
 sorrel lane switch agent/feature
 # sorrel: working tree has uncommitted changes; ...   (exit 1)
+rm scratch.txt
 ```
 
 ## 7. Merge another lane into the active lane
@@ -154,13 +155,10 @@ active head (and `HEAD`) advance to theirs and the working tree is restored.
 JSON reports `"fastForward": true`:
 
 ```bash
-sorrel lane create --name agent/feature
-sorrel lane switch agent/feature
-echo feature > feature.txt
-sorrel change create -m "feature work"
-sorrel lane switch main
+# Still on main, which has not moved since `agent/feature` was created in
+# section 6; that lane holds the "feature work" change.
 sorrel merge agent/feature
-# Fast-forwarded to <snapshot> (merged <lane-id>)
+# Fast-forwarded to <snapshot> (merged agent/feature (<lane-id>))
 ```
 
 **Clean three-way merge** — disjoint edits on two lanes produce a merge Change

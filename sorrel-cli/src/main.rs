@@ -3112,8 +3112,9 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
                 "change": Value::Null,
             }),
             human: format!(
-                "Fast-forwarded to {} (merged {lane_id})",
-                &theirs_hex[..theirs_hex.len().min(12)]
+                "Fast-forwarded to {} (merged {})",
+                &theirs_hex[..theirs_hex.len().min(12)],
+                lane_label(selector, lane_id)
             ),
         });
     }
@@ -3200,7 +3201,10 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
                 "diff": changes,
             },
         }),
-        human: format!("Merged {lane_id} ({change_id}; {total} path(s))"),
+        human: format!(
+            "Merged {} ({change_id}; {total} path(s))",
+            lane_label(selector, lane_id)
+        ),
     })
 }
 
