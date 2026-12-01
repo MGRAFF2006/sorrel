@@ -106,8 +106,11 @@ SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
+```
 
-# When you are done, from the same directory:
+When you are done, stop it from the same directory:
+
+```sh
 SORREL_VERSION=<VERSION> \
 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down
 ```
@@ -147,22 +150,22 @@ are not available yet.
 
 Lane commands take the lane id, not the name. The example reads it with
 [`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name feature`,
-then `sorrel lane list`, and set `LANE=<id>` yourself. File edits are chained
-with `&&` so a failed step stops before writing in the wrong directory or
-recording on the wrong lane.
+then `sorrel lane list`, and set `LANE=<id>` yourself. The block is one `&&`
+chain: if any step fails (for example because `/tmp/sorrel-demo` already
+exists), nothing after it runs, so nothing is written or recorded in the wrong
+place.
 
 ```sh
 mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo &&
 sorrel init &&
 echo hello > a.txt &&
 sorrel status &&
-sorrel change create -m "add a.txt"
-sorrel diff          # after more edits
-sorrel log
+sorrel change create -m "add a.txt" &&
+sorrel log &&
 
 # Lanes + merge
-LANE=$(sorrel lane create --name feature --json | jq -r .object.id)
-sorrel lane list
+LANE=$(sorrel lane create --name feature --json | jq -r .object.id) &&
+sorrel lane list &&
 sorrel lane switch "$LANE" &&
 echo feature > b.txt &&
 sorrel change create -m "add b" &&

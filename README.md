@@ -85,22 +85,23 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/
 
 Lane commands take the lane id. These examples read it with
 [`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name <name>`,
-then `sorrel lane list`, and set `LANE=<id>` yourself before continuing. Each
-block chains its file edits with `&&`, so a failed step stops before anything is
-written in the wrong directory or recorded on the wrong lane.
+then `sorrel lane list`, and set `LANE=<id>` yourself before continuing. The
+block is one `&&` chain: if any step fails (for example because `sorrel-demo`
+already exists), nothing after it runs, so nothing is written or recorded in
+the wrong place.
 
 ```sh
 mkdir sorrel-demo && cd sorrel-demo &&
 sorrel init &&
 echo "hello" > notes.txt &&
-sorrel change create -m "Add notes"
+sorrel change create -m "Add notes" &&
 
 # Give the agent its own lane
-LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id)
+LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id) &&
 sorrel lane switch "$LANE" &&
 echo "agent edit" >> notes.txt &&
 sorrel diff &&
-sorrel change create -m "Agent: extend notes"
+sorrel change create -m "Agent: extend notes" &&
 
 # Back on main, the agent's edit is not there until you merge it
 sorrel lane switch lane_main &&
@@ -139,14 +140,14 @@ stop here rather than pushing to whatever is listening.
 
 ```sh
 # Back in sorrel-demo: push, then submit a lane as a review proposal
-cd ../sorrel-demo
-sorrel remote add origin http://127.0.0.1:3000
-sorrel push origin
-LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id)
+cd ../sorrel-demo &&
+sorrel remote add origin http://127.0.0.1:3000 &&
+sorrel push origin &&
+LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id) &&
 sorrel lane switch "$LANE" &&
 echo "test plan" > tests.txt &&
 sorrel change create -m "Agent: add test plan" &&
-sorrel lane submit --title "Add test plan"
+sorrel lane submit --title "Add test plan" &&
 sorrel lane switch lane_main
 ```
 
