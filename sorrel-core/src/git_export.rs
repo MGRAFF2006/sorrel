@@ -368,6 +368,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// When set, removing the next incomplete file fails.
     static FAIL_NEXT_FILE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, checking whether the next incomplete file is still at its
+    /// path fails, as a lookup in a directory that lost search permission
+    /// would.
+    static FAIL_NEXT_IDENTITY_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Writes `bytes` to the newly created checkout file at `path`.
@@ -451,7 +455,7 @@ fn write_missing_file(
         let created = handle.metadata();
         drop(handle);
         let cleanup = created.and_then(|created| {
-            if still_at_path(&created, &path) {
+            if still_at_path(&created, &path)? {
                 remove_incomplete_file(&path)
             } else {
                 Ok(())
@@ -469,20 +473,29 @@ fn write_missing_file(
     Ok(())
 }
 
-/// Whether `path` still refers to the file described by `created`. Only Unix
-/// exposes a file identity to compare; elsewhere the path is assumed
-/// unchanged.
-fn still_at_path(created: &fs::Metadata, path: &Path) -> bool {
+/// Whether `path` still refers to the file described by `created`: false
+/// when another file replaced it or nothing is there any more. A lookup that
+/// fails for another reason is an error, so the caller reports that the
+/// incomplete file may remain. Only Unix exposes a file identity to compare;
+/// elsewhere the path is assumed unchanged.
+fn still_at_path(created: &fs::Metadata, path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    if FAIL_NEXT_IDENTITY_CHECK.take() {
+        return Err(io::Error::other("injected identity check failure"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::symlink_metadata(path)
-            .is_ok_and(|now| now.dev() == created.dev() && now.ino() == created.ino())
+        match fs::symlink_metadata(path) {
+            Ok(now) => Ok(now.dev() == created.dev() && now.ino() == created.ino()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = (created, path);
-        true
+        Ok(true)
     }
 }
 
@@ -1181,6 +1194,30 @@ mod tests {
         std::fs::rename(dest.path().join("a.txt"), dest.path().join("a.txt.partial")).unwrap();
         git_export(&store, GitExportOptions::new(dest.path(), tip)).expect("retry");
         assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"aaaa\n");
+    }
+
+    #[test]
+    fn first_checkout_names_an_incomplete_file_it_cannot_identify() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("a.txt", b"aaaa\n")]);
+        let dest = TempDir::new().unwrap();
+        git2::Repository::init(dest.path()).unwrap();
+        FAIL_NEXT_FILE_WRITE.set(Some(Box::new(|_| {})));
+        FAIL_NEXT_IDENTITY_CHECK.set(true);
+
+        let message = git_export(&store, GitExportOptions::new(dest.path(), tip))
+            .unwrap_err()
+            .to_string();
+
+        assert!(message.contains("injected write failure"), "{message}");
+        assert!(
+            message.contains("a.txt") && message.contains("move it aside"),
+            "the error names the file that may remain: {message}"
+        );
+        assert!(
+            dest.path().join("a.txt").exists(),
+            "an unverified file is kept"
+        );
     }
 
     #[cfg(unix)]
