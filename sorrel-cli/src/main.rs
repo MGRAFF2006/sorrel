@@ -662,11 +662,18 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         );
     // Taking the lock creates `.sorrel/`, so a first import runs its own
     // read-only checks before that: a refused first import leaves no metadata.
-    if let Commands::Git {
-        command: GitCommand::Import(args),
-    } = &command
-    {
-        if !repo::is_initialized() {
+    // When the lock file already exists, another command may hold it; taking
+    // the lock then creates nothing, so take it first to report a busy
+    // workspace and run the checks under it.
+    let first_git_import = match &command {
+        Commands::Git {
+            command: GitCommand::Import(args),
+        } if !repo::is_initialized() => Some(args),
+        _ => None,
+    };
+    let preflight_under_lock = root.join("write.lock").exists();
+    if let Some(args) = first_git_import {
+        if !preflight_under_lock {
             preflight_first_git_import(args)?;
         }
     }
@@ -679,6 +686,11 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
+    if let Some(args) = first_git_import {
+        if preflight_under_lock {
+            preflight_first_git_import(args)?;
+        }
+    }
     match command {
         Commands::Workspace { command } => {
             let json = match command {
