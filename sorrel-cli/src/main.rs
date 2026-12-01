@@ -2381,7 +2381,6 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
     } else {
         args.path.clone()
     };
-    let branch = default_git_branch(&git_path, args.branch)?;
 
     let RepoContext {
         store,
@@ -2393,6 +2392,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
     let head_id = head_snapshot_id(&head)?;
 
     let sha_map = load_git_sha_map()?;
+    let branch = default_git_branch(&git_path, args.branch)?;
     let git_tip = git_branch_tip(&git_path, &branch);
 
     match (git_tip.as_deref(), head_id) {
@@ -2629,7 +2629,7 @@ fn git_sync_push(
     // Colocated checkouts keep the synced branch checked out; refresh the Git
     // index so `git status` stays clean after the ref moved (worktree already
     // matches the exported content).
-    if matches!(git_checked_out_branch(git_path), Ok(Some(checked_out)) if checked_out == branch) {
+    if git_checked_out_branch(git_path).as_deref() == Some(branch) {
         git_reset_index(git_path, &exported.head_git_sha);
     }
 
@@ -2837,38 +2837,12 @@ fn write_git_sync_map(
     repo::write_json_atomic(&repo::git_map_path(), &value)
 }
 
-/// Environment variables that make `git` operate on a repository other than
-/// the one in its working directory (for example `GIT_DIR` exported by a Git
-/// hook or a wrapper script).
-const GIT_REPOSITORY_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_IMPLICIT_WORK_TREE",
-];
-
-/// A `git` command for the repository at `git_path` itself, which is the one
-/// `git export` writes through libgit2, never one selected by the inherited
-/// environment.
-fn git_command(git_path: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
-    command.current_dir(git_path);
-    for name in GIT_REPOSITORY_ENV {
-        command.env_remove(name);
-    }
-    command
-}
-
 /// Resolves the full SHA of `refs/heads/<branch>`, or `None` when the branch
 /// (or repository) does not exist.
 fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
-    let output = git_command(git_path)
+    let output = std::process::Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .current_dir(git_path)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -2882,84 +2856,49 @@ fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
     }
 }
 
-/// The branch Git export/sync uses when `--branch` is omitted: the branch
-/// checked out in the target repository (so a `master` checkout is not left
-/// behind while a new `main` advances), or `main` for a new or detached one.
+/// The branch `git export`/`git sync` update when `--branch` is omitted: the
+/// branch checked out in the repository at `git_path`, or `main` when there is
+/// none (not a repository yet, or a detached HEAD).
 fn default_git_branch(git_path: &Path, explicit: Option<String>) -> io::Result<String> {
     if let Some(branch) = explicit {
         return Ok(branch);
     }
-    Ok(git_checked_out_branch(git_path)?.unwrap_or_else(|| "main".to_owned()))
-}
-
-/// Whether `git_path` is itself a Git repository (a working tree with `.git`,
-/// or a bare repository) rather than a plain directory inside some other
-/// checkout, which `git` would otherwise resolve by searching upwards.
-fn is_git_repository_root(git_path: &Path) -> bool {
-    git_path.join(".git").exists()
-        || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir())
-}
-
-/// Returns the branch checked out in the repository rooted at `git_path`
-/// (also when it is still unborn), or `None` when `git_path` is not a
-/// repository of its own or its HEAD is detached.
-///
-/// Fails instead of guessing when Git cannot tell: `git` cannot be run, Git
-/// reports an error, or the branch name is not valid UTF-8 (Git allows such
-/// names on Unix, but Sorrel cannot name that branch), so the caller never
-/// silently updates a branch other than the checked-out one.
-fn git_checked_out_branch(git_path: &Path) -> io::Result<Option<String>> {
-    if !is_git_repository_root(git_path) {
-        return Ok(None);
-    }
-    // The full ref name: `--short` abbreviates to `heads/<name>` when a tag of
-    // the same name exists.
-    let output = git_command(git_path)
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .output()
-        .map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "could not run git to find the branch checked out in {} ({error}); \
-                     install Git or pass --branch",
-                    git_path.display()
-                ),
-            )
-        })?;
-    if !output.status.success() {
-        // `--quiet` exits 1 without output when HEAD is detached.
-        if output.status.code() == Some(1) {
-            return Ok(None);
-        }
-        return Err(io::Error::other(format!(
-            "could not find the branch checked out in {}: {}; pass --branch",
-            git_path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let refname = String::from_utf8(output.stdout).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
+    match sorrel_core::git_head_branch(git_path) {
+        Ok(branch) => Ok(branch.unwrap_or_else(|| "main".to_owned())),
+        Err(error) => Err(io::Error::new(
+            error.kind(),
             format!(
-                "the branch checked out in {} has a name that is not valid UTF-8; \
-                 pass --branch to choose the branch to update",
+                "could not determine the branch checked out in {}: {error}; pass --branch",
                 git_path.display()
             ),
-        )
-    })?;
-    Ok(refname
-        .trim_end_matches('\n')
-        .strip_prefix("refs/heads/")
-        .filter(|branch| !branch.is_empty())
-        .map(str::to_owned))
+        )),
+    }
+}
+
+/// Returns the branch checked out at `git_path`, if HEAD is a symbolic ref.
+fn git_checked_out_branch(git_path: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(git_path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch)
+    }
 }
 
 /// Best-effort `git reset --mixed <sha>` to refresh a colocated index after the
 /// checked-out branch ref moved (the worktree already matches the new commit).
 fn git_reset_index(git_path: &Path, sha: &str) {
-    let _ = git_command(git_path)
+    let _ = std::process::Command::new("git")
         .args(["reset", "--quiet", "--mixed", sha])
+        .current_dir(git_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

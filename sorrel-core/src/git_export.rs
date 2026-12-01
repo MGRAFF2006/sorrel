@@ -244,6 +244,45 @@ pub fn git_export_with_force(
     })
 }
 
+/// Returns the branch checked out in the Git repository at exactly `path`
+/// (also when that branch has no commits yet), for callers that update "the
+/// current branch" by default.
+///
+/// The repository is opened exactly as [`git_export`] opens its destination:
+/// `path` itself (a working tree with `.git`, a linked worktree, or a bare or
+/// admin directory), without searching parent directories and without reading
+/// `GIT_DIR` or other `GIT_*` environment variables.
+///
+/// Returns `Ok(None)` when `path` is not a Git repository or its `HEAD` is
+/// detached (or names something other than a local branch). Fails when the
+/// repository exists but cannot be read, or when the branch name is not valid
+/// UTF-8 (Git allows such names on Unix).
+pub fn git_head_branch(path: &Path) -> io::Result<Option<String>> {
+    // `Repository::open` is `git_repository_open_ext` with `NO_SEARCH` and
+    // without `FROM_ENV`, exactly as `open_or_init_repository` opens it.
+    let repo = match git2::Repository::open(path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(io::Error::other(error.message().to_owned())),
+    };
+    let head = repo
+        .find_reference("HEAD")
+        .map_err(|error| io::Error::other(error.message().to_owned()))?;
+    let Some(target) = head.symbolic_target_bytes() else {
+        return Ok(None);
+    };
+    let Some(branch) = target.strip_prefix(b"refs/heads/") else {
+        return Ok(None);
+    };
+    match std::str::from_utf8(branch) {
+        Ok(branch) => Ok(Some(branch.to_owned())),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the checked-out branch name is not valid UTF-8",
+        )),
+    }
+}
+
 fn open_or_init_repository(
     path: &std::path::Path,
     init_if_missing: bool,
@@ -1461,5 +1500,26 @@ mod tests {
             std::fs::read_to_string(dest.path().join("x.txt")).unwrap(),
             "hello\n"
         );
+    }
+
+    #[test]
+    fn head_branch_reads_exactly_the_given_repository() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        assert_eq!(git_head_branch(&root.join("missing")).unwrap(), None);
+
+        git(root, &["init", "--quiet", "--initial-branch", "trunk"]);
+        // Unborn branch.
+        assert_eq!(git_head_branch(root).unwrap().as_deref(), Some("trunk"));
+        // A plain directory inside the checkout is not a repository itself.
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert_eq!(git_head_branch(&nested).unwrap(), None);
+
+        fs::write(root.join("a.txt"), b"one\n").unwrap();
+        git(root, &["add", "a.txt"]);
+        git(root, &["commit", "--quiet", "-m", "first"]);
+        git(root, &["checkout", "--quiet", "--detach"]);
+        assert_eq!(git_head_branch(root).unwrap(), None);
     }
 }

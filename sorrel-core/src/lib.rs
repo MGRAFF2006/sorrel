@@ -37,8 +37,8 @@ pub use conflict::{
 };
 pub use dag::{DagError, DagResult};
 pub use git_export::{
-    git_export, git_export_with_force, ExportResult, ExportedCommit, GitExportError,
-    GitExportOptions, GitExportResult,
+    git_export, git_export_with_force, git_head_branch, ExportResult, ExportedCommit,
+    GitExportError, GitExportOptions, GitExportResult,
 };
 pub use git_import::{
     git_import, git_worktree_differs_from_ref, validate_git_import, GitImportError,

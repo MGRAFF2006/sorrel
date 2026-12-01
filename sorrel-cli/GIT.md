@@ -72,10 +72,20 @@ Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Branch to update (default: the branch checked out in the destination repository, else `main`) |
+| `--branch <name>` | Branch to update (default: the branch checked out in the destination, else `main`) |
 | `--snapshot <id>` | Snapshot tip (default HEAD) |
 | `--force` | Allow a non-fast-forward update of the destination branch |
 | `--json` | Structured output |
+
+Without `--branch`, `git export` and `git sync` use the branch checked out in
+the destination repository, even if it has no commits yet: for a bare
+repository the branch its `HEAD` names, for a linked worktree (or its
+`.git/worktrees/<name>` directory) that worktree's branch. Choosing it reads
+only the given path, not parent directories or `GIT_DIR` and other `GIT_*`
+environment variables. A path that is not a Git repository yet, or a detached
+`HEAD`, gives `main`. If the destination repository cannot be read, or the
+checked-out branch name is not valid UTF-8, the command stops before writing
+anything; pass `--branch` then.
 
 An existing branch must be an ancestor of the actual exported Git commit (or
 already equal to it), regardless of whether a mapping exists. If Git gained
@@ -84,16 +94,6 @@ commits independently, import or sync them before exporting, or explicitly use
 destination does not authorize an overwrite. Failed ancestry checks leave the
 destination branch and Sorrel mapping unchanged; newly generated Git objects
 may remain unreachable in the destination object database.
-
-Without `--branch`, export updates the branch checked out in the destination
-repository (for a bare repository, the branch its `HEAD` names), even if that
-branch has no commits yet. A destination that is not a Git repository of its
-own, or whose `HEAD` is detached, gets `main`. Export stops before writing
-anything if `git` cannot be run on an existing destination repository, or if
-the checked-out branch has a name that is not valid UTF-8; pass `--branch`
-then. Export moves only the branch: when that branch is checked out in a
-non-bare destination, its Git index is not updated, so `git status` there shows
-the previous tree as staged changes (a `git sync` push refreshes it; see below).
 
 When the destination is a non-bare repository with no commits yet (for example
 right after `git init`), export, and the first `git sync` push, also check out
@@ -154,13 +154,12 @@ Notes:
   `--force` is passed.
 - In a colocated checkout the Git index is refreshed after a push so
   `git status` stays clean.
-- Without `--branch`, sync picks the branch the same way as export.
 
 Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Git branch to keep in sync (default: the branch checked out in that repository, else `main`) |
+| `--branch <name>` | Git branch to keep in sync (default: the branch checked out in that repository, else `main`; chosen as for export) |
 | `--force` | Restore the working tree even when it has uncommitted changes |
 | `--json` | Structured output (`status`: `up-to-date` / `pulled` / `pushed` / `diverged`) |
 

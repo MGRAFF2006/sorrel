@@ -372,35 +372,6 @@ fn default_branch_comes_from_the_destination_not_an_inherited_git_dir() {
     assert_eq!(git_stdout(other, &["for-each-ref"]).trim(), "");
 }
 
-#[test]
-fn export_into_an_existing_repository_requires_the_git_executable() {
-    let temp = TempDir::new().expect("temp");
-    let root = temp.path();
-    let empty_path = TempDir::new().expect("empty PATH");
-    colocated_workspace(root);
-    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
-    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
-    let before = git_stdout(root, &["rev-parse", "refs/heads/main"]);
-
-    let output = Command::cargo_bin("sorrel")
-        .expect("sorrel binary")
-        .current_dir(root)
-        .env("PATH", empty_path.path())
-        .args(["git", "export", "--json"])
-        .output()
-        .expect("run sorrel");
-    assert!(
-        !output.status.success(),
-        "export must not guess the checked-out branch"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("could not run git"),
-        "unexpected error: {stderr}"
-    );
-    assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/main"]), before);
-}
-
 /// A colocated Git checkout on `master` with one imported commit (`a.txt`).
 fn imported_checkout(root: &Path) {
     git(root, &["init", "--quiet", "--initial-branch", "master"]);
@@ -522,4 +493,175 @@ fn a_checked_out_branch_name_that_is_not_utf8_stops_before_writing() {
     assert_eq!(refs(), refs_before);
     assert_eq!(map(), map_before);
     assert_eq!(git_stdout(root, &["branch", "--list", "main"]).trim(), "");
+}
+
+/// A separate Sorrel workspace with one change, plus a non-bare Git repository
+/// at `dest` (checked out on `master`) holding that change exported.
+fn exported_mirror(source: &Path, dest: &Path) {
+    sorrel_json(source, &["init", "--json"]);
+    std::fs::write(source.join("a.txt"), b"one\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "first", "--json"]);
+    git(dest, &["init", "--quiet", "--initial-branch", "master"]);
+    let dest_arg = dest.to_str().unwrap();
+    let exported = sorrel_json(source, &["git", "export", dest_arg, "--json"]);
+    assert_eq!(exported["branch"], "master");
+}
+
+fn record(source: &Path, content: &[u8], message: &str) {
+    std::fs::write(source.join("a.txt"), content).unwrap();
+    sorrel_json(source, &["change", "create", "-m", message, "--json"]);
+}
+
+#[test]
+fn linked_worktree_and_its_admin_dir_default_to_that_worktrees_branch() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let dest_temp = TempDir::new().expect("dest");
+    let main_checkout = dest_temp.path().join("main");
+    std::fs::create_dir(&main_checkout).unwrap();
+    exported_mirror(source, &main_checkout);
+    git(
+        &main_checkout,
+        &["worktree", "add", "--quiet", "-b", "feature", "../linked"],
+    );
+    let linked = dest_temp.path().join("linked");
+    let admin = main_checkout.join(".git").join("worktrees").join("linked");
+    assert!(admin.join("commondir").is_file());
+
+    record(source, b"two\n", "second");
+    let synced = sorrel_json(source, &["git", "sync", linked.to_str().unwrap(), "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(synced["branch"], "feature");
+
+    record(source, b"three\n", "third");
+    let exported = sorrel_json(
+        source,
+        &["git", "export", admin.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(exported["branch"], "feature");
+
+    assert_eq!(
+        git_stdout(
+            &main_checkout,
+            &["log", "-1", "--format=%s", "refs/heads/feature"]
+        )
+        .trim(),
+        "third"
+    );
+    assert_eq!(
+        git_stdout(
+            &main_checkout,
+            &["log", "-1", "--format=%s", "refs/heads/master"]
+        )
+        .trim(),
+        "first"
+    );
+    assert_eq!(
+        git_stdout(&main_checkout, &["branch", "--list", "main"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn an_empty_git_dir_nested_in_a_checkout_does_not_inherit_the_parents_branch() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let parent_temp = TempDir::new().expect("parent");
+    let parent = parent_temp.path();
+    git(
+        parent,
+        &["init", "--quiet", "--initial-branch", "parentbranch"],
+    );
+    std::fs::write(parent.join("p.txt"), b"parent\n").unwrap();
+    git(parent, &["add", "p.txt"]);
+    git(parent, &["commit", "--quiet", "-m", "parent"]);
+    let parent_refs = git_stdout(parent, &["for-each-ref"]);
+    let nested = parent.join("nested");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+
+    sorrel_json(source, &["init", "--json"]);
+    record(source, b"one\n", "first");
+    let exported = sorrel_json(
+        source,
+        &["git", "export", nested.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(exported["branch"], "main");
+    assert_eq!(git_stdout(parent, &["for-each-ref"]), parent_refs);
+}
+
+#[test]
+fn a_bare_destination_is_read_even_with_safe_bare_repository_explicit() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let dest_temp = TempDir::new().expect("dest");
+    git(
+        dest_temp.path(),
+        &[
+            "init",
+            "--quiet",
+            "--bare",
+            "--initial-branch",
+            "trunk",
+            "mirror.git",
+        ],
+    );
+    let dest = dest_temp.path().join("mirror.git");
+    let home = TempDir::new().expect("home");
+    std::fs::write(
+        home.path().join(".gitconfig"),
+        b"[safe]\n\tbareRepository = explicit\n",
+    )
+    .unwrap();
+
+    sorrel_json(source, &["init", "--json"]);
+    record(source, b"one\n", "first");
+    let output = Command::cargo_bin("sorrel")
+        .expect("sorrel binary")
+        .current_dir(source)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .args(["git", "export", dest.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run sorrel");
+    assert!(
+        output.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let exported: Value = serde_json::from_slice(&output.stdout).expect("json stdout");
+    assert_eq!(exported["branch"], "trunk");
+    assert_eq!(
+        git_stdout(
+            &dest,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        )
+        .trim(),
+        "refs/heads/trunk"
+    );
+}
+
+/// Choosing the branch must not change how a push treats the checked-out
+/// index: with a tag that shares the branch name, `git sync --branch main`
+/// keeps index-only content exactly as before this option became optional.
+#[test]
+fn explicit_main_with_a_same_named_tag_keeps_the_index_as_before() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    colocated_workspace(root);
+    git(root, &["tag", "main"]);
+    std::fs::write(root.join("staged.txt"), b"staged\n").unwrap();
+    git(root, &["add", "staged.txt"]);
+    std::fs::remove_file(root.join("staged.txt")).unwrap();
+
+    record(root, b"two\n", "second");
+    let synced = sorrel_json(root, &["git", "sync", "--branch", "main", "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(
+        git_stdout(root, &["log", "-1", "--format=%s", "refs/heads/main"]).trim(),
+        "second"
+    );
+    assert_eq!(
+        git_stdout(root, &["ls-files", "--", "staged.txt"]).trim(),
+        "staged.txt"
+    );
 }
