@@ -1967,6 +1967,57 @@ fn load_head_raw() -> io::Result<Option<Head>> {
     Ok(Some(Head { lane, snapshot }))
 }
 
+/// Resolves a user-supplied lane selector to a lane id. An exact lane id wins;
+/// otherwise the selector must name exactly one registered lane.
+pub fn resolve_lane(selector: &str) -> io::Result<String> {
+    let entries = list_registry_entries(LANES_DIR)?;
+    let id_of = |entry: &Value| entry.get("id").and_then(Value::as_str).map(str::to_owned);
+    if entries
+        .iter()
+        .any(|entry| id_of(entry).as_deref() == Some(selector))
+    {
+        return Ok(selector.to_owned());
+    }
+    let named: Vec<String> = entries
+        .iter()
+        .filter(|entry| entry.get("name").and_then(Value::as_str) == Some(selector))
+        .filter_map(id_of)
+        .collect();
+    match named.as_slice() {
+        [lane_id] => Ok(lane_id.clone()),
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "lane `{selector}` does not exist; run `sorrel lane list` to see lane names and ids"
+            ),
+        )),
+        ids => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "lane name `{selector}` is ambiguous; use one of these lane ids: {}",
+                ids.join(", ")
+            ),
+        )),
+    }
+}
+
+/// The registered name of a lane for human-facing text, falling back to its id
+/// when the lane has no readable registry entry or an empty name.
+#[must_use]
+pub fn lane_display_name(lane_id: &str) -> String {
+    list_registry_entries(LANES_DIR)
+        .ok()
+        .and_then(|entries| {
+            entries.into_iter().find_map(|entry| {
+                (entry.get("id").and_then(Value::as_str) == Some(lane_id))
+                    .then(|| entry.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .flatten()
+            })
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| lane_id.to_owned())
+}
+
 /// Returns true when a lane registry entry exists for `lane_id`.
 #[must_use]
 pub fn lane_exists(lane_id: &str) -> bool {

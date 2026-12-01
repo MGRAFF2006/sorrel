@@ -202,6 +202,8 @@ fn run_lane_submit(authenticated: bool) {
         .unwrap()
         .starts_with("prop_"));
     assert_eq!(submit["proposal"]["status"], "open");
+    // The default title names the lane, not its 64-character id.
+    assert_eq!(submit["proposal"]["title"], "Submit feature");
     assert_eq!(submit["proposal"]["syncRepoId"], repo_id);
     assert!(submit["uploaded"].as_u64().unwrap() > 0);
     assert!(submit["proposal"]["targetSnapshot"].is_string());

@@ -902,6 +902,94 @@ fn lane_switch_to_missing_lane_fails() {
 }
 
 #[test]
+fn lane_switch_and_merge_accept_a_unique_lane_name() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("base.txt"), b"base\n").expect("write");
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    let created = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let feature_id = created["object"]["id"]
+        .as_str()
+        .expect("lane id")
+        .to_owned();
+
+    let switched = command_json(root, &["lane", "switch", "feature", "--json"]);
+    assert_eq!(switched["lane"]["id"], feature_id);
+    std::fs::write(root.join("feature.txt"), b"feature\n").expect("write");
+    command_json(root, &["change", "create", "-m", "feature", "--json"]);
+
+    // The default lane is addressable by its name too.
+    let back = command_json(root, &["lane", "switch", "main", "--json"]);
+    assert_eq!(back["lane"]["id"], "lane_main");
+    assert!(!root.join("feature.txt").exists());
+
+    let merged = command_json(root, &["merge", "feature", "--json"]);
+    assert_eq!(merged["status"], "merged");
+    assert_eq!(merged["lane"]["id"], feature_id);
+    assert!(root.join("feature.txt").is_file());
+}
+
+#[test]
+fn ambiguous_or_unknown_lane_names_are_rejected_with_guidance() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    let first = command_json(root, &["lane", "create", "--name", "dup", "--json"]);
+    // Two lanes share the name but start from different snapshots.
+    std::fs::write(root.join("a.txt"), b"a\n").expect("write");
+    command_json(root, &["change", "create", "-m", "a", "--json"]);
+    let second = command_json(root, &["lane", "create", "--name", "dup", "--json"]);
+    assert_ne!(first["object"]["id"], second["object"]["id"]);
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+
+    for args in [["lane", "switch", "dup"], ["merge", "dup", "--json"]] {
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("ambiguous"), "{stderr}");
+        for lane in [&first, &second] {
+            let id = lane["object"]["id"].as_str().unwrap();
+            assert!(stderr.contains(id), "{stderr}");
+        }
+    }
+
+    let unknown = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["lane", "switch", "nope"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("sorrel lane list"));
+    assert_eq!(
+        head_before,
+        std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+    );
+}
+
+#[test]
+fn lane_create_requires_a_name() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    command_json(temp_dir.path(), &["init", "--json"]);
+    let output = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(temp_dir.path())
+        .args(["lane", "create"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--name"));
+    let lanes = command_json(temp_dir.path(), &["lane", "list", "--json"]);
+    assert_eq!(lanes["count"], 1, "no lane may be created without a name");
+}
+
+#[test]
 fn lane_heads_advance_independently() {
     let temp_dir = TempDir::new().expect("temp dir is available");
     command_json(temp_dir.path(), &["init", "--json"]);

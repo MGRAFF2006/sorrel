@@ -117,19 +117,21 @@ sorrel lane list
 
 Create a feature lane (it starts at the current HEAD snapshot), switch to it on
 a clean tree, record work there, then switch back — the working tree is restored
-to that lane's head and `.sorrel/` is left untouched:
+to that lane's head and `.sorrel/` is left untouched. `lane switch` and `merge`
+accept a lane id or a lane name that matches exactly one lane; an ambiguous name
+lists the matching ids to choose from:
 
 ```bash
 sorrel lane create --name agent/feature
 # Created lane agent/feature (<lane-id>)
 
-sorrel lane switch <lane-id>
-# Switched to lane <lane-id> at <snapshot>
+sorrel lane switch agent/feature
+# Switched to lane agent/feature (<lane-id>) at <snapshot>
 
 echo feature > feature.txt
 sorrel change create -m "feature work"
 
-sorrel lane switch lane_main
+sorrel lane switch main
 # feature.txt is gone; main's files are restored
 ```
 
@@ -137,13 +139,13 @@ Switching refuses a dirty working tree (and leaves HEAD / files unchanged):
 
 ```bash
 echo dirty >> a.txt
-sorrel lane switch <lane-id>
+sorrel lane switch agent/feature
 # sorrel: working tree has uncommitted changes; ...   (exit 1)
 ```
 
 ## 7. Merge another lane into the active lane
 
-`sorrel merge <lane-id>` merges the target lane's head into the active lane.
+`sorrel merge <lane>` merges the target lane's head into the active lane.
 It resolves `ours` = active head, `theirs` = target head, and
 `base = merge_base(ours, theirs)`.
 
@@ -153,11 +155,11 @@ JSON reports `"fastForward": true`:
 
 ```bash
 sorrel lane create --name agent/feature
-sorrel lane switch <lane-id>
+sorrel lane switch agent/feature
 echo feature > feature.txt
 sorrel change create -m "feature work"
-sorrel lane switch lane_main
-sorrel merge <lane-id>
+sorrel lane switch main
+sorrel merge agent/feature
 # Fast-forwarded to <snapshot> (merged <lane-id>)
 ```
 
