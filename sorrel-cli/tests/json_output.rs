@@ -1171,6 +1171,53 @@ fn lane_name_match_whose_id_does_not_match_its_filename_is_rejected() {
     assert!(!root.join("other.txt").exists());
 }
 
+#[test]
+fn lane_name_match_with_noncanonical_id_is_rejected() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("base.txt"), b"base\n").expect("write");
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    std::fs::write(root.join("main.txt"), b"main\n").expect("write");
+    command_json(root, &["change", "create", "-m", "main", "--json"]);
+    command_json(root, &["lane", "switch", "feature", "--json"]);
+    assert!(!root.join("main.txt").exists());
+
+    // `lane+main` matches its filename stem, but it is not a lane id the CLI
+    // writes; the head lookup would sanitize it to `lane_main`.
+    let record = root.join(".sorrel/lanes/lane+main.json");
+    std::fs::write(
+        &record,
+        serde_json::to_vec(&json!({ "kind": "Lane", "id": "lane+main", "name": "orphan" }))
+            .expect("json"),
+    )
+    .expect("write");
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+
+    for args in [["merge", "orphan", "--json"], ["lane", "switch", "orphan"]] {
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("lane+main.json"), "{stderr}");
+        assert!(stderr.contains("not a valid lane id"), "{stderr}");
+        assert_eq!(
+            head_before,
+            std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+        );
+        assert!(!root.join("main.txt").exists());
+        assert_eq!(
+            std::fs::read(root.join("base.txt")).expect("read"),
+            b"base\n"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn fifo_lane_record_is_rejected_without_blocking() {
@@ -1899,7 +1946,8 @@ fn merge_unrelated_histories_errors() {
     let orphan = write_snapshot(&store, tree.id, options).expect("orphan snapshot");
     let orphan_hex = orphan.id.to_hex();
 
-    let orphan_lane = "lane_orphan";
+    // A hand-written lane record must use lane id syntax to be selectable.
+    let orphan_lane = "0f".repeat(32);
     let lane_entry = json!({
         "kind": "Lane",
         "id": orphan_lane,
@@ -1925,7 +1973,6 @@ fn merge_unrelated_histories_errors() {
     let output = Command::cargo_bin("sorrel")
         .expect("sorrel binary is available")
         .current_dir(temp_dir.path())
-        // `lane_orphan` is not an id the CLI writes, so select it by name.
         .args(["merge", "orphan", "--json"])
         .output()
         .expect("run merge");

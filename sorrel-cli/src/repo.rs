@@ -2012,8 +2012,10 @@ fn read_lane_record(path: &Path) -> io::Result<Value> {
 /// Every other selector is a lane name and never becomes a filename: it must
 /// be the name of exactly one registered lane. Name resolution reads every
 /// lane record and fails, naming the record, when one cannot be read, or when
-/// a record with that name has no id or an id other than its filename stem.
-/// Skipping or trusting such a record could resolve the name to the wrong lane.
+/// a record with that name has no id, an id without lane id syntax, or an id
+/// other than its filename stem. Skipping or trusting such a record could
+/// resolve the name to the wrong lane: later lookups sanitize the id into a
+/// filename, so a hand-written `lane+main` would act on `lane_main`'s head.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
     let dir = registry_dir(LANES_DIR);
     if is_lane_id_syntax(selector) {
@@ -2069,6 +2071,14 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
         }
         let stem = file.file_stem().and_then(|stem| stem.to_str());
         match entry.get("id").and_then(Value::as_str) {
+            Some(id) if !is_lane_id_syntax(id) && !id.is_empty() => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "stores lane id `{id}`, which is not a valid lane id (`{DEFAULT_LANE_ID}` or 64 lowercase hex characters)"
+                    ),
+                ));
+            }
             Some(id) if !id.is_empty() && Some(id) == stem => named.push(id.to_owned()),
             Some(id) if !id.is_empty() => {
                 return Err(record_error(
