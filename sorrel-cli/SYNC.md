@@ -26,7 +26,7 @@ For a Hub with browser sign-in (`GET /capabilities` reports
 `auth.cliLogin: "device"`), sign the CLI in once per Hub:
 
 ```bash
-$SORREL login https://hub.example/api            # add --open to launch the browser
+"$SORREL" login https://hub.example/api            # add --open to launch the browser
 ```
 
 The CLI prints a short code and an activation link. Open the link in a browser,
@@ -72,7 +72,7 @@ written to `.sorrel/remotes.json`:
 
 ```bash
 export SORREL_HUB_TOKEN="$(your-idp-token-command)"
-$SORREL push
+"$SORREL" push
 ```
 
 Unset `SORREL_HUB_TOKEN` when returning to development acting-principal auth or
@@ -80,9 +80,13 @@ to your stored login.
 
 ## Build
 
+From the monorepo root (the Cargo workspace puts binaries in its root
+`target/`). `SORREL` is an absolute path so it keeps working after the steps
+below change directory:
+
 ```bash
-cargo build
-SORREL=target/debug/sorrel
+cargo build -p sorrel-cli
+SORREL="$PWD/target/debug/sorrel"
 ```
 
 ## 1. Start sorrel-hub
@@ -108,23 +112,23 @@ Create or note the hub repository id (must match your local `manifest.json`
 ## 2. Add a remote
 
 ```bash
-$SORREL remote add origin http://127.0.0.1:3000
+"$SORREL" remote add origin http://127.0.0.1:3000
 # Added remote origin -> http://127.0.0.1:3000 (repo_<hex>)
 ```
 
 When the local and hub repo ids differ, pass `--repo-id`:
 
 ```bash
-$SORREL remote add origin http://127.0.0.1:3000 --repo-id repo_hub_abc123
+"$SORREL" remote add origin http://127.0.0.1:3000 --repo-id repo_hub_abc123
 ```
 
 List configured remotes:
 
 ```bash
-$SORREL remote list
+"$SORREL" remote list
 # origin  http://127.0.0.1:3000  repo_<hex>
 
-$SORREL remote list --json
+"$SORREL" remote list --json
 ```
 
 Remotes persist in `.sorrel/remotes.json`:
@@ -144,16 +148,16 @@ Remotes persist in `.sorrel/remotes.json`:
 
 ```bash
 echo "hello" > hello.txt
-$SORREL change create -m "add hello.txt"
+"$SORREL" change create -m "add hello.txt"
 ```
 
 ## 4. Push to the hub
 
 ```bash
-$SORREL push
+"$SORREL" push
 # Pushed <snapshot> to origin/HEAD (N object(s))
 
-$SORREL push --json
+"$SORREL" push --json
 ```
 
 Push flow (per sync-transport spec):
@@ -172,7 +176,7 @@ disabled by default.
 Local workflow and secret permissions can be recorded separately:
 
 ```bash
-$SORREL grant create \
+"$SORREL" grant create \
   --action secret.read \
   --agent docs \
   --workflow validate-protocol \
@@ -194,12 +198,12 @@ failure, so nothing is written after a failed lane switch.
 
 ```bash
 cd /path/to/workspace &&
-LANE=$($SORREL lane create --name agent/tests --json | jq -r .object.id) &&
-$SORREL lane switch "$LANE" &&
+LANE=$("$SORREL" lane create --name agent/tests --json | jq -r .object.id) &&
+"$SORREL" lane switch "$LANE" &&
 echo "test plan" > tests.txt &&
-$SORREL change create -m "Agent: add test plan" &&
-$SORREL lane submit --title "Add test plan" &&
-$SORREL lane switch lane_main
+"$SORREL" change create -m "Agent: add test plan" &&
+"$SORREL" lane submit --title "Add test plan" &&
+"$SORREL" lane switch lane_main
 # Submitted proposal prop_<id> (open) on project proj_<id> via origin
 ```
 
@@ -210,16 +214,16 @@ with `--target-lane`). Open the Hub UI started in step 1
 **Projects**, and open the proposal from its **Work** board to compare the
 recorded snapshots. (The published `v0.1.0-alpha.2` UI lists it under the
 project's **Reviews** tab instead, without a comparison.) Merge the
-files locally with `$SORREL merge "$LANE"`. Without `jq`, copy the lane id from
-`$SORREL lane list`.
+files locally with `"$SORREL" merge "$LANE"`. Without `jq`, copy the lane id from
+`"$SORREL" lane list`.
 
 ## 6. Pull from the hub
 
 On another machine (or a fresh directory with `sorrel init` + the same remote):
 
 ```bash
-$SORREL remote add origin http://127.0.0.1:3000 --repo-id repo_<hex>
-$SORREL pull
+"$SORREL" remote add origin http://127.0.0.1:3000 --repo-id repo_<hex>
+"$SORREL" pull
 # Pulled origin/HEAD to <snapshot> (N object(s))
 ```
 
@@ -240,17 +244,17 @@ Callers must restore successfully before publishing the returned snapshot.
 
 ```bash
 mkdir /tmp/sorrel-sync-demo && cd /tmp/sorrel-sync-demo
-SORREL=/path/to/sorrel-cli/target/debug/sorrel
+SORREL=/path/to/sorrel/target/debug/sorrel   # absolute path into the monorepo build
 
 # Terminal 1: hub (local demo identity and grants, loopback only)
 # cd sorrel-hub && SORREL_HUB_LOCAL_DEMO=1 SORREL_HUB_BOOTSTRAP_GRANTS=1 npm start
 
-$SORREL init
-$SORREL remote add origin http://127.0.0.1:3000
+"$SORREL" init
+"$SORREL" remote add origin http://127.0.0.1:3000
 echo "synced" > note.txt
-$SORREL change create -m "add note.txt"
-$SORREL push --json
-$SORREL pull --json
+"$SORREL" change create -m "add note.txt"
+"$SORREL" push --json
+"$SORREL" pull --json
 ```
 
 Expected push JSON shape (stable fields):
