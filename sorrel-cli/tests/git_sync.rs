@@ -882,46 +882,92 @@ fn sync_refuses_a_locked_index_before_moving_the_branch() {
     );
 }
 
+/// The index refresh after the branch moved is not retried or recovered: when
+/// it fails, sync and export exit non-zero, naming the moved branch and the
+/// index left at the previous tip, and the documented repair cleans it up.
+#[cfg(unix)]
 #[test]
-fn sync_finishes_an_interrupted_index_refresh() {
+fn sync_and_export_report_an_index_refresh_that_fails_after_the_move() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = TempDir::new().expect("temp");
     let root = temp.path();
     colocated_workspace(root);
-    let previous = git_stdout(root, &["rev-parse", "refs/heads/main"]);
-    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
-    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
-    let pushed = sorrel_json(root, &["git", "sync", "--json"]);
-    assert_eq!(pushed["status"], "pushed");
-    let record = root.join(".sorrel/git-index-refresh.json");
-    assert!(!record.exists(), "a completed refresh leaves no record");
-
-    // The state a sync leaves when the refresh fails after the branch and
-    // the map moved: the index still holds the previous tip.
-    git(root, &["read-tree", previous.trim()]);
-    std::fs::write(
-        &record,
-        serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": "sorrel.protocol.v0",
-            "kind": "GitIndexRefresh",
-            "worktree": std::fs::canonicalize(root).unwrap(),
-            "branch": "main",
-            "previousTip": previous.trim(),
-        }))
-        .unwrap(),
+    let bin_temp = TempDir::new().expect("bin");
+    let real_git = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("locate git")
+            .stdout,
     )
     .unwrap();
-    assert_eq!(
-        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
-        "MM a.txt"
-    );
+    // Every guard check runs the real Git; only the post-move refresh fails.
+    let wrapper = bin_temp.path().join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" read-tree -m -i \"*) \
+             echo 'fatal: simulated refresh failure' >&2; exit 128;; esac\n\
+             exec '{}' \"$@\"\n",
+            real_git.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin_temp.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
 
-    let again = sorrel_json(root, &["git", "sync", "--json"]);
-    assert_eq!(again["status"], "up-to-date");
-    assert_eq!(
-        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
-        ""
-    );
-    assert!(!record.exists());
+    for (args, content) in [
+        (&["git", "sync", "--json"][..], &b"two\n"[..]),
+        (&["git", "export", "--json"][..], &b"three\n"[..]),
+    ] {
+        let previous = git_stdout(root, &["rev-parse", "refs/heads/main"]);
+        let previous = previous.trim();
+        std::fs::write(root.join("a.txt"), content).unwrap();
+        sorrel_json(root, &["change", "create", "-m", "next", "--json"]);
+
+        let output = Command::cargo_bin("sorrel")
+            .expect("sorrel binary")
+            .current_dir(root)
+            .env("PATH", &path)
+            .args(args)
+            .output()
+            .expect("run sorrel");
+        assert!(!output.status.success(), "sorrel {args:?} succeeded");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        let new = git_stdout(root, &["rev-parse", "refs/heads/main"]);
+        let new = new.trim();
+        assert_ne!(new, previous, "the branch moved before the refresh");
+        for expected in [
+            format!("Git branch 'main' now points at {new}"),
+            "simulated refresh failure".to_owned(),
+            format!("still matches the previous tip {previous}"),
+            format!("`git read-tree {new}`"),
+        ] {
+            assert!(stderr.contains(&expected), "missing {expected:?}: {stderr}");
+        }
+        let map = std::fs::read_to_string(root.join(".sorrel/git-map.json")).unwrap();
+        assert!(map.contains(new), "the map records the moved branch: {map}");
+        assert!(!root.join(".sorrel/git-index-refresh.json").exists());
+        assert_eq!(
+            git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+            "MM a.txt"
+        );
+
+        git(root, &["read-tree", new]);
+        assert_eq!(
+            git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+            ""
+        );
+    }
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["status"], "up-to-date");
 }
 
 #[test]

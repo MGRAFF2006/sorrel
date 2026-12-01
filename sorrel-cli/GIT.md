@@ -141,18 +141,26 @@ export checks the destination before it moves any ref and refuses:
 
 The last three refusals do not apply to a branch that is not checked out, so
 `--branch` can update such a branch instead. The index update keeps anything
-staged while the export ran. If it fails after the branch moved (for example
-because an entry staged meanwhile conflicts with the exported change), export
-reports that the index was left unchanged and records the pending update in
-`.sorrel/git-index-refresh.json`; the next `git export` or `git sync` finishes
-it before doing anything else, and stops with the same advice until it can
-(`git reset` in the destination clears conflicting staged entries and keeps
-the files). Do not switch branches in the destination while export runs: the
-index update only checks that the branch is still checked out just before it
-runs, so a switch at that moment can leave the newly checked-out branch with
-the exported commit's index. To inspect an
-existing destination, export and sync run the `git` executable and stop if it
-is not available.
+staged while the export ran.
+
+The index update runs after the branch and `.sorrel/git-map.json` have
+moved. If it fails (for example because an entry staged meanwhile conflicts
+with the exported change), or is skipped because the destination switched
+away from the branch while export ran, export and sync exit with an error and
+nothing is rolled back or retried. The error names the branch and its new
+commit, says that the destination's index was not updated (it still matches
+the previous tip plus anything staged since), and includes Git's message.
+Check `git status` and `git diff --cached` in the destination. If the branch is
+still checked out and nothing else is staged, `git read-tree <new commit>`
+updates only the index; `git reset` does the same but also unstages anything
+else staged, keeping working-tree files. Do not switch branches in the
+destination while export runs: the index update only checks that the branch
+is still checked out just before it runs, so a switch at that moment can
+leave the newly checked-out branch with the exported commit's index.
+
+To inspect an existing destination, export and sync run the `git` executable,
+which must be Git 2.13 or newer (for `git rev-parse --absolute-git-dir`), and
+stop if it is not available.
 
 ## Colocated sync
 

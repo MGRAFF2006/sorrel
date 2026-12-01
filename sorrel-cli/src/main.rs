@@ -2269,7 +2269,6 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     // A first export into this checkout's own Git repository writes working
     // files, which would mix into a partial conflict resolution.
     refuse_during_pending_merge("exporting to Git")?;
-    git_finish_pending_refresh()?;
 
     let tip = if let Some(hex) = args.snapshot.as_deref() {
         to_io(parse_object_id_hex(hex))?
@@ -2307,14 +2306,8 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     options.branch = default_git_branch(&git_path, args.branch);
     options.snapshot_to_git = snapshot_to_git;
     let checked_out_tip = git_guard_checked_out_index(&git_path, &options.branch)?;
-    if let Some(previous_tip) = &checked_out_tip {
-        git_record_pending_refresh(&git_path, &options.branch, previous_tip)?;
-    }
 
-    let exported = git_export_recording_refresh(
-        git_export_with_force(&store, options, args.force),
-        checked_out_tip.is_some(),
-    )?;
+    let exported = to_io(git_export_with_force(&store, options, args.force))?;
     let created = exported.commits.iter().filter(|c| c.created).count();
 
     let commits_json: Vec<Value> = exported
@@ -2345,7 +2338,7 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     });
     repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
     if let Some(previous_tip) = checked_out_tip {
-        git_complete_refresh(
+        git_refresh_checked_out_index(
             &git_path,
             &exported.branch,
             &previous_tip,
@@ -2405,7 +2398,6 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         head,
     } = open_repo()?;
     refuse_during_pending_merge("syncing with Git")?;
-    git_finish_pending_refresh()?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
 
@@ -2636,11 +2628,7 @@ fn git_sync_push(
     options.branch = branch.to_owned();
     options.snapshot_to_git = snapshot_to_git;
     let checked_out_tip = git_guard_checked_out_index(git_path, branch)?;
-    if let Some(previous_tip) = &checked_out_tip {
-        git_record_pending_refresh(git_path, branch, previous_tip)?;
-    }
-    let exported =
-        git_export_recording_refresh(git_export(store, options), checked_out_tip.is_some())?;
+    let exported = to_io(git_export(store, options))?;
 
     let mut merged = sha_map.clone();
     for (id, sha) in &exported.snapshot_to_git {
@@ -2651,9 +2639,9 @@ fn git_sync_push(
     // Colocated checkouts keep the synced branch checked out; refresh the Git
     // index so `git status` stays clean after the ref moved (worktree already
     // matches the exported content). The map is already written because the
-    // ref moved; a failed refresh stays recorded for the next sync to finish.
+    // ref moved; a failed refresh is reported as an error, never retried.
     if let Some(previous_tip) = checked_out_tip {
-        git_complete_refresh(git_path, branch, &previous_tip, &exported.head_git_sha)?;
+        git_refresh_checked_out_index(git_path, branch, &previous_tip, &exported.head_git_sha)?;
     }
 
     let created = exported.commits.iter().filter(|c| c.created).count();
@@ -3313,131 +3301,6 @@ fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Opti
     }
 }
 
-/// `.sorrel/` record of a checked-out Git index that still needs refreshing
-/// after export moved its branch. It is written before the ref moves and
-/// removed once the refresh succeeds, so an export interrupted in between
-/// (the refresh failing, or the process dying) is completed by the next
-/// `git export` or `git sync` instead of leaving the Sorrel↔Git map claiming
-/// an up-to-date mirror while `git status` shows the change reversed.
-const GIT_INDEX_REFRESH_FILE: &str = "git-index-refresh.json";
-
-fn git_index_refresh_path() -> PathBuf {
-    repo::sorrel_dir().join(GIT_INDEX_REFRESH_FILE)
-}
-
-/// Records, before `branch` moves, that the index of the checkout at
-/// `git_path` matches `previous_tip` and must follow the branch.
-fn git_record_pending_refresh(git_path: &Path, branch: &str, previous_tip: &str) -> io::Result<()> {
-    repo::write_json_atomic(
-        &git_index_refresh_path(),
-        &json!({
-            "schemaVersion": PROTOCOL_VERSION,
-            "kind": "GitIndexRefresh",
-            "worktree": fs::canonicalize(git_path)?,
-            "branch": branch,
-            "previousTip": previous_tip,
-        }),
-    )
-}
-
-/// Passes on Core's export result. When it failed, the branch did not move
-/// (Core moves the ref last), so a refresh recorded for it is dropped.
-fn git_export_recording_refresh<T, E: std::fmt::Display>(
-    result: Result<T, E>,
-    recorded: bool,
-) -> io::Result<T> {
-    match result {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if recorded {
-                match fs::remove_file(git_index_refresh_path()) {
-                    Ok(()) => {}
-                    Err(remove) if remove.kind() == io::ErrorKind::NotFound => {}
-                    Err(remove) => return Err(remove),
-                }
-            }
-            to_io(Err(error))
-        }
-    }
-}
-
-/// Moves the index at `git_path` from `previous_tip` to `new_tip` (see
-/// [`git_refresh_checked_out_index`]) and clears the pending-refresh record.
-fn git_complete_refresh(
-    git_path: &Path,
-    branch: &str,
-    previous_tip: &str,
-    new_tip: &str,
-) -> io::Result<()> {
-    git_refresh_checked_out_index(git_path, branch, previous_tip, new_tip)?;
-    fs::remove_file(git_index_refresh_path())
-}
-
-/// Completes the index refresh an earlier export or sync left pending, before
-/// this one compares anything. Nothing is left to do (and the record is
-/// cleared) when the branch never moved, is no longer checked out there, or
-/// the checkout is gone; otherwise the index moves from the recorded tip to
-/// the branch's current tip, and a failure keeps the record and stops.
-fn git_finish_pending_refresh() -> io::Result<()> {
-    let record_path = git_index_refresh_path();
-    let Some(text) = read_optional(&record_path)? else {
-        return Ok(());
-    };
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} is not a valid pending Git index refresh; check `git status` in the Git \
-                 checkout Sorrel exports to, then remove that file",
-                record_path.display()
-            ),
-        )
-    };
-    let record: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
-    let field = |name: &str| record.get(name).and_then(Value::as_str).ok_or_else(invalid);
-    let (worktree, branch, previous_tip) = (
-        Path::new(field("worktree")?),
-        field("branch")?,
-        field("previousTip")?,
-    );
-    let refname = format!("refs/heads/{branch}");
-    // Running `git` here is required: skipping the refresh would drop it.
-    let checked_out = worktree.is_dir()
-        && is_git_repository_root(worktree)
-        && String::from_utf8_lossy(
-            &git_output(worktree, &["symbolic-ref", "--quiet", "HEAD"])?.stdout,
-        )
-        .trim_end_matches('\n')
-            == refname;
-    if checked_out {
-        let tip = git_output(
-            worktree,
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("{refname}^{{commit}}"),
-            ],
-        )?;
-        if tip.status.success() {
-            let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
-            return git_complete_refresh(worktree, branch, previous_tip, &tip).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "an earlier Sorrel export moved Git branch '{branch}' but did not \
-                         finish refreshing the index of {}: {error}. After fixing it (for \
-                         example with `git reset`, which keeps the files), run the command \
-                         again",
-                        worktree.display()
-                    ),
-                )
-            });
-        }
-    }
-    fs::remove_file(record_path)
-}
-
 /// Refreshes the index of the worktree at `git_path` after `branch` moved
 /// from `previous_tip` to `new_tip`, so Git does not present the previous
 /// tree as staged changes. Only the index changes, never a ref or the working
@@ -3447,29 +3310,48 @@ fn git_finish_pending_refresh() -> io::Result<()> {
 /// entries that still match the previous tip take the new commit's version,
 /// anything staged after the guard ran is kept, and a staged entry that
 /// conflicts with the exported change makes it fail without writing the index.
+///
+/// The branch and `.sorrel/git-map.json` have already moved when this runs.
+/// A refresh that fails, or is skipped because `branch` is no longer checked
+/// out there, is returned as an error that names that state; nothing records
+/// or retries it.
 fn git_refresh_checked_out_index(
     git_path: &Path,
     branch: &str,
     previous_tip: &str,
     new_tip: &str,
 ) -> io::Result<()> {
-    if previous_tip == new_tip || git_checked_out_branch(git_path).as_deref() != Some(branch) {
+    if previous_tip == new_tip {
         return Ok(());
     }
-    let output = git_output(git_path, &["read-tree", "-m", "-i", previous_tip, new_tip])?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "updated Git branch '{branch}' to {new_tip}, but could not refresh the Git index \
-             in {} ({}); the index was left unchanged, so `git status` there may show the \
-             exported change reversed as staged changes. Check `git status` and \
-             `git diff --cached`; if '{branch}' is still checked out and nothing else is \
-             staged, `git read-tree {new_tip}` updates only the index",
-            git_path.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
+    let worktree = fs::canonicalize(git_path).unwrap_or_else(|_| git_path.to_path_buf());
+    let moved = format!(
+        "Git branch '{branch}' now points at {new_tip} and .sorrel/git-map.json records it, \
+         but the Git index of {} was not updated",
+        worktree.display()
+    );
+    if git_checked_out_branch(git_path).as_deref() != Some(branch) {
+        return Err(io::Error::other(format!(
+            "{moved}: '{branch}' is no longer checked out there (its HEAD changed while this \
+             command ran), so the index belongs to whatever is checked out now. Check \
+             `git status` and `git diff --cached` there; if they show staged changes you did \
+             not make, `git reset` sets the index to the commit now checked out, keeping \
+             working-tree files but unstaging everything"
+        )));
     }
+    let failure = match git_output(git_path, &["read-tree", "-m", "-i", previous_tip, new_tip]) {
+        Ok(output) if output.status.success() => return Ok(()),
+        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        Err(error) => error.to_string(),
+    };
+    Err(io::Error::other(format!(
+        "{moved} ({failure}): it still matches the previous tip {previous_tip} plus anything \
+         staged since, so `git status` there may show the exported change reversed as staged \
+         changes. Check `git status` and `git diff --cached` there. If '{branch}' is still \
+         checked out and nothing else is staged, `git read-tree {new_tip}` updates only the \
+         index; `git reset` does the same but also unstages anything else staged (it keeps \
+         working-tree files)"
+    )))
 }
 
 fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {
@@ -5255,23 +5137,30 @@ mod git_index_refresh_tests {
 
         let error = git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap_err();
 
+        let message = error.to_string();
         assert!(
-            error.to_string().contains("index was left unchanged"),
-            "{error}"
+            message.contains(&format!("still matches the previous tip {previous}")),
+            "{message}"
         );
         assert_eq!(git(dir, &["show", ":a.txt"]), "staged later");
     }
 
     #[test]
-    fn refresh_skips_a_worktree_switched_to_another_branch() {
+    fn refresh_reports_a_worktree_switched_to_another_branch() {
         let temp = tempfile::TempDir::new().unwrap();
         let dir = temp.path();
         let (previous, new) = moved_branch(dir);
         git(dir, &["branch", "other", &previous]);
         git(dir, &["symbolic-ref", "HEAD", "refs/heads/other"]);
 
-        git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap();
+        let error = git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap_err();
 
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("Git branch 'main' now points at {new}")),
+            "{message}"
+        );
+        assert!(message.contains("no longer checked out"), "{message}");
         assert_eq!(git(dir, &["rev-parse", "refs/heads/other"]), previous);
         assert_eq!(git(dir, &["show", ":a.txt"]), "one");
     }
