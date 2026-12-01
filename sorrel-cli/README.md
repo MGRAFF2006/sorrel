@@ -50,7 +50,21 @@ and whether a merge awaits completion in `worktree.mergeInProgress`. The count
 includes conflicts without text markers and stays pending after manual editing
 until `merge --continue` or `merge --abort`. `status` still exits successfully
 when it can report the state; `status` and `worktree.dirty` continue to describe
-changes against HEAD. Human output includes a pending-merge hint.
+changes against HEAD. Human output lists every unrecorded path as added,
+modified, or deleted, and includes a pending-merge hint. A path containing a
+line break, another control character, `"` or `\` is shown double-quoted with
+C-style escapes (for example `"a\nb"`), so each path stays on one row; `--json`
+keeps the original path. If `.sorrel/MERGE_STATE` exists but is not a regular
+file, writers still refuse, `status` reports it in `worktree.mergeStateError`
+and counts no conflicts, and both merge exits refuse until the entry is
+inspected and removed.
+
+While a merge is pending, commands that would record, move HEAD or write
+working files outside the merge refuse until the merge is continued or aborted:
+`change create`, `lane switch`, `git import`, `git export`, `git sync` (even
+when already up to date), `pull`, `init` over a leftover merge state, and
+checkpoint creation, restore and undo. Read-only commands such as `status`,
+`diff`, `log` and `checkpoint list` keep working.
 
 ## Workspace file selection
 
@@ -159,8 +173,14 @@ behavior has not been verified.
   `stack create` / `list` / `show`, and three-way `merge` with
   `--continue` / `--abort`. Conflicted merges apply clean changes alongside
   conflict markers; continuing preserves those changes, and aborting restores
-  the original tree. Incoming tracked files remain included even when the
-  receiving lane's ignore rules exclude them.
+  the original tracked files and removes paths the merge added, while keeping
+  files you created during resolution (if HEAD moved since the merge started,
+  abort only clears the pending merge). For a merge started by an older Sorrel
+  that did not record its tentative tree, abort restores tracked files but
+  leaves incoming added paths in place and lists them, and refuses while a
+  changed file sits at a path the incoming lane deleted until you move it
+  aside. Incoming tracked files remain included even when the receiving lane's
+  ignore rules exclude them.
 - Git bridge: history `git import`, `git export`, and bidirectional,
   fast-forward-oriented `git sync` for colocated or separate mirrors. See
   [`GIT.md`](GIT.md).

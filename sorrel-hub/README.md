@@ -168,6 +168,89 @@ Pending browser logins are bounded to 1,000 transactions for ten minutes in one
 API instance; a restart requires starting login again. Multiple API instances
 require a shared transaction store before hosting this flow.
 
+### CLI tokens
+
+Hub issues its own opaque, revocable CLI credentials of the form
+`srl_cli_<id>_<secret>`. A bearer with that prefix is resolved only through the
+Hub token store; it never falls through to JWT verification, browser cookies or
+local-demo identities. Unknown, malformed, expired and revoked tokens return
+`401 authentication_required` from protected endpoints; session discovery at
+`GET /session` returns `200` with `session: null`. A token revoked while a
+request waits in the Hub writer queue is rejected when that request starts.
+
+- Records live in the metadata store (`cliCredentials/<id>.json`) and survive
+  restarts and backups. They hold a SHA-256 hash of the secret (compared in
+  constant time), the principal copied from the verified session that approved
+  the token, a label, scopes, `createdAt`, `expiresAt`, `lastUsedAt` (written at
+  most hourly) and `revokedAt`. The plaintext secret is shown once and never
+  stored or logged.
+- Tokens expire 30 days after issue, with no refresh. A stored record without a
+  valid `expiresAt` is treated as expired.
+  `SORREL_HUB_CLI_TOKEN_TTL_DAYS` (1–90) changes the lifetime for new tokens.
+  Each principal can hold at most 50 active tokens.
+- A token authenticates its principal; it never grants access. Core grants stay
+  authoritative, so a valid token without a matching grant gets `403
+  policy_denied`. Token scopes can only narrow access: v1 tokens may attempt
+  repository read/write, project read/create, proposal read/write, review
+  comment read/write and read-only organization, policy and workflow-run
+  actions. `policy.grant` (policy and repository administration),
+  `org.write`, `project.write`, `proposal.review`, `workflow.run.write` and
+  proposal approval, check-report and integration mutations are refused with
+  `403 credential_scope_denied`, even when a grant exists.
+- Audit lines (`[sorrel-hub] audit {"event":"cli_token.…"}`) record issue,
+  revoke and first use with the token id and principal, never the secret.
+
+#### Device login (`sorrel login`)
+
+When browser sign-in is configured, `GET /capabilities` and `GET /session`
+advertise `auth.cliLogin: "device"` (otherwise `"none"`, and these routes return
+`404 cli_login_unavailable`); `GET /capabilities` then also reports
+`auth.cliTokenTtlDays`, the lifetime of issued tokens. The flow follows RFC 8628 with JSON bodies:
+
+1. `POST /auth/cli/device` with an optional `{ "label": "work laptop" }` returns
+   `device_code`, `user_code` (`XXXX-XXXX`), `verification_uri`
+   (`<SORREL_HUB_PUBLIC_URL>/cli/activate`), `verification_uri_complete`,
+   `expires_in` (600) and `interval` (5). Each caller address may start 10
+   logins a minute; at most 1,000 codes are pending (`429 slow_down`).
+2. The user opens the activation page in `sorrel-hub-ui`, signs in with the
+   existing WorkOS browser flow (which returns to the page), checks the code and
+   approves or denies it. `POST /auth/cli/approve` with
+   `{ "user_code", "decision": "approve" | "deny" }` requires a cookie session
+   from the configured origin. The principal always comes from that session;
+   any other body field is rejected. Ten invalid codes per user within ten
+   minutes return `429 rate_limited`.
+3. The CLI polls `POST /auth/cli/token` with
+   `{ "grant_type": "urn:ietf:params:oauth:grant-type:device_code", "device_code" }`.
+   Until approval it gets `400` with `error` `authorization_pending`, `slow_down`
+   (polling faster than `interval`, which then grows by five seconds),
+   `access_denied` or `expired_token`. After approval it receives
+   `access_token` (the `srl_cli_…` token), `token_type`, `expires_in`,
+   `token_id`, `label`, `principal` and `expires_at` exactly once; later polls
+   get `invalid_grant`.
+
+Codes expire after ten minutes and work once. Pending codes live in memory on
+one Hub instance, like pending browser logins; a restart means running
+`sorrel login` again. Audit lines record `cli_device.approved` and
+`cli_device.denied` with a request id that also appears on the matching
+`cli_token.issued` line; codes and tokens are never logged. All `/auth/cli/*`
+responses are `no-store`.
+
+Owners manage their tokens with a browser or identity-provider session (the
+Hub UI profile lists and revokes them):
+
+| Route | Behavior |
+| --- | --- |
+| `GET /auth/cli/tokens` | The caller's tokens, newest first, with `status` (`active`, `expired`, `revoked`); no hashes. |
+| `DELETE /auth/cli/tokens/:id` | Revoke one of the caller's tokens; other principals' tokens are `404`. |
+| `DELETE /auth/cli/tokens` | Revoke all of the caller's active tokens; returns `{ revoked }`. |
+| `DELETE /auth/cli/tokens/current` | Revoke the CLI token that authenticated this request (`sorrel logout`). |
+
+A CLI-token session may only call `DELETE /auth/cli/tokens/current`; listing
+and revoking other tokens is refused with `403 credential_scope_denied`.
+`GET /session` adds a `credential` object (`kind`, `id`, `label`, `scopes`,
+`expiresAt`) for CLI-token sessions. All `/auth/cli/*` responses are
+`no-store`, and cookie-authenticated revocation requires the configured origin.
+
 Every collaboration, metadata and sync read or write requires an authenticated
 session and a native Core allow decision. Without one, private endpoints return
 `401 authentication_required`. Verified AuthAdapter identity wins over acting

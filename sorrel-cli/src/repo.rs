@@ -944,10 +944,11 @@ pub fn merge_state_path() -> PathBuf {
     sorrel_dir().join(MERGE_STATE_FILE)
 }
 
-/// Returns true when a conflicted merge is in progress.
+/// Returns true when a conflicted merge is in progress. Any entry at the
+/// MERGE_STATE path counts, so a damaged one cannot be bypassed.
 #[must_use]
 pub fn merge_in_progress() -> bool {
-    merge_state_path().is_file()
+    fs::symlink_metadata(merge_state_path()).is_ok()
 }
 
 /// On-disk record for an in-progress conflicted merge.
@@ -963,7 +964,8 @@ pub struct MergeState {
     pub ours_snapshot: String,
     /// Incoming (theirs) snapshot id when the merge started.
     pub theirs_snapshot: String,
-    /// Tentative merged snapshot used to preserve incoming tracked paths.
+    /// Tentative merged snapshot used to preserve incoming tracked paths;
+    /// `None` for records written by CLIs that did not record it.
     pub working_snapshot: Option<String>,
     /// Commit message used when finalizing the merge.
     pub message: String,
@@ -1007,10 +1009,17 @@ pub fn load_merge_state_record() -> io::Result<Option<MergeState>> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        working_snapshot: value
-            .get("workingSnapshot")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        working_snapshot: match value.get("workingSnapshot") {
+            // Records written before the tentative snapshot was recorded.
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) => Some(id.clone()),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "workingSnapshot is not a snapshot id",
+                ))
+            }
+        },
         message: value
             .get("message")
             .and_then(Value::as_str)

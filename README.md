@@ -5,7 +5,7 @@
 <h1 align="center">Sorrel</h1>
 
 <p align="center">
-  <strong>Agent-native version control</strong> for humans and parallel AI agents.
+  <strong>Version control and review for teams working with coding agents.</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,9 @@
 </p>
 
 <p align="center">
-  <a href="docs/GETTING_STARTED.md">Get started</a>
+  <a href="#quick-start">Quick start</a>
+  ·
+  <a href="docs/GETTING_STARTED.md">Guide</a>
   ·
   <a href="docs/STATUS.md">Status</a>
   ·
@@ -27,199 +29,279 @@
 
 ---
 
-Sorrel brings humans and coding agents into a shared review workflow. Develop
-locally, record work on lanes, inspect before/after snapshots in **Sorrel Hub**,
-and discuss what should be integrated. A Rust VCS engine and bidirectional Git
-bridge keep local history and existing repositories in reach; Core grants
-decide who can read and change shared work.
+Sorrel is an open-source version-control system and review hub: give each
+coding agent its own lane, record exactly what it changed, review the recorded
+snapshot, and recover when something goes wrong. It works alongside Git through
+import, export, and colocated sync.
 
-The hosted product is being prepared as an invite-only pilot. Current source
-adds WorkOS browser login, session handling, scoped operator provisioning and
-HTTPS deployment, alongside data-safety fixes. These changes require a source
-build and live deployment validation; they are not in the published alpha.
-See the [pilot setup](docs/GETTING_STARTED.md#hosted-pilot-from-current-source)
-and [prioritized roadmap](ROADMAP.md).
+**Who it is for:** developers and small teams who hand work to coding agents
+and want every agent change to be isolated, reviewable, and reversible before
+it reaches the main line.
 
-The source-built CLI also provides an operation log, named checkpoints of
-recorded snapshots, and guarded local undo. Checkpoint creation and recovery
-require a clean working tree and do not back up unfinished or ignored files; see
-[local recovery](sorrel-cli/README.md#local-operations-checkpoints-and-undo).
-The source agent library adds leased advisory claims, heartbeat, release and
-overlap warnings; these coordinate local work and never enforce access.
+> **Developer preview.** The latest release is
+> [`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
+> (2026-09-01). Several recovery and integration features exist only on `main`
+> and need a source build; [Availability](#availability) lists which. Use
+> disposable repositories, and do not expose a Hub to an untrusted network.
 
-Lanes currently share a working directory. Separate agent checkouts,
-focused changes, and real proposal integration with
-snapshot-bound checks are the next product priorities. Hub “Mark as merged”
-records a human confirmation; it does not merge files or advance a target ref.
+## The loop
 
-> **Latest release:** [`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
-> is an installable developer preview with downloadable CLI artifacts and
-> hostable server images. The Hub still requires production authentication and
-> network controls before untrusted network exposure.
+Sorrel is built around one workflow, from handing out work to undoing a mistake:
 
-| Doc | Purpose |
-| --- | --- |
-| [GitHub Releases](https://github.com/MGRAFF2006/sorrel/releases) / [`CHANGELOG.md`](CHANGELOG.md) | **Shipped progress and release history** |
-| [`docs/STATUS.md`](docs/STATUS.md) | **What works / what is missing** |
-| [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) | **How to clone and run everything** |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Current system boundaries and data flow |
-| [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | Human and AI contributor workflow |
-| [`docs/RELEASE.md`](docs/RELEASE.md) | Version, validation, and tagging process |
-| [`SECURITY.md`](SECURITY.md) | Security scope and vulnerability reporting |
-| [`ROADMAP.md`](ROADMAP.md) | Sequenced forward plan |
-| [`AGENT_NATIVE_VERSION_CONTROL_REPORT.md`](AGENT_NATIVE_VERSION_CONTROL_REPORT.md) | Full architecture |
+| Step | What Sorrel does | Main commands |
+| --- | --- | --- |
+| **Delegate** | Each task gets its own lane with an independent head. From source, a lane can also get its own working directory. | `sorrel lane create`, `sorrel workspace add` |
+| **Verify** | Run declared workflow jobs locally; results and redacted logs are recorded per run. Secrets resolve through declared references and grants. | `sorrel workflow run`, `sorrel run show` |
+| **Review** | Submit a lane to Sorrel Hub as a proposal and discuss it there. From source, Hub compares the recorded before/after snapshots. | `sorrel lane submit` |
+| **Integrate** | Merge locally with three-way merge and explicit conflicts. From source, Hub can publish a proposal only after a non-author approval and passing trusted test reports for that exact candidate. | `sorrel merge` |
+| **Recover** | From source, every HEAD move is logged. Name checkpoints and undo the last transition without touching other lanes. | `sorrel checkpoint`, `sorrel undo` |
 
-The public guides and changelog are mirrored onto the landing site
-(`sorrel-web` → Cloudflare) under `/docs/`.
-
-## Status at a glance (2026-09-01)
-
-**Working today**
-
-- Real engine + persistent CLI: init, status, change, diff, log, lanes, merge, push/pull
-- Git import, export, and colocated bidirectional sync
-- Policy/conformance spine across protocol, core, CLI, hub, runners, vault
-- SecretSpec-backed secret resolution/injection under Core grants, devenv-aware
-  local workflows, and structured redacted run logs
-- Development Hub with FS-backed sync + metadata; writable Hub UI companion
-- Native Sorrel Hub desktop companion for Windows, macOS, and Linux (x64/ARM64)
-- Native Hub companion for iPhone, iPad, Android phones, and Android tablets
-- Vault, runners, slices prototypes; public landing site live on Cloudflare
-- **Single monorepo** — clone once, no submodule tokens
-
-Source builds also offer explicitly enabled [fixed-lane isolated directories](sorrel-cli/README.md#isolated-lane-directories-source-builds-only),
-with a preflight/backup format opt-in and older-client refusal. These are not in
-published alpha artifacts.
-
-**Still missing from the published alpha**
-
-- Production Hub authentication and signed client identity
-- Stable embedding surface (C ABI / N-API / WASM / daemon)
-- Complete devenv task mapping, run-log streaming, and a hosted/BYO secret backend
-- Signed desktop distribution and on-device Core embedding for native apps
-
-Details: [`docs/STATUS.md`](docs/STATUS.md).
+[Git worktrees](https://git-scm.com/docs/git-worktree), [Jujutsu](https://docs.jj-vcs.dev/latest/git-compatibility/) and
+[GitButler](https://docs.gitbutler.com/ai-agents/parallel-agents) already give
+agents parallel Git checkouts or branches. Sorrel's aim is to connect that
+parallel work to recorded review, gated integration, and recovery in one tool.
+That complete loop has not yet been validated with outside teams; the
+[roadmap](ROADMAP.md) describes the pilot plan.
 
 ## Quick start
 
-Try the published preview in a disposable directory. For current hosted login
-and safety improvements, use the source-build instructions instead.
+These commands use the published alpha and were run on Linux x64. No Rust,
+Node.js, or source checkout is needed.
+
+**1. Install the CLI**
 
 ```sh
 # Linux and macOS
 curl --proto '=https' --tlsv1.2 -LsSf \
   https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.sh | sh
+```
 
-# Windows PowerShell
+```powershell
+# Windows x64 (PowerShell)
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.ps1 | iex"
 ```
 
-Then start a repository—no source checkout, Rust, or Node.js installation is
-required:
+**2. Record work and hand a task to an agent lane**
+
+Lane commands take the lane id. These examples read it with
+[`jq`](https://jqlang.org/). The block is one `&&` chain: if any step fails (for
+example because `sorrel-demo` already exists), nothing after it runs, so nothing
+is written or recorded in the wrong place. If the block stops, fix the cause and
+start again from the top rather than running the remaining lines by hand.
+
+Without `jq`, run the first four lines, check that `pwd` ends in `sorrel-demo`,
+then run `sorrel lane create --name agent/docs` and `sorrel lane list`, set
+`LANE=<id>`, and continue from `sorrel lane switch "$LANE"`.
 
 ```sh
-mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo
-sorrel init
-echo hello > a.txt
-sorrel status
-sorrel change create -m "add a.txt"
+mkdir sorrel-demo && cd ./sorrel-demo &&
+sorrel init &&
+echo "hello" > notes.txt &&
+sorrel change create -m "Add notes" &&
+
+# Give the agent its own lane
+LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id) &&
+sorrel lane switch "$LANE" &&
+echo "agent edit" >> notes.txt &&
+sorrel diff &&
+sorrel change create -m "Agent: extend notes" &&
+
+# Back on main, the agent's edit is not there until you merge it
+sorrel lane switch lane_main &&
+sorrel merge "$LANE" &&
 sorrel log
 ```
 
-The verified alpha assets provide five CLI platform archives and SHA-256 files:
-Linux x64/ARM64, macOS Intel/Apple Silicon, and Windows x64. Windows ARM64 and
-desktop bundles are intended distribution targets but absent from that release.
-See
-[`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) for platform details and
-source builds.
+**3. Review in Sorrel Hub (optional, needs Docker)**
 
-Release tags produced by the current pipeline also publish versioned Linux
-amd64/arm64 images for the Hub API and browser host. Download the attached
-`sorrel-server.compose.yml`, set `SORREL_VERSION` to the tag without its `v`,
-and start the stack without a source checkout or Node.js installation:
+The `v0.1.0-alpha.2` release includes a Compose file for the Hub API and web
+UI. The flags below turn on development authentication with broad demo grants,
+so the example pins both ports to `127.0.0.1`: use it only on your own machine.
+Run Compose from a directory next to `sorrel-demo`, not inside it, so the
+download does not dirty the checkout. The separate project name
+`sorrel-demo-hub` keeps this demo from reconfiguring or stopping another Sorrel
+stack on the same machine.
 
 ```sh
-SORREL_VERSION=<VERSION> \
+mkdir ../sorrel-hub && cd ../sorrel-hub &&
+curl --proto '=https' --tlsv1.2 -fLO \
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml &&
+SORREL_VERSION=0.1.0-alpha.2 \
+SORREL_BIND_ADDRESS=127.0.0.1 \
+SORREL_HUB_PORT=3000 \
+SORREL_HUB_WEB_PORT=5180 \
 SORREL_HUB_AUTH=dev \
+SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
-docker compose -f sorrel-server.compose.yml up -d
+docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
 ```
 
-The release Compose file binds to `127.0.0.1` by default and does not enable
-broad bootstrap grants. Development auth remains suitable only for a trusted,
-isolated environment; see the [deployment guide](docs/GETTING_STARTED.md#host-a-release-server)
-before changing the bind address or auth mode.
+The ports are pinned so that values inherited from your shell cannot move the
+demo away from the addresses used below. Continue only if that reports both
+containers healthy. If ports 3000 or 5180 are already taken, startup fails;
+stop here rather than pushing to whatever is listening.
 
-To run the development Hub stack from a source checkout instead:
+```sh
+# Back in sorrel-demo: push, then submit a lane as a review proposal
+cd ../sorrel-demo &&
+sorrel remote add origin http://127.0.0.1:3000 &&
+sorrel push origin &&
+LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id) &&
+sorrel lane switch "$LANE" &&
+echo "test plan" > tests.txt &&
+sorrel change create -m "Agent: add test plan" &&
+sorrel lane submit --title "Add test plan" &&
+sorrel lane switch lane_main
+```
+
+Open <http://127.0.0.1:5180> to see the project and its open review. To stop
+the stack, run
+`SORREL_VERSION=0.1.0-alpha.2 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
+in `../sorrel-hub`. For anything beyond a local demo, read the
+[deployment guide](docs/GETTING_STARTED.md#host-a-release-server).
+
+**Already on Git?** Run `sorrel git import` in a Git checkout to bring its
+history into Sorrel, and `sorrel git sync` to keep both sides aligned. Commit or
+stash your edits first: the alpha's first import can overwrite uncommitted
+changes to tracked files (source builds refuse unless you pass `--force`). Git
+import does not detect credentials committed in history, so audit it before
+uploading. See the [Git bridge guide](sorrel-cli/GIT.md).
+
+### Try the source-only features
+
+Recovery, isolated lane directories and selective recording are on `main` but
+not in a release yet. Build the CLI with Rust 1.92+:
 
 ```sh
 git clone https://github.com/MGRAFF2006/sorrel.git
 cd sorrel
-docker compose up --build
-# API http://localhost:3000  ·  UI http://localhost:5180
+cargo build -p sorrel-cli
+export PATH="$PWD/target/debug:$PATH"
 ```
 
-Full instructions: [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md).
+Then, back in `sorrel-demo` (clean working tree, on `lane_main`):
+
+```sh
+sorrel checkpoint create before-agent      # name the current recorded state
+echo "bad idea" >> notes.txt
+sorrel change create -m "Agent: bad idea"
+sorrel undo                                # reverse the latest HEAD transition
+sorrel operation log                       # every HEAD transition, newest first
+sorrel checkpoint restore before-agent     # or return to a named state
+
+mkdir docs && echo "draft" > docs/guide.md && echo "wip" > scratch.txt
+sorrel change create -m "Docs only" --path docs   # scratch.txt stays unrecorded
+
+# Give another agent its own directory on its own lane
+LANE=$(sorrel lane create --name agent/review --json | jq -r .object.id)
+sorrel workspace enable --apply            # one-time, backed-up format opt-in
+sorrel workspace add "$LANE" ../agent-review
+```
+
+Checkpoints and undo cover recorded snapshots and lane pointers. They do not
+save unfinished edits, ignored files, or remote state. Details:
+[local recovery](sorrel-cli/README.md#local-operations-checkpoints-and-undo),
+[isolated lane directories](sorrel-cli/README.md#isolated-lane-directories-source-builds-only),
+[selective recording](sorrel-cli/README.md#workspace-file-selection).
+
+## Availability
+
+| Capability | `v0.1.0-alpha.2` | `main` (source build) |
+| --- | :---: | :---: |
+| Local history: init, status, diff, change, log | ✓ | ✓ |
+| Lanes, stacks, three-way merge with explicit conflicts | ✓ | ✓ |
+| Git import, export, and colocated sync | ✓ | ✓ first import without `--force` protects unfinished work |
+| Push/pull to a Hub; submit a lane for review | ✓ | ✓ |
+| Hub web UI with projects and review proposals | ✓ | ✓ with recorded before/after comparison |
+| Secret references (SecretSpec), local workflows, redacted run logs | ✓ | ✓ |
+| Hub server images and release Compose file | ✓ | ✓ |
+| Operation log, checkpoints, guarded undo | — | ✓ |
+| Record selected paths (`change create --path`) | — | ✓ |
+| Opt-in separate working directory per lane | — | ✓ |
+| Advisory agent path claims with leases | — | ✓ |
+| Hub integration gated by non-author approval and trusted tests | — | ✓ |
+| WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
+| CLI device login (`sorrel login`, approved in the browser) | — | ✓ |
+| Desktop (Windows, macOS, Linux) and mobile Hub companions | — | ✓ build from source; not packaged or signed |
+
+**Not available yet:** a public hosted service or sign-up, hunk-level staging,
+an MCP adapter for agents, a stable embedding API, Windows ARM64 binaries, and
+signed desktop installers.
+
+## Limitations
+
+- Pre-1.0 formats. Repository objects, protocol records and Hub data are `v0`
+  (opt-in lane directories add `v1` local workspace manifests) with no general
+  migration path; keep backups and expect breaking changes.
+- Lanes share one working directory unless you opt into separate lane
+  directories (source only). These separate files; they are not a security
+  sandbox.
+- Recovery covers recorded history. An interrupted file write or process crash
+  during restore can leave a partial working tree.
+- The alpha Hub offers development auth for loopback demos and OIDC bearer-token
+  verification, but no browser sign-in or sealed sessions. Browser sign-in and
+  `sorrel login` exist only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any
+  Hub to an untrusted network.
+- Hub "Mark as merged" only records a decision; it does not merge files.
+- Git import does not detect arbitrary credentials in history. Audit before
+  uploading anything.
+- No performance claims: benchmarks on real pilot repositories are pending.
+
+Full detail: [`docs/STATUS.md`](docs/STATUS.md) and [`SECURITY.md`](SECURITY.md).
+
+## Documentation
+
+| Doc | Purpose |
+| --- | --- |
+| [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md) | Install, run the Hub, build from source, host a server |
+| [`docs/STATUS.md`](docs/STATUS.md) | What works, what is missing |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries and data flow |
+| [`sorrel-cli/README.md`](sorrel-cli/README.md) | CLI reference |
+| [`ROADMAP.md`](ROADMAP.md) | Planned work |
+| [Releases](https://github.com/MGRAFF2006/sorrel/releases) / [`CHANGELOG.md`](CHANGELOG.md) | Shipped changes |
+| [`SECURITY.md`](SECURITY.md) | Security scope and vulnerability reporting |
+| [`AGENT_NATIVE_VERSION_CONTROL_REPORT.md`](AGENT_NATIVE_VERSION_CONTROL_REPORT.md) | Original design report |
+
+The public guides are also published on the landing site (`sorrel-web`) under
+`/docs/`.
 
 ## Repository layout
 
-Everything lives in this repository as normal packages:
+One monorepo; Rust crates form a single Cargo workspace.
 
-| Package | Role | Maturity |
-| --- | --- | --- |
-| `sorrel-protocol` | Schemas, examples, policy conformance | Active |
-| `sorrel-core` | Rust engine | Active |
-| `sorrel-cli` | Persistent local VCS CLI | Active |
-| `sorrel-vault` | Secrets / env | Active |
-| `sorrel-runners` | Workflow runners + YAML parser | Active |
-| `sorrel-slices` | TS/JS slice manifests | Active (prototype) |
-| `sorrel-hub` | Collaboration **API server** | Active (dev-only) |
-| `sorrel-hub-ui` | Shared SolidJS Hub product UI | Active (dev-only) |
-| `sorrel-hub-desktop` | Native Tauri host for Hub UI | Active (local-Hub companion) |
-| `sorrel-hub-web` | Thin browser host for Hub UI | Active (dev-only) |
-| `sorrel-hub-mobile` | Native phone/tablet Hub companion | Active (dev-only) |
-| `sorrel-web` | Public landing (Cloudflare) | Live |
-| `sorrel-agents` | Agent control plane (minimal) | Active |
-| `sorrel-sdk-js` | Hub HTTP client SDK | Active |
-| `sorrel-sdk-rust` | Rust SDK over `sorrel-core` | Active |
+| Package | Role |
+| --- | --- |
+| `sorrel-core` | Rust engine: objects, snapshots, changes, lanes, merge, policy |
+| `sorrel-cli` | The `sorrel` command-line tool |
+| `sorrel-protocol` | Schemas, examples, policy conformance |
+| `sorrel-hub` | Hub API server (sync, projects, reviews, integration) |
+| `sorrel-hub-ui` | Shared Hub product UI (SolidJS) |
+| `sorrel-hub-web` / `sorrel-hub-desktop` / `sorrel-hub-mobile` | Browser, desktop (Tauri), and phone/tablet hosts for Hub |
+| `sorrel-runners` | Workflow file parser and local runner |
+| `sorrel-vault` | Secret references and providers |
+| `sorrel-agents` | Agent registration and advisory claims |
+| `sorrel-slices` | TS/JS context slice manifests (prototype) |
+| `sorrel-sdk-js` / `sorrel-sdk-rust` | Hub HTTP client / Rust SDK over Core |
+| `sorrel-web` | Public landing site (not the Hub UI) |
 
-Hub is split across `sorrel-hub` (API), `sorrel-hub-ui` (shared product UI),
-`sorrel-hub-desktop` (native host), `sorrel-hub-web` (browser host), and
-`sorrel-hub-mobile` (native phone/tablet companion); `sorrel-web` is the
-marketing landing — **not** the Hub UI.
+## Contributing
 
-Rust crates form one Cargo workspace (`Cargo.toml` at the root). Brand assets
-used by this README live under [`assets/`](assets/).
-
-## Toolchains
-
-- Rust **1.92+** with clippy + rustfmt
-- Node **22+** for Hub / hub-web; **20+** for protocol / vault / slices
+Requirements: Rust 1.92+ with clippy and rustfmt, Node.js 22.11+ (the Hub UI
+tests need 22.x from 22.22.2, 24.x from 24.15.0, or 26 and later), and Docker
+only for container work.
 
 ```sh
-rustup toolchain install stable --profile minimal -c clippy -c rustfmt
-rustup default stable
+npm run setup         # install locked dependencies, prefetch Cargo
+npm run check:quick   # fast consistency checks
+npm run test:module -- sorrel-cli   # one package (see --list)
+npm run check         # full gate: Rust lint/format, every package, E2E
 ```
 
-## Common checks
+Start with [`CONTRIBUTING.md`](CONTRIBUTING.md) and
+[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md). Bugs and feedback go to
+[GitHub issues](https://github.com/MGRAFF2006/sorrel/issues/new/choose).
 
-```sh
-# Fresh checkout
-npm run setup
+## License
 
-# Fast consistency checks / full repository gate
-npm run check:quick
-npm run check
-
-# Full-stack E2E (no mocks) — from repo root
-npm test
-npm run test:modules
-
-# Focused package suite
-npm run test:module -- sorrel-hub
-
-# Rust workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-```
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
+your option.
