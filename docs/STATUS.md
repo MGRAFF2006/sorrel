@@ -29,6 +29,7 @@ build of `main`.
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
+| CLI device login (`sorrel login`), revocable Hub tokens | — | ✓ |
 
 On 2026-12-01 the published Linux x64 installer, the local lane/merge loop, Git
 import, and push plus `lane submit` against the release Compose stack were
@@ -71,7 +72,10 @@ checks paths and objects before deleting files. Regression coverage is in
 
 **Hosted sign-in.** WorkOS browser sign-in with sealed cookies, refresh, logout,
 authenticated UI gating, and an invite-only HTTPS deployment and provisioning
-path. Signing in grants nothing by itself; Core grants decide access.
+path. `sorrel login <hub-url>` signs the CLI in through a device code approved
+in that browser session and stores a revocable, Hub-specific token;
+`sorrel auth status` and `sorrel logout` manage it. Signing in grants nothing by
+itself; Core grants decide access.
 
 ### Hosted pilot
 
