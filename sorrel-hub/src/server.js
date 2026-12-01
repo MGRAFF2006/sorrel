@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { acquireDatasetWriter } from './core-integration.js';
 import { createApp } from './app.js';
@@ -24,7 +26,29 @@ const dataDir = process.env.SORREL_HUB_DATA_DIR ?? './data/sync';
 const metadataDir =
   process.env.SORREL_HUB_METADATA_DIR ?? path.join(dataDir, '..', 'metadata');
 
-const datasetLease = syncStoreKind === 'memory' ? undefined : await acquireDatasetWriter([dataDir, metadataDir]);
+// When run as the Hub process, a missing Core binary or a second writer is an
+// operator setup problem: report the actionable message instead of an
+// uncaught-exception stack trace. A host that imports this module keeps the
+// normal rejected import so it can handle the failure itself.
+let datasetLease;
+if (syncStoreKind !== 'memory') {
+  try {
+    datasetLease = await acquireDatasetWriter([dataDir, metadataDir]);
+  } catch (error) {
+    if (!isEntryPoint()) throw error;
+    console.error(`sorrel-hub: ${error.message}`);
+    process.exit(1);
+  }
+}
+
+function isEntryPoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
 
 const store =
   syncStoreKind === 'memory'

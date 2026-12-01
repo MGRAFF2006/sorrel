@@ -1090,6 +1090,12 @@ fn status_output() -> io::Result<CommandOutput> {
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
     }
+    if dirty {
+        human.push_str(&status_changes_human(
+            &worktree_json["changes"],
+            merge_in_progress,
+        ));
+    }
 
     Ok(CommandOutput {
         json: json!({
@@ -4458,6 +4464,59 @@ fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
         json!({ "added": added, "modified": modified, "deleted": deleted }),
         total,
     )
+}
+
+/// Human `status` detail: every unrecorded path with its change kind, then the
+/// commands that inspect or record them. A pending merge is finished with
+/// `merge --continue` instead, which the summary line already names.
+fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
+    let mut text = String::from("\n\nUnrecorded changes:");
+    for (key, label) in [
+        ("added", "added:   "),
+        ("modified", "modified:"),
+        ("deleted", "deleted: "),
+    ] {
+        for path in changes[key].as_array().into_iter().flatten() {
+            if let Some(path) = path.as_str() {
+                text.push_str(&format!("\n  {label} {}", quote_path_for_terminal(path)));
+            }
+        }
+    }
+    if merge_in_progress {
+        text.push_str("\n\nReview with `sorrel diff`.");
+    } else {
+        text.push_str(
+            "\n\nReview with `sorrel diff`; record with `sorrel change create -m \"Describe the change\"`.",
+        );
+    }
+    text
+}
+
+/// Render a path as exactly one unambiguous terminal row. Paths with line
+/// breaks, other control characters (including ESC), Unicode line separators,
+/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
+/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
+/// JSON output keeps the original path.
+fn quote_path_for_terminal(path: &str) -> String {
+    let needs_quoting =
+        |c: char| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}');
+    if !path.chars().any(needs_quoting) {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if needs_quoting(c) => quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn workspace_initialized() -> bool {
