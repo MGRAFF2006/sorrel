@@ -1525,6 +1525,17 @@ fn merge_abort_refuses_to_delete_a_protected_provider_file() {
     assert!(root.join(".sorrel/MERGE_STATE").is_file());
 }
 
+/// Runs a HEAD-moving command as older CLIs allowed during a pending merge.
+/// Current CLIs refuse it while MERGE_STATE exists, so the record is set
+/// aside for the command and then put back unchanged.
+fn run_as_older_cli_during_merge(root: &Path, args: &[&str]) {
+    let state_path = root.join(".sorrel/MERGE_STATE");
+    let state = std::fs::read(&state_path).unwrap();
+    std::fs::remove_file(&state_path).unwrap();
+    command_json(root, args);
+    std::fs::write(&state_path, state).unwrap();
+}
+
 #[test]
 fn merge_abort_only_clears_state_after_head_moved_to_another_lane() {
     let dir = TempDir::new().unwrap();
@@ -1534,7 +1545,7 @@ fn merge_abort_only_clears_state_after_head_moved_to_another_lane() {
     // HEAD to the incoming lane while MERGE_STATE is still pending.
     std::fs::write(root.join("a.txt"), b"ours\n").unwrap();
     std::fs::remove_file(root.join("incoming.txt")).unwrap();
-    command_json(root, &["lane", "switch", &feature, "--json"]);
+    run_as_older_cli_during_merge(root, &["lane", "switch", &feature, "--json"]);
     std::fs::write(root.join("incoming.txt"), b"new work on feature\n").unwrap();
 
     let aborted = command_json(root, &["merge", "--abort", "--json"]);
@@ -1556,7 +1567,7 @@ fn merge_abort_keeps_a_resolution_recorded_during_the_merge() {
     std::fs::write(root.join("a.txt"), b"resolved\n").unwrap();
     // Older CLIs let a plain `change create` record during a pending merge,
     // which moves HEAD and leaves MERGE_STATE behind.
-    command_json(
+    run_as_older_cli_during_merge(
         root,
         &["change", "create", "-m", "record resolution", "--json"],
     );
