@@ -348,25 +348,48 @@ fn update_branch(
     Ok(())
 }
 
+/// A test hook that changes the working tree mid-export.
+#[cfg(test)]
+type WorktreeHook = Box<dyn FnOnce()>;
+/// A test hook that acts on the path of a file whose write fails.
+#[cfg(test)]
+type FailedWriteHook = Box<dyn FnOnce(&Path)>;
+
 #[cfg(test)]
 thread_local! {
     /// Runs once after the first checkout is planned, so tests can change the
     /// working tree the way a concurrent writer would.
-    static AFTER_BOOTSTRAP_PLAN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+    static AFTER_BOOTSTRAP_PLAN: std::cell::Cell<Option<WorktreeHook>> =
         const { std::cell::Cell::new(None) };
-    /// When set, the next file write stops after half of its bytes and fails,
-    /// as a full disk or a file-size limit would.
-    static FAIL_NEXT_FILE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When set, the next file write stops after half of its bytes, runs the
+    /// closure with the file's path (to act as a concurrent process could),
+    /// and fails, as a full disk or a file-size limit would.
+    static FAIL_NEXT_FILE_WRITE: std::cell::Cell<Option<FailedWriteHook>> =
+        const { std::cell::Cell::new(None) };
+    /// When set, removing the next incomplete file fails.
+    static FAIL_NEXT_FILE_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Writes `bytes` to a newly created checkout file.
-fn write_file_contents(handle: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+/// Writes `bytes` to the newly created checkout file at `path`.
+fn write_file_contents(handle: &mut fs::File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(test)]
-    if FAIL_NEXT_FILE_WRITE.take() {
+    if let Some(during_failure) = FAIL_NEXT_FILE_WRITE.take() {
         io::Write::write_all(handle, &bytes[..bytes.len() / 2])?;
+        during_failure(path);
         return Err(io::Error::other("injected write failure"));
     }
+    #[cfg(not(test))]
+    let _ = path;
     io::Write::write_all(handle, bytes)
+}
+
+/// Removes the incomplete checkout file at `path`.
+fn remove_incomplete_file(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_FILE_REMOVAL.take() {
+        return Err(io::Error::other("injected removal failure"));
+    }
+    fs::remove_file(path)
 }
 
 /// Working-tree paths for the first checkout of an exported commit.
@@ -393,7 +416,8 @@ struct MissingFile {
 /// tree even if a parent changed after planning (Git checks leading paths the
 /// same way). `create_new` refuses anything that appeared at the file's path
 /// instead of overwriting it. If writing the bytes fails, the incomplete file
-/// is removed so a retry can create it again.
+/// is removed so a retry can create it again; if it cannot be removed, the
+/// error names it.
 fn write_missing_file(
     repo: &git2::Repository,
     workdir: &Path,
@@ -420,14 +444,46 @@ fn write_missing_file(
     }
     let blob = repo.find_blob(file.blob)?;
     let mut handle = options.open(&path).map_err(io_error)?;
-    if let Err(error) = write_file_contents(&mut handle, blob.content()) {
+    if let Err(error) = write_file_contents(&mut handle, &path, blob.content()) {
         // This call created the file, so remove the incomplete copy; a retry
-        // would otherwise refuse it as a differing existing file.
+        // would otherwise refuse it as a differing existing file. A file that
+        // replaced it meanwhile is not ours and stays.
+        let created = handle.metadata();
         drop(handle);
-        let _ = fs::remove_file(&path);
-        return Err(io_error(error));
+        let cleanup = created.and_then(|created| {
+            if still_at_path(&created, &path) {
+                remove_incomplete_file(&path)
+            } else {
+                Ok(())
+            }
+        });
+        return Err(match cleanup {
+            Ok(()) => io_error(error),
+            Err(cleanup_error) => git2::Error::from_str(&format!(
+                "{path_name}: {error}; the incomplete file could not be removed ({cleanup_error}); move it aside before exporting again",
+                path_name = file.path
+            ))
+            .into(),
+        });
     }
     Ok(())
+}
+
+/// Whether `path` still refers to the file described by `created`. Only Unix
+/// exposes a file identity to compare; elsewhere the path is assumed
+/// unchanged.
+fn still_at_path(created: &fs::Metadata, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path)
+            .is_ok_and(|now| now.dev() == created.dev() && now.ino() == created.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (created, path);
+        true
+    }
 }
 
 /// Creates `dir` if needed and requires it to be a directory, not a symlink.
@@ -1083,7 +1139,7 @@ mod tests {
         let dest = TempDir::new().unwrap();
         let repo = git2::Repository::init(dest.path()).unwrap();
         // Writing `a.txt`, the first missing file, fails after half its bytes.
-        FAIL_NEXT_FILE_WRITE.set(true);
+        FAIL_NEXT_FILE_WRITE.set(Some(Box::new(|_| {})));
 
         git_export(&store, GitExportOptions::new(dest.path(), tip)).unwrap_err();
 
@@ -1098,6 +1154,52 @@ mod tests {
         let repo = git2::Repository::open(dest.path()).unwrap();
         assert_eq!(repo.index().unwrap().len(), 2);
         assert!(repo.statuses(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn first_checkout_names_an_incomplete_file_it_cannot_remove() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("a.txt", b"aaaa\n")]);
+        let dest = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dest.path()).unwrap();
+        FAIL_NEXT_FILE_WRITE.set(Some(Box::new(|_| {})));
+        FAIL_NEXT_FILE_REMOVAL.set(true);
+
+        let message = git_export(&store, GitExportOptions::new(dest.path(), tip))
+            .unwrap_err()
+            .to_string();
+
+        assert!(message.contains("injected write failure"), "{message}");
+        assert!(
+            message.contains("a.txt") && message.contains("move it aside"),
+            "the error names the leftover file: {message}"
+        );
+        assert!(repo.head().is_err(), "HEAD stays unborn");
+
+        // Moving the incomplete file aside, as the error says, makes the
+        // retry succeed.
+        std::fs::rename(dest.path().join("a.txt"), dest.path().join("a.txt.partial")).unwrap();
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).expect("retry");
+        assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"aaaa\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_checkout_keeps_a_file_that_replaced_its_failed_write() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("a.txt", b"aaaa\n")]);
+        let dest = TempDir::new().unwrap();
+        git2::Repository::init(dest.path()).unwrap();
+        // While the export writes `a.txt`, an editor saves over it atomically.
+        FAIL_NEXT_FILE_WRITE.set(Some(Box::new(|path: &Path| {
+            let saved = path.with_extension("save");
+            std::fs::write(&saved, b"user\n").unwrap();
+            std::fs::rename(saved, path).unwrap();
+        })));
+
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).unwrap_err();
+
+        assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"user\n");
     }
 
     #[test]

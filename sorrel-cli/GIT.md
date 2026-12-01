@@ -102,8 +102,9 @@ before the branch, HEAD and index change: if a write fails, for example because
 a file appeared at that path meanwhile or the disk is full, the destination
 stays without commits, the complete files already written stay in place, and
 the file being written is removed. Fix the cause and export again to finish the
-checkout. If the export process is killed while writing, one incomplete file
-can remain; move it aside before exporting again.
+checkout. One incomplete file can remain if the export process is killed while
+writing, or if removing it fails (the error then names the file); move it aside
+before exporting again.
 
 ## Colocated sync
 
