@@ -144,6 +144,10 @@ git -C ./out.git log --oneline
 ## Notes
 
 - Symlinks and submodule gitlinks are rejected on import
+- A failed import that had to create the workspace (for example outside a Git
+  repository, with an unknown `--ref`, or with uncommitted Git edits) removes
+  that new `.sorrel/` again, so a corrected retry starts fresh. An existing
+  workspace is never removed.
 - Merge commits are imported/exported; Change base uses the first parent on import
 - Mapping under `.sorrel/git-map.json` links Git SHAs ↔ Sorrel snapshot ids
 - Export keeps one flat current mapping rather than embedding earlier map files.

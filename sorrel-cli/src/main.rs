@@ -659,7 +659,16 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                     command: GitCommand::Import(_)
                 }
         );
-    let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
+    // A Git import that has to create the workspace must not leave a
+    // half-initialized `.sorrel` behind when the import itself fails.
+    let import_bootstraps_workspace = !root.exists()
+        && matches!(
+            &command,
+            Commands::Git {
+                command: GitCommand::Import(_)
+            }
+        );
+    let workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
@@ -668,7 +677,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
-    match command {
+    let result = match command {
         Commands::Workspace { command } => {
             let json = match command {
                 WorkspaceCommand::Enable { apply } => workspace::enable(apply)?,
@@ -739,6 +748,22 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             GitCommand::Export(args) => git_export_output(args),
             GitCommand::Sync(args) => git_sync_output(args),
         },
+    };
+    drop(workspace_lock);
+    match result {
+        Err(error) if import_bootstraps_workspace && root.exists() => {
+            Err(match fs::remove_dir_all(&root) {
+                Ok(()) => error,
+                Err(cleanup) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error} (could not remove the partially created {}: {cleanup})",
+                        root.display()
+                    ),
+                ),
+            })
+        }
+        result => result,
     }
 }
 

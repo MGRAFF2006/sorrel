@@ -117,20 +117,66 @@ fn first_import_preserves_uncommitted_git_edits_and_can_retry() {
         .assert()
         .failure();
     assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted work\n");
-    assert!(!root.join(".sorrel/git-map.json").exists());
-    let head = std::fs::read(root.join(".sorrel/HEAD")).unwrap();
+    // The refused import created the workspace, so it removes it again.
+    assert!(!root.join(".sorrel").exists());
     Command::cargo_bin("sorrel")
         .unwrap()
         .current_dir(root)
         .args(["git", "import"])
         .assert()
         .failure();
-    assert_eq!(std::fs::read(root.join(".sorrel/HEAD")).unwrap(), head);
+    assert!(!root.join(".sorrel").exists());
     assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted work\n");
     git(root, &["add", "readme.txt"]);
     git(root, &["commit", "-m", "save work"]);
     command_json(root, &["git", "import", "--json"]);
     assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted work\n");
+}
+
+#[test]
+fn failed_first_import_leaves_no_workspace_behind() {
+    // Not a Git repository: the error is reported and nothing is initialized.
+    let plain = TempDir::new().unwrap();
+    std::fs::write(plain.path().join("file.txt"), b"keep\n").unwrap();
+    Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(plain.path())
+        .args(["git", "import"])
+        .assert()
+        .failure();
+    assert!(!plain.path().join(".sorrel").exists());
+    assert_eq!(
+        std::fs::read(plain.path().join("file.txt")).unwrap(),
+        b"keep\n"
+    );
+
+    // An unknown ref fails the same way, and a corrected retry succeeds.
+    let git_dir = make_git_repo();
+    let root = git_dir.path();
+    Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["git", "import", "--ref", "does-not-exist"])
+        .assert()
+        .failure();
+    assert!(!root.join(".sorrel").exists());
+    let imported = command_json(root, &["git", "import", "--json"]);
+    assert_eq!(imported["createdWorkspace"], true);
+    assert_eq!(imported["importedCommits"], 2);
+}
+
+#[test]
+fn failed_import_keeps_a_workspace_it_did_not_create() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    command_json(root, &["init", "--json"]);
+    Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["git", "import"])
+        .assert()
+        .failure();
+    assert!(root.join(".sorrel/manifest.json").is_file());
 }
 
 #[test]
