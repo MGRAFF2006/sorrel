@@ -47,8 +47,13 @@ hosted web UI that is its `/api` URL.
 - A token is looked up by the normalized Hub URL (lower-case scheme and host,
   no default port or trailing slash) and is only sent to that Hub. `push`,
   `pull`, `lane submit` and its project lookup use it automatically and build
-  every request from that normalized URL; a remote's repository id must be a
-  single path segment (letters, digits, `_`, `.`, `:`, `-`).
+  every request from that normalized URL. The remote's repository id (for
+  example `repo_…` or `sorrel://…`, optionally already percent-encoded) is sent
+  as exactly one encoded path segment, and `push --ref` names must follow the
+  Hub's ref grammar (for example `lane/main`).
+- Without any config location (no `SORREL_CONFIG_DIR`, `XDG_CONFIG_HOME` or
+  `HOME`), sync and lane submit simply have no stored login; `login`, `logout`
+  and `auth status` still report the missing directory.
 - `sorrel login` refuses plain `http://` Hubs except on loopback.
 - `sorrel auth status` shows each Hub, principal, label and expiry (never the
   token). `sorrel logout [<hub-url>]` revokes the token on the Hub and removes

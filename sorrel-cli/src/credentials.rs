@@ -118,15 +118,18 @@ pub fn is_secure_hub_url(normalized: &str) -> bool {
 
 /// `<config dir>/sorrel`, or `SORREL_CONFIG_DIR` when set.
 pub fn config_dir() -> io::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(dir));
-    }
-    let base = platform_config_dir().ok_or_else(|| {
+    locate_config_dir().ok_or_else(|| {
         io::Error::other(format!(
             "cannot locate a config directory; set {CONFIG_DIR_ENV}"
         ))
-    })?;
-    Ok(base.join("sorrel"))
+    })
+}
+
+fn locate_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    platform_config_dir().map(|base| base.join("sorrel"))
 }
 
 fn absolute_env(name: &str) -> Option<PathBuf> {
@@ -293,7 +296,13 @@ pub fn lookup(hub_url: &str) -> io::Result<Option<StoredCredential>> {
         // Not a URL we would ever have stored a credential for.
         return Ok(None);
     };
-    Ok(load()?.hubs.remove(&key))
+    // Passive lookup (sync, lane submit): a process without any config location,
+    // such as a stripped container, has no stored login. An existing but
+    // unusable credentials file is still an error.
+    let Some(dir) = locate_config_dir() else {
+        return Ok(None);
+    };
+    Ok(load_from(&dir.join(CREDENTIALS_FILE))?.hubs.remove(&key))
 }
 
 #[cfg(test)]

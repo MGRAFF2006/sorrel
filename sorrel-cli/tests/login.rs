@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command as AssertCommand;
 use serde_json::Value;
+use sorrel_cli::repo::Remote;
+use sorrel_cli::sync::SyncClient;
+use sorrel_core::ObjectId;
 use tempfile::TempDir;
 
 const REPO_ID: &str = "repo_cli_login_rust";
@@ -534,17 +537,47 @@ fn stored_tokens_are_only_sent_inside_their_hub_path() {
         "{head}"
     );
 
-    // A repository id that is not exactly one safe path segment is refused
-    // before any request carries the token elsewhere on that origin.
-    for repo_id in [
-        "../hub-b/repo_x",
-        "..",
-        "repo_x/../../hub-b/repo_x",
-        "repo_x%2F..",
-        "repo_x?",
-        "repo_x#",
-        "",
+    // Repository ids are logical ids sent as exactly one encoded path segment.
+    // `sorrel://` ids and remotes stored already percent-encoded keep working,
+    // and ids with path delimiters stay inside the Hub path.
+    for (repo_id, segment) in [
+        ("sorrel://review/repo", "sorrel%3a%2f%2freview%2frepo"),
+        (
+            "sorrel%3A%2F%2Freview%2Frepo",
+            "sorrel%3a%2f%2freview%2frepo",
+        ),
+        ("repo%5Fx", "repo_x"),
+        ("../hub-b/repo_x", "..%2fhub-b%2frepo_x"),
+        (
+            "repo_x/../../hub-b/repo_x",
+            "repo_x%2f..%2f..%2fhub-b%2frepo_x",
+        ),
+        ("repo_x%2F..", "repo_x%2f.."),
+        ("..\\hub-b", "..%5chub-b"),
+        ("repo_x?#", "repo_x%3f%23"),
     ] {
+        sorrel(&work, &config)
+            .args(["remote", "add", "other", &hub_a, "--repo-id", repo_id])
+            .assert()
+            .success();
+        let push = sorrel(&work, &config)
+            .args(["push", "other"])
+            .output()
+            .unwrap();
+        assert!(!push.status.success(), "the recording Hub answers 401");
+        let head = requests.try_recv().expect("request to the Hub");
+        assert!(
+            head.starts_with(&format!("get /hub-a/{segment}/refs ")),
+            "{repo_id:?}: {head}"
+        );
+        assert!(
+            head.contains("authorization: bearer srl_cli_hub_a_fixture\r\n"),
+            "{head}"
+        );
+    }
+
+    // Ids that cannot be one path segment are refused before any request.
+    for repo_id in ["", ".", "..", "%2e%2E", "repo\u{1}x", "repo%zz"] {
         sorrel(&work, &config)
             .args(["remote", "add", "evil", &hub_a, "--repo-id", repo_id])
             .assert()
@@ -561,4 +594,109 @@ fn stored_tokens_are_only_sent_inside_their_hub_path() {
             "{repo_id:?}: no request may be sent"
         );
     }
+}
+
+#[test]
+fn push_ref_names_cannot_leave_the_hub_path() {
+    let (server, requests) = recording_server();
+    let hub_a = format!("{server}/hub-a");
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    seed_credentials(&config, &[(&hub_a, "srl_cli_hub_a_fixture")]);
+    sorrel(&work, &config).arg("init").assert().success();
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    sorrel(&work, &config)
+        .args(["change", "create", "-m", "one"])
+        .assert()
+        .success();
+    sorrel(&work, &config)
+        .args(["remote", "add", "origin", &hub_a, "--repo-id", "repo_x"])
+        .assert()
+        .success();
+
+    // Ref names follow the Hub grammar and are sent as one encoded segment;
+    // anything else is refused before any request carries the token.
+    for name in [
+        "..",
+        "lane/..",
+        "../../hub-b/repo_x",
+        "lane\\..\\..",
+        ".hidden",
+        "lane//main",
+        "",
+    ] {
+        let push = sorrel(&work, &config)
+            .args(["push", "origin", "--ref", name])
+            .output()
+            .unwrap();
+        assert!(!push.status.success(), "{name:?}");
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        assert!(stderr.contains("ref name"), "{name:?}: {stderr}");
+        assert!(
+            requests.try_recv().is_err(),
+            "{name:?}: no request may be sent"
+        );
+    }
+    let client = SyncClient::with_auth(
+        &Remote {
+            url: hub_a,
+            repo_id: "repo_x".to_owned(),
+        },
+        "{}",
+        Some("srl_cli_hub_a_fixture"),
+    )
+    .unwrap();
+    let snapshot = ObjectId::for_bytes(b"snapshot");
+    assert!(client.advance_ref("lane/main", &snapshot, false).is_err());
+    let head = requests.try_recv().expect("ref advance request");
+    assert!(
+        head.starts_with("post /hub-a/repo_x/refs/lane%2fmain "),
+        "{head}"
+    );
+    for name in ["lane/../../../hub-b", "lane\\..", "."] {
+        assert!(
+            client.advance_ref(name, &snapshot, false).is_err(),
+            "{name:?}"
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "{name:?}: no request may be sent"
+        );
+    }
+}
+
+/// Sync in a stripped environment (no HOME, XDG_CONFIG_HOME or
+/// SORREL_CONFIG_DIR) has no stored login, so it proceeds without a token.
+#[cfg(unix)]
+#[test]
+fn sync_without_a_config_directory_sends_no_stored_token() {
+    let (server, requests) = recording_server();
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    sorrel(&work, &config).arg("init").assert().success();
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    sorrel(&work, &config)
+        .args(["change", "create", "-m", "one"])
+        .assert()
+        .success();
+    sorrel(&work, &config)
+        .args(["remote", "add", "origin", &server, "--repo-id", "repo_x"])
+        .assert()
+        .success();
+    let push = AssertCommand::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(&work)
+        .env_clear()
+        .args(["push", "origin"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&push.stderr);
+    assert!(!stderr.contains("config directory"), "{stderr}");
+    let head = requests.try_recv().expect("request to the Hub");
+    assert!(head.starts_with("get /repo_x/refs "), "{head}");
+    assert!(!head.contains("authorization:"), "{head}");
 }
