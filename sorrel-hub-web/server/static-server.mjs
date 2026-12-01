@@ -4,7 +4,7 @@
 //
 // Environment:
 //   PORT          port to listen on (default 5180)
-//   HOST          bind address (default 0.0.0.0)
+//   HOST          bind address (default 127.0.0.1; containers set 0.0.0.0)
 //   HUB_API_URL   base URL of the sorrel-hub API (default http://localhost:3000)
 
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,9 @@ import { createHubWebServer } from './hub-web-server.mjs';
 
 const root = fileURLToPath(new URL('../dist', import.meta.url));
 const port = Number.parseInt(process.env.PORT ?? '5180', 10);
-const host = process.env.HOST ?? '0.0.0.0';
+// Loopback by default, like the Vite servers and the Hub itself: this proxy
+// forwards to a Hub that may run development auth and demo grants.
+const host = process.env.HOST || '127.0.0.1';
 const hubApiUrl = process.env.HUB_API_URL ?? 'http://localhost:3000';
 
 const server = createHubWebServer({ root, hubApiUrl,
