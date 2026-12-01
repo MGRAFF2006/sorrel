@@ -99,18 +99,27 @@ sha256sum --check sorrel-server-assets.sha256
 
 SORREL_VERSION=<VERSION> \
 SORREL_BIND_ADDRESS=127.0.0.1 \
+SORREL_HUB_PORT=3000 \
+SORREL_HUB_WEB_PORT=5180 \
 SORREL_HUB_AUTH=dev \
 SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
+
+# When you are done, from the same directory:
+SORREL_VERSION=<VERSION> \
+docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down
 ```
 
-This development-auth example pins both ports to `127.0.0.1`, so an inherited
-`SORREL_BIND_ADDRESS` cannot expose it. The separate project name
+This development-auth example binds to `127.0.0.1` and pins the API and web
+ports to 3000 and 5180, so inherited `SORREL_BIND_ADDRESS` or port values cannot
+expose it or move it away from the address used in
+[Sync the CLI with a Hub](#sync-the-cli-with-a-hub). Continue only after both
+containers report healthy; if a port is taken, startup fails, so stop rather
+than pushing to whatever is listening. The separate project name
 `sorrel-demo-hub` keeps it from reconfiguring or stopping another Sorrel stack
-on the same machine; pass the same `-p sorrel-demo-hub` to `docker compose down`
-when you are done. `SORREL_HUB_LOCAL_DEMO=1` is needed by
+on the same machine. `SORREL_HUB_LOCAL_DEMO=1` is needed by
 Compose files from the current release pipeline; the `v0.1.0-alpha.2` file does
 not pass it through and works without it. It persists Hub state in the `hub-data` volume and explicitly
 provisions broad local demo grants. Use these flags only for an isolated demo.
@@ -136,26 +145,30 @@ are not available yet.
 
 ## Record your first change
 
+Lane commands take the lane id, not the name. The example reads it with
+[`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name feature`,
+then `sorrel lane list`, and set `LANE=<id>` yourself. File edits are chained
+with `&&` so a failed step stops before writing in the wrong directory or
+recording on the wrong lane.
+
 ```sh
-mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo
-sorrel init
-echo hello > a.txt
-sorrel status
+mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo &&
+sorrel init &&
+echo hello > a.txt &&
+sorrel status &&
 sorrel change create -m "add a.txt"
 sorrel diff          # after more edits
 sorrel log
 
-# Lanes + merge (lane commands take the id, not the name)
+# Lanes + merge
 LANE=$(sorrel lane create --name feature --json | jq -r .object.id)
 sorrel lane list
-sorrel lane switch "$LANE"
-echo feature > b.txt
-sorrel change create -m "add b"
-sorrel lane switch lane_main
+sorrel lane switch "$LANE" &&
+echo feature > b.txt &&
+sorrel change create -m "add b" &&
+sorrel lane switch lane_main &&
 sorrel merge "$LANE"
 ```
-
-Without `jq`, copy the feature lane's id from `sorrel lane list`.
 
 Longer walkthrough: [`sorrel-cli/DEMO.md`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/DEMO.md).  
 Sync (push/pull) against Hub: [`sorrel-cli/SYNC.md`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/SYNC.md).  

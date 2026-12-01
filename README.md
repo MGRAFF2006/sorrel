@@ -83,13 +83,19 @@ powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/
 
 **2. Record work and hand a task to an agent lane**
 
+Lane commands take the lane id. These examples read it with
+[`jq`](https://jqlang.org/); without `jq`, run `sorrel lane create --name <name>`,
+then `sorrel lane list`, and set `LANE=<id>` yourself before continuing. Each
+block chains its file edits with `&&`, so a failed step stops before anything is
+written in the wrong directory or recorded on the wrong lane.
+
 ```sh
-mkdir sorrel-demo && cd sorrel-demo
-sorrel init
-echo "hello" > notes.txt
+mkdir sorrel-demo && cd sorrel-demo &&
+sorrel init &&
+echo "hello" > notes.txt &&
 sorrel change create -m "Add notes"
 
-# Give the agent its own lane (lane commands take the lane id)
+# Give the agent its own lane
 LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id)
 sorrel lane switch "$LANE" &&
 echo "agent edit" >> notes.txt &&
@@ -97,13 +103,10 @@ sorrel diff &&
 sorrel change create -m "Agent: extend notes"
 
 # Back on main, the agent's edit is not there until you merge it
-sorrel lane switch lane_main
-sorrel merge "$LANE"
+sorrel lane switch lane_main &&
+sorrel merge "$LANE" &&
 sorrel log
 ```
-
-Without `jq`, set `LANE` to the id shown by `sorrel lane list`. The `&&` chain
-stops if the switch fails, so the edit is never recorded on the wrong lane.
 
 **3. Review in Sorrel Hub (optional, needs Docker)**
 
@@ -222,8 +225,9 @@ stable embedding API, Windows ARM64 binaries, and signed desktop installers.
 
 ## Limitations
 
-- Pre-1.0 formats. Repository and Hub data are `v0` with no general migration
-  path; keep backups and expect breaking changes.
+- Pre-1.0 formats. Repository objects, protocol records and Hub data are `v0`
+  (opt-in lane directories add `v1` local workspace manifests) with no general
+  migration path; keep backups and expect breaking changes.
 - Lanes share one working directory unless you opt into separate lane
   directories (source only). These separate files; they are not a security
   sandbox.
