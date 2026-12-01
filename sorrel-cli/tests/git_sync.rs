@@ -595,3 +595,230 @@ fn export_into_an_existing_repository_requires_the_git_executable() {
     );
     assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/main"]), before);
 }
+
+/// A colocated Git checkout on `master` with one imported commit (`a.txt`).
+fn imported_checkout(root: &Path) {
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+}
+
+#[test]
+fn export_refuses_a_branch_that_a_detached_worktree_is_rebasing() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let linked_temp = TempDir::new().expect("linked");
+    let linked = linked_temp.path().join("checkout");
+    imported_checkout(root);
+    git(root, &["branch", "topic"]);
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().unwrap(),
+            "topic",
+        ],
+    );
+    // An interactive rebase of `topic` stopped at a `break`: Git lists the
+    // worktree as detached, but `git rebase --abort` would reset `topic`.
+    let status = std::process::Command::new("git")
+        .args(["rebase", "--quiet", "-i", "HEAD"])
+        .current_dir(&linked)
+        .env("GIT_SEQUENCE_EDITOR", "echo break >")
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git rebase stopped at the break");
+    assert_eq!(
+        git_stdout(&linked, &["branch", "--show-current"]).trim(),
+        ""
+    );
+
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/topic"]);
+    for args in [
+        &["git", "export", "--branch", "topic", "--json"][..],
+        &["git", "sync", "--branch", "topic", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("rebase of Git branch 'topic' is in progress"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/topic"]), before);
+    }
+}
+
+#[test]
+fn sync_and_export_refuse_intent_to_add_entries() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    imported_checkout(root);
+
+    // `git add -N` of a file the export adds with the same (empty) content:
+    // a plain cached diff ignores it, and a refreshed index would keep the
+    // intent-to-add flag, turning the exported file into a staged deletion.
+    std::fs::write(root.join("newfile"), b"").unwrap();
+    git(root, &["add", "-N", "newfile"]);
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/master"]);
+
+    for args in [
+        &["git", "sync", "--json"][..],
+        &["git", "export", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("intent-to-add"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            git_stdout(root, &["rev-parse", "refs/heads/master"]),
+            before
+        );
+    }
+}
+
+#[test]
+fn export_refuses_a_sparse_checkout() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let dest_temp = TempDir::new().expect("dest");
+    let dest = dest_temp.path();
+    git(dest, &["init", "--quiet", "--initial-branch", "main"]);
+
+    sorrel_json(source, &["init", "--json"]);
+    std::fs::create_dir_all(source.join("inside")).unwrap();
+    std::fs::create_dir_all(source.join("outside")).unwrap();
+    std::fs::write(source.join("inside/a.txt"), b"one\n").unwrap();
+    std::fs::write(source.join("outside/b.txt"), b"one\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "first", "--json"]);
+    let dest_arg = dest.to_str().unwrap();
+    sorrel_json(source, &["git", "export", dest_arg, "--json"]);
+    git(dest, &["reset", "--quiet", "--hard"]);
+    git(
+        dest,
+        &["sparse-checkout", "set", "--no-sparse-index", "inside"],
+    );
+    assert_eq!(git_stdout(dest, &["status", "--porcelain"]).trim(), "");
+
+    // Refreshing the index would add `outside/added` without its
+    // skip-worktree bit, so Git would report it as deleted.
+    std::fs::write(source.join("outside/added"), b"new\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(dest, &["rev-parse", "refs/heads/main"]);
+    for args in [
+        &["git", "export", dest_arg, "--json"][..],
+        &["git", "sync", dest_arg, "--json"][..],
+    ] {
+        let stderr = sorrel_failure(source, args);
+        assert!(stderr.contains("sparse"), "unexpected error: {stderr}");
+        assert_eq!(git_stdout(dest, &["rev-parse", "refs/heads/main"]), before);
+        assert_eq!(git_stdout(dest, &["status", "--porcelain"]).trim(), "");
+    }
+}
+
+/// Git before 2.36 rejects `git worktree list -z` (Ubuntu 22.04 ships 2.34).
+#[cfg(unix)]
+#[test]
+fn export_works_with_a_git_without_worktree_list_nul_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let bin_temp = TempDir::new().expect("bin");
+    let real_git = String::from_utf8(
+        std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("locate git")
+            .stdout,
+    )
+    .unwrap();
+    let wrapper = bin_temp.path().join("git");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *\" worktree \"*\" -z \"*) \
+             echo \"error: unknown switch \\`z'\" >&2; exit 129;; esac\n\
+             exec '{}' \"$@\"\n",
+            real_git.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    imported_checkout(root);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+
+    let path = std::env::join_paths(
+        std::iter::once(bin_temp.path().to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for args in [
+        &["git", "export", "--json"][..],
+        &["git", "sync", "--json"][..],
+    ] {
+        let output = Command::cargo_bin("sorrel")
+            .expect("sorrel binary")
+            .current_dir(root)
+            .env("PATH", &path)
+            .args(args)
+            .output()
+            .expect("run sorrel");
+        assert!(
+            output.status.success(),
+            "sorrel {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(
+        git_stdout(root, &["log", "-1", "--format=%s", "master"]).trim(),
+        "second"
+    );
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn export_into_a_separate_git_dir_checkout_refreshes_its_index() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path().join("checkout");
+    let meta = temp.path().join("meta");
+    std::fs::create_dir_all(&root).unwrap();
+    git(
+        &root,
+        &[
+            "init",
+            "--quiet",
+            "--initial-branch",
+            "master",
+            "--separate-git-dir",
+            meta.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(&root, &["add", "a.txt"]);
+    git(&root, &["commit", "--quiet", "-m", "first"]);
+    sorrel_json(&root, &["git", "import", "--json"]);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(&root, &["change", "create", "-m", "second", "--json"]);
+
+    sorrel_json(&root, &["git", "export", "--json"]);
+    assert_eq!(
+        git_stdout(&root, &["log", "-1", "--format=%s", "master"]).trim(),
+        "second"
+    );
+    assert_eq!(
+        git_stdout(&root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+}

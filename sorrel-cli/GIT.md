@@ -110,25 +110,35 @@ When the updated branch is checked out in the destination itself, export also
 updates that checkout's Git index to the new commit, leaving its working tree
 and every other ref untouched, so Git does not present the previous tree as
 staged changes. Unstaged working-tree differences from the new commit still
-show in `git status`. To keep staged Git content safe, export refuses to move a
-checked-out branch while:
+show in `git status`. To keep staged Git content and in-progress Git work safe,
+export checks the destination before it moves any ref and refuses to move a
+branch while:
 
-- its index has staged changes against the branch tip (including gitlinks,
-  whatever `diff.ignoreSubmodules` says); commit or unstage them in Git first;
-- a Git merge, cherry-pick, revert or rebase is in progress there; finish or
-  abort it first;
+- the branch is checked out there and its index has staged changes against
+  the branch tip, including gitlinks (whatever `diff.ignoreSubmodules` says)
+  and `git add -N` intent-to-add entries; commit or unstage them in Git first;
+- the branch is checked out there and a Git merge, cherry-pick, revert or
+  rebase is in progress; finish or abort it first;
+- the branch is checked out in a sparse checkout, or its index has entries
+  marked skip-worktree, assume-unchanged or unmerged, which the index update
+  cannot keep; restore a full checkout first (`git sparse-checkout disable`);
 - the branch is checked out in a different, linked worktree (for example of a
   bare destination), whose index export does not update; switch that worktree
-  to another branch first.
+  to another branch first;
+- any worktree, even a detached one, is rebasing the branch (or updating it
+  with `git rebase --update-refs`) or bisecting from it, because finishing or
+  aborting that would rewrite or restore the branch; finish or abort it first.
 
 Alternatively pass `--branch` to update a branch that is not checked out. The
 index update keeps anything staged while the export ran; if such an entry
 conflicts with the exported change, or the index is locked, the branch has
 already moved and export reports that the index was left unchanged: check
-`git status` and `git diff --cached` there. The update is skipped when the
-checkout switched to another branch meanwhile. To inspect an existing
-destination, export and sync run the `git` executable and stop if it is not
-available.
+`git status` and `git diff --cached` there. Do not switch branches in the
+destination while export runs: the index update only checks that the branch is
+still checked out just before it runs, so a switch at that moment can leave the
+newly checked-out branch with the exported commit's index. To inspect an
+existing destination, export and sync run the `git` executable and stop if it
+is not available.
 
 ## Colocated sync
 
@@ -168,9 +178,10 @@ Notes:
   `--force` is passed.
 - When the synced branch is checked out, a push updates the Git index to the
   new commit so Git shows no staged reversal of it. A push applies the same
-  safeguards as export (see above): it refuses to move a checked-out branch
-  while its index has staged changes or a Git merge, cherry-pick, revert or
-  rebase is in progress, or while a linked worktree has it checked out.
+  safeguards as export (see above): for example, it refuses to move a
+  checked-out branch while its index has staged changes, the checkout is
+  sparse or a Git merge, cherry-pick, revert or rebase is in progress, or while
+  another worktree has the branch checked out or is rebasing it.
 
 Flags:
 
