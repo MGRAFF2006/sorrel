@@ -22,6 +22,7 @@ use sorrel_core::{
     ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions, StackOptions,
     StatCache, Visibility,
 };
+use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
 use sorrel_cli::{cli_policy, hub, linediff, repo, sync, workspace, CommandOutput};
 
@@ -659,6 +660,16 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                     command: GitCommand::Import(_)
                 }
         );
+    // Taking the lock creates `.sorrel/`, so a first import runs its own
+    // read-only checks before that: a refused first import leaves no metadata.
+    if let Commands::Git {
+        command: GitCommand::Import(args),
+    } = &command
+    {
+        if !repo::is_initialized() {
+            preflight_first_git_import(args)?;
+        }
+    }
     let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
@@ -1969,67 +1980,36 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
     })
 }
 
-fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
-    // `execute` holds the workspace lock, so no other writer is inside the
-    // metadata directory. Only a directory that holds nothing but that lock is
-    // ours to discard: anything else, including a workspace another command
-    // initialized before this one took the lock, is kept.
-    let root = workspace::common_dir();
-    let owns_bootstrap = !repo::is_initialized() && holds_only_write_lock(&root)?;
-    let mut checkout_touched = false;
-    match git_import_into_workspace(args, &mut checkout_touched) {
-        // Once the checkout may have changed, the workspace and its recovery
-        // state describe those files; keep them and let the error stand.
-        Err(error) if owns_bootstrap && !checkout_touched => {
-            Err(discard_bootstrapped_workspace(&root, error))
-        }
-        result => result,
-    }
-}
+const GIT_WORKTREE_DIFFERS: &str = "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)";
 
-fn holds_only_write_lock(root: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(root)? {
-        if entry?.file_name() != "write.lock" {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// Move the workspace aside while still holding its lock, so a later command
-/// can only ever see no workspace or a fresh one, then delete the moved copy.
-fn discard_bootstrapped_workspace(root: &Path, error: io::Error) -> io::Error {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let mut name = root.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".failed-import-{}-{stamp}", std::process::id()));
-    let parked = root.with_file_name(name);
-    let problem = match fs::rename(root, &parked) {
-        Ok(()) => match fs::remove_dir_all(&parked) {
-            Ok(()) => return error,
-            Err(cleanup) => format!(
-                "the partially created workspace was moved to {} but could not be deleted: {cleanup}",
-                parked.display()
-            ),
-        },
-        Err(cleanup) => format!(
-            "could not remove the partially created {}: {cleanup}",
-            root.display()
-        ),
-    };
-    io::Error::new(error.kind(), format!("{error} ({problem})"))
-}
-
-fn git_import_into_workspace(
-    args: GitImportArgs,
-    checkout_touched: &mut bool,
-) -> io::Result<CommandOutput> {
-    let git_path = if args.path.as_os_str().is_empty() {
+fn git_import_path(args: &GitImportArgs) -> PathBuf {
+    if args.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         args.path.clone()
-    };
+    }
+}
+
+/// Runs, without creating or writing anything, the checks that would refuse a
+/// first import: the Git repository and ref, entries the import cannot
+/// represent, and (colocated, without `--force`) uncommitted Git edits.
+/// `git_import_output` repeats them under the workspace lock; anything that
+/// fails after initialization keeps the new workspace.
+fn preflight_first_git_import(args: &GitImportArgs) -> io::Result<()> {
+    let git_path = git_import_path(args);
+    let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
+    let mut options = GitImportOptions::new(&git_path, "git-import-preflight");
+    options.git_ref = args.git_ref.clone();
+    options.limit = args.limit;
+    to_io(validate_git_import(&options))?;
+    if colocated && !args.force && to_io(git_worktree_differs_from_ref(&options, Path::new(".")))? {
+        return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
+    }
+    Ok(())
+}
+
+fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
+    let git_path = git_import_path(&args);
 
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
 
@@ -2095,9 +2075,7 @@ fn git_import_into_workspace(
         if !args.force
             && !to_io(snapshot_diff(&store, &imported.head_snapshot, &current.id))?.is_empty()
         {
-            return Err(io::Error::other(
-                "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)",
-            ));
+            return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
         current.id
     } else {
@@ -2112,12 +2090,7 @@ fn git_import_into_workspace(
         "git import",
         None,
     )?;
-    restore_worktree_to_snapshot_tracked(
-        &store,
-        &previous,
-        &imported.head_snapshot,
-        checkout_touched,
-    )?;
+    restore_worktree_to_snapshot(&store, &previous, &imported.head_snapshot)?;
 
     for commit in &imported.commits {
         repo::append_changes_index(&repo::ChangesIndexEntry {
@@ -3339,17 +3312,6 @@ fn restore_worktree_to_snapshot(
     current: &ObjectId,
     target: &ObjectId,
 ) -> io::Result<()> {
-    restore_worktree_to_snapshot_tracked(store, current, target, &mut false)
-}
-
-/// Restore the checkout; `touched` becomes true before the first file changes,
-/// so callers can tell a validation refusal from a partial restore.
-fn restore_worktree_to_snapshot_tracked(
-    store: &FileObjectStore,
-    current: &ObjectId,
-    target: &ObjectId,
-    touched: &mut bool,
-) -> io::Result<()> {
     if let Some(layout) = workspace::current() {
         workspace::validate_snapshot_secrets(layout, store, target)?;
     }
@@ -3448,7 +3410,6 @@ fn restore_worktree_to_snapshot_tracked(
         }
     }
 
-    *touched = true;
     for path in current_files.keys() {
         if !target_files.contains_key(path) {
             match fs::remove_file(path) {

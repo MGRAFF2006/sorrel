@@ -41,7 +41,8 @@ pub use git_export::{
     GitExportOptions, GitExportResult,
 };
 pub use git_import::{
-    git_import, GitImportError, GitImportOptions, GitImportResult, ImportResult, ImportedCommit,
+    git_import, git_worktree_differs_from_ref, validate_git_import, GitImportError,
+    GitImportOptions, GitImportResult, ImportResult, ImportedCommit,
 };
 pub use history::{collect_ancestors, merge_base, merge_bases, HistoryError, HistoryResult};
 pub use lane_stack::{

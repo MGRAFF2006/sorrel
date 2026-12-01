@@ -12,7 +12,7 @@ use std::{
 };
 
 const PROTOCOL_VERSION: &str = "sorrel.protocol.v0";
-const BLOB_PREFIX: &[u8] = b"sorrel.blob.v0\n";
+pub(crate) const BLOB_PREFIX: &[u8] = b"sorrel.blob.v0\n";
 
 /// Result type used by snapshot object operations.
 pub type SnapshotResult<T> = Result<T, SnapshotError>;

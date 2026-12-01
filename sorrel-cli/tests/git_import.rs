@@ -117,7 +117,7 @@ fn first_import_preserves_uncommitted_git_edits_and_can_retry() {
         .assert()
         .failure();
     assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted work\n");
-    // The refused import created the workspace, so it removes it again.
+    // The refusal happens before the workspace is created.
     assert!(!root.join(".sorrel").exists());
     Command::cargo_bin("sorrel")
         .unwrap()
@@ -133,52 +133,6 @@ fn first_import_preserves_uncommitted_git_edits_and_can_retry() {
     assert_eq!(std::fs::read(&path).unwrap(), b"uncommitted work\n");
 }
 
-#[test]
-fn failed_first_import_leaves_no_workspace_behind() {
-    // Not a Git repository: the error is reported and nothing is initialized.
-    let plain = TempDir::new().unwrap();
-    std::fs::write(plain.path().join("file.txt"), b"keep\n").unwrap();
-    Command::cargo_bin("sorrel")
-        .unwrap()
-        .current_dir(plain.path())
-        .args(["git", "import"])
-        .assert()
-        .failure();
-    assert!(!plain.path().join(".sorrel").exists());
-    assert_eq!(
-        std::fs::read(plain.path().join("file.txt")).unwrap(),
-        b"keep\n"
-    );
-
-    // An unknown ref fails the same way, and a corrected retry succeeds.
-    let git_dir = make_git_repo();
-    let root = git_dir.path();
-    Command::cargo_bin("sorrel")
-        .unwrap()
-        .current_dir(root)
-        .args(["git", "import", "--ref", "does-not-exist"])
-        .assert()
-        .failure();
-    assert!(!root.join(".sorrel").exists());
-    let imported = command_json(root, &["git", "import", "--json"]);
-    assert_eq!(imported["createdWorkspace"], true);
-    assert_eq!(imported["importedCommits"], 2);
-}
-
-#[test]
-fn failed_import_keeps_a_workspace_it_did_not_create() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    command_json(root, &["init", "--json"]);
-    Command::cargo_bin("sorrel")
-        .unwrap()
-        .current_dir(root)
-        .args(["git", "import"])
-        .assert()
-        .failure();
-    assert!(root.join(".sorrel/manifest.json").is_file());
-}
-
 fn entries(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -186,6 +140,25 @@ fn entries(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Every file below `dir` with its contents, for before/after comparisons.
+fn tree_contents(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let contents = std::fs::read(&path).unwrap();
+                files.push((path.strip_prefix(dir).unwrap().to_path_buf(), contents));
+            }
+        }
+    }
+    files.sort();
+    files
 }
 
 fn import_fails(cwd: &Path, args: &[&str]) {
@@ -198,41 +171,101 @@ fn import_fails(cwd: &Path, args: &[&str]) {
 }
 
 #[test]
-fn failed_import_removes_only_metadata_that_holds_nothing_but_the_lock() {
-    // Uninitialized metadata with other content is not this import's to remove.
+fn failed_first_import_outside_git_creates_no_workspace() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("file.txt"), b"keep\n").unwrap();
+    import_fails(root, &["git", "import"]);
+    assert_eq!(entries(root), ["file.txt"]);
+    assert_eq!(std::fs::read(root.join("file.txt")).unwrap(), b"keep\n");
+
+    git(root, &["init"]);
+    git(root, &["add", "file.txt"]);
+    git(root, &["commit", "-m", "add file"]);
+    let imported = command_json(root, &["git", "import", "--json"]);
+    assert_eq!(imported["createdWorkspace"], true);
+    assert_eq!(imported["importedCommits"], 1);
+}
+
+#[test]
+fn failed_first_import_with_unknown_ref_creates_no_workspace() {
+    let git_dir = make_git_repo();
+    let root = git_dir.path();
+    import_fails(root, &["git", "import", "--ref", "does-not-exist"]);
+    assert!(!root.join(".sorrel").exists());
+    let imported = command_json(root, &["git", "import", "--json"]);
+    assert_eq!(imported["createdWorkspace"], true);
+    assert_eq!(imported["importedCommits"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_first_import_with_symlink_in_history_creates_no_workspace() {
+    let git_dir = make_git_repo();
+    let root = git_dir.path();
+    std::os::unix::fs::symlink("readme.txt", root.join("link")).unwrap();
+    git(root, &["add", "link"]);
+    git(root, &["commit", "-m", "add link"]);
+    git(root, &["rm", "-q", "link"]);
+    git(root, &["commit", "-m", "remove link"]);
+
+    let output = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["git", "import"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsupported git entry at link: symlink"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!root.join(".sorrel").exists());
+
+    // Importing only history without the symlink works, and later commands run.
+    let imported = command_json(root, &["git", "import", "--limit", "1", "--json"]);
+    assert_eq!(imported["createdWorkspace"], true);
+    let status = command_json(root, &["status", "--json"]);
+    assert_eq!(status["worktree"]["dirty"], false);
+}
+
+#[test]
+fn failed_import_leaves_existing_metadata_untouched() {
+    // An initialized workspace: the import fails under the lock, as before.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    command_json(root, &["init", "--json"]);
+    let before = tree_contents(&root.join(".sorrel"));
+    import_fails(root, &["git", "import"]);
+    assert_eq!(tree_contents(&root.join(".sorrel")), before);
+
+    // An uninitialized `.sorrel/` the user made: the refusal happens before
+    // the import takes the lock, so not even `write.lock` is added.
     let foreign = TempDir::new().unwrap();
     std::fs::create_dir(foreign.path().join(".sorrel")).unwrap();
     std::fs::write(foreign.path().join(".sorrel/notes.txt"), b"keep\n").unwrap();
     import_fails(foreign.path(), &["git", "import"]);
-    assert_eq!(
-        std::fs::read(foreign.path().join(".sorrel/notes.txt")).unwrap(),
-        b"keep\n"
-    );
-
-    // A directory holding only a stale lock file carries no state.
-    let stale = TempDir::new().unwrap();
-    std::fs::create_dir(stale.path().join(".sorrel")).unwrap();
-    std::fs::write(stale.path().join(".sorrel/write.lock"), b"").unwrap();
-    import_fails(stale.path(), &["git", "import"]);
-    assert!(entries(stale.path()).is_empty());
+    assert_eq!(entries(&foreign.path().join(".sorrel")), ["notes.txt"]);
 }
 
 #[test]
-fn first_import_refused_before_restore_removes_workspace_and_can_retry() {
+fn first_import_refused_by_restore_keeps_workspace_and_can_retry() {
     let source = make_git_repo();
     let destination = TempDir::new().unwrap();
     let root = destination.path();
     let source_arg = source.path().to_str().unwrap();
     std::fs::write(root.join("readme.txt"), b"mine\n").unwrap();
 
-    // Restore refuses to overwrite the untracked file before changing anything.
+    // Restore refuses to overwrite the untracked file. That check runs after
+    // initialization, so the new workspace stays, and the file is unchanged.
     import_fails(root, &["git", "import", source_arg]);
-    assert_eq!(entries(root), ["readme.txt"]);
+    assert!(root.join(".sorrel/manifest.json").is_file());
     assert_eq!(std::fs::read(root.join("readme.txt")).unwrap(), b"mine\n");
 
     std::fs::remove_file(root.join("readme.txt")).unwrap();
     let imported = command_json(root, &["git", "import", source_arg, "--json"]);
-    assert_eq!(imported["createdWorkspace"], true);
+    assert_eq!(imported["createdWorkspace"], false);
     assert_eq!(imported["importedCommits"], 2);
 }
 
