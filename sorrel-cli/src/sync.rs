@@ -530,7 +530,7 @@ fn parse_missing_ids(value: &Value) -> io::Result<Vec<ObjectId>> {
 }
 
 fn http_error(error: ureq::Error) -> io::Error {
-    io::Error::other(error.to_string())
+    crate::hub::http_error(error)
 }
 
 fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
@@ -796,6 +796,47 @@ mod tests {
         client.upload_objects(&[(&id, b"fixture")]).unwrap();
         client.advance_ref("HEAD", &id, false).unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn sync_errors_keep_the_hub_explanation() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let body = r#"{"error":"ref HEAD moved; pull before pushing"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("write response");
+        });
+
+        let remote = Remote {
+            url: format!("http://{address}"),
+            repo_id: "repo_conflict".to_owned(),
+        };
+        let error = SyncClient::new(&remote)
+            .list_refs()
+            .expect_err("409 must fail");
+        let message = error.to_string();
+        assert!(message.contains("409"), "{message}");
+        assert!(message.contains("/repo_conflict/refs"), "{message}");
+        assert!(
+            message.contains("ref HEAD moved; pull before pushing"),
+            "{message}"
+        );
+        server.join().expect("test server joins");
     }
 
     #[test]

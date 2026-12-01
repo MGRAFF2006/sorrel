@@ -143,11 +143,23 @@ pub fn lane_submit_with_target_snapshot(
     })
 }
 
-fn http_error(error: ureq::Error) -> io::Error {
+/// Converts a Hub request failure into an error that keeps the Hub's own
+/// explanation: the request URL, status code, and (bounded) response body.
+pub(crate) fn http_error(error: ureq::Error) -> io::Error {
+    const MAX_BODY_CHARS: usize = 500;
     match error {
         ureq::Error::Status(code, response) => {
+            let url = response.get_url().to_owned();
             let body = response.into_string().unwrap_or_default();
-            io::Error::other(format!("hub HTTP {code}: {body}"))
+            let body = body.trim();
+            if body.is_empty() {
+                return io::Error::other(format!("{url}: hub HTTP {code}"));
+            }
+            let mut detail: String = body.chars().take(MAX_BODY_CHARS).collect();
+            if detail.len() < body.len() {
+                detail.push('…');
+            }
+            io::Error::other(format!("{url}: hub HTTP {code}: {detail}"))
         }
         other => io::Error::other(other.to_string()),
     }
