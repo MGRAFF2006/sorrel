@@ -588,6 +588,14 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
+    if let Some(root) = repo::enclosing_workspace_root()? {
+        let root = root.display();
+        return Err(io::Error::other(format!(
+            "this directory is inside the Sorrel workspace at {root}; run sorrel from {root} \
+             (commands do not yet find the workspace from a subdirectory, and a workspace \
+             initialized here would be recorded as ordinary files by the outer one)"
+        )));
+    }
     // Check before recovery, registry writes, or launching external commands.
     workspace::configure()?;
     let _ = repo::load_manifest()?;

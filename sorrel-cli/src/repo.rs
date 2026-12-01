@@ -1168,6 +1168,23 @@ pub fn save_stat_cache(cache: &sorrel_core::StatCache) -> io::Result<()> {
     write_bytes_atomic(&stat_cache_path(), &bytes)
 }
 
+/// Returns the nearest ancestor workspace root when the current directory has
+/// no `.sorrel` of its own but lies inside another workspace. Commands resolve
+/// `.sorrel` relative to the current directory, so running there would act as
+/// if no workspace existed (and `init` would nest one the outer workspace then
+/// records as ordinary files).
+pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
+    if Path::new(SORREL_DIR).exists() {
+        return Ok(None);
+    }
+    let cwd = fs::canonicalize(std::env::current_dir()?)?;
+    Ok(cwd
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join(SORREL_DIR).join(MANIFEST_FILE).is_file())
+        .map(Path::to_path_buf))
+}
+
 /// Returns true when a workspace manifest already exists.
 #[must_use]
 pub fn is_initialized() -> bool {
