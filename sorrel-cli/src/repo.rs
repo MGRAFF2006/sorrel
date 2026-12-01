@@ -1967,24 +1967,44 @@ fn load_head_raw() -> io::Result<Option<Head>> {
     Ok(Some(Head { lane, snapshot }))
 }
 
+/// Whether `selector` has the syntax of a lane id the CLI writes: the default
+/// lane's `lane_main`, or a lane object id as 64 lowercase hex characters.
+fn is_lane_id_syntax(selector: &str) -> bool {
+    selector == DEFAULT_LANE_ID || valid_digest(selector)
+}
+
+/// Reads a lane registry record, refusing anything that is not a regular file
+/// (a directory or FIFO would otherwise fail obscurely or block forever).
+/// A missing record keeps the `NotFound` kind.
+fn read_lane_record(path: &Path) -> io::Result<Value> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let bytes = fs::read(path)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::from)
+}
+
 /// Resolves a user-supplied lane selector to a lane id.
 ///
-/// An exact lane id resolves through that lane's own registry record, so other
-/// lanes' records never affect id-based commands. The selector counts as an id
-/// only when it equals, byte for byte, the id stored in the record found under
-/// its filename: on a case-insensitive volume `LANE_MAIN.json` opens
-/// `lane_main.json`, and a lane named `LANE_MAIN` must not resolve to the
-/// default lane. If the record under the selector's filename exists but cannot
-/// be read, is not JSON or has no id, resolution fails naming that record
-/// instead of trying the selector as a name: the selector may be that lane's
-/// id, and a name match could silently pick a different lane. A selector with
-/// no such record must be the name of exactly one registered lane. Name
-/// resolution reads every lane record and fails, naming the record, when one
-/// cannot be read or a matching record has no id: skipping it could resolve a
-/// name to the wrong lane.
+/// A selector is a lane id only when it has the syntax the CLI writes ids in:
+/// exactly `lane_main`, or exactly 64 lowercase hex characters. Such a
+/// selector resolves through its own record `<id>.json`, so other lanes'
+/// records never affect id-based commands. That record must be a regular file
+/// holding JSON whose `id` equals the selector; otherwise resolution fails
+/// naming the record. Only a missing record lets an id-shaped selector be
+/// tried as a lane name.
+///
+/// Every other selector is a lane name and never becomes a filename: it must
+/// be the name of exactly one registered lane. Name resolution reads every
+/// lane record and fails, naming the record, when one cannot be read, or when
+/// a record with that name has no id or an id other than its filename stem.
+/// Skipping or trusting such a record could resolve the name to the wrong lane.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
     let dir = registry_dir(LANES_DIR);
-    if valid_component(selector) {
+    if is_lane_id_syntax(selector) {
         let file = dir.join(format!("{selector}.json"));
         let damaged = |problem: String| {
             io::Error::new(
@@ -1995,19 +2015,15 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
                 ),
             )
         };
-        match fs::read(&file) {
-            Ok(bytes) => {
-                let entry: Value = serde_json::from_slice(&bytes)
-                    .map_err(|error| damaged(format!("is unreadable ({error})")))?;
-                match entry.get("id").and_then(Value::as_str) {
-                    Some(id) if id == selector => return Ok(selector.to_owned()),
-                    // A different stored id means the filesystem matched the
-                    // selector to another lane's record, e.g. `LANE_MAIN.json`
-                    // opening `lane_main.json` on a case-insensitive volume.
-                    // The selector is then not an id; look it up as a name.
-                    Some(id) if !id.is_empty() => {}
-                    _ => return Err(damaged("has no lane id".to_owned())),
-                }
+        match read_lane_record(&file) {
+            Ok(entry) => {
+                return match entry.get("id").and_then(Value::as_str) {
+                    Some(id) if id == selector => Ok(selector.to_owned()),
+                    Some(id) if !id.is_empty() => {
+                        Err(damaged(format!("stores a different lane id `{id}`")))
+                    }
+                    _ => Err(damaged("has no lane id".to_owned())),
+                };
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(damaged(format!("is unreadable ({error})"))),
@@ -2025,29 +2041,34 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
     files.sort();
     let mut named = Vec::new();
     for file in files {
-        let entry: Value = fs::read(&file)
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot resolve lane name `{selector}`: lane record {} is unreadable ({error}); pass the lane id instead",
-                        file.display()
-                    ),
-                )
-            })?;
-        if entry.get("name").and_then(Value::as_str) == Some(selector) {
-            match entry.get("id").and_then(Value::as_str) {
-                Some(id) if !id.is_empty() => named.push(id.to_owned()),
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "cannot resolve lane name `{selector}`: lane record {} has no lane id; pass the lane id instead",
-                            file.display()
-                        ),
-                    ));
-                }
+        let record_error = |kind: io::ErrorKind, problem: String| {
+            io::Error::new(
+                kind,
+                format!(
+                    "cannot resolve lane name `{selector}`: lane record {} {problem}; pass the lane id instead",
+                    file.display()
+                ),
+            )
+        };
+        let entry = read_lane_record(&file)
+            .map_err(|error| record_error(error.kind(), format!("is unreadable ({error})")))?;
+        if entry.get("name").and_then(Value::as_str) != Some(selector) {
+            continue;
+        }
+        let stem = file.file_stem().and_then(|stem| stem.to_str());
+        match entry.get("id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() && Some(id) == stem => named.push(id.to_owned()),
+            Some(id) if !id.is_empty() => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    format!("stores lane id `{id}`, which does not match its filename"),
+                ));
+            }
+            _ => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    "has no lane id".to_owned(),
+                ))
             }
         }
     }
