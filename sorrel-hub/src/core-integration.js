@@ -69,10 +69,14 @@ export async function acquireDatasetWriter(roots) {
       let text = '';
       const timer = setTimeout(() => reject(new Error('dataset writer lease timed out')), 5000);
       const done = error => { clearTimeout(timer); error ? reject(error) : resolve(); };
-      child.once('error', error => done(new Error(
-        `Core integration executable is required for filesystem writer locking, but ${binary} could not be started (${error.code ?? error.message}). ` +
-        'Build it with `cargo build -p sorrel-core --bins` from the repository root, or set SORREL_HUB_CORE_INTEGRATION_BIN.',
-      )));
+      child.once('error', error => {
+        const remedy = error.code === 'EACCES' || error.code === 'EPERM'
+          ? `Check that ${binary} is executable by the user running Hub.`
+          : 'Build it with `cargo build -p sorrel-core --bins` from the repository root, or set SORREL_HUB_CORE_INTEGRATION_BIN.';
+        done(new Error(
+          `Core integration executable is required for filesystem writer locking, but ${binary} could not be started (${error.code ?? error.message}). ${remedy}`,
+        ));
+      });
       child.once('close', () => done(new Error('filesystem dataset already has a Hub writer or cannot be locked')));
       child.stdout.on('data', chunk => {
         text += chunk.toString('utf8');
