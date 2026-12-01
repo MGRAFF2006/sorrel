@@ -50,7 +50,17 @@ and whether a merge awaits completion in `worktree.mergeInProgress`. The count
 includes conflicts without text markers and stays pending after manual editing
 until `merge --continue` or `merge --abort`. `status` still exits successfully
 when it can report the state; `status` and `worktree.dirty` continue to describe
-changes against HEAD. Human output includes a pending-merge hint.
+changes against HEAD. Human output includes a pending-merge hint. If
+`.sorrel/MERGE_STATE` exists but is not a regular file, writers still refuse,
+`status` reports it in `worktree.mergeStateError` and counts no conflicts, and
+both merge exits refuse until the entry is inspected and removed.
+
+While a merge is pending, commands that would record, move HEAD or write
+working files outside the merge refuse until the merge is continued or aborted:
+`change create`, `lane switch`, `git import`, `git export`, `git sync` (even
+when already up to date), `pull`, `init` over a leftover merge state, and
+checkpoint creation, restore and undo. Read-only commands such as `status`,
+`diff`, `log` and `checkpoint list` keep working.
 
 ## Workspace file selection
 
