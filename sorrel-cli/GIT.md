@@ -91,15 +91,19 @@ the exported commit. Existing files at exported paths must already have the
 exported contents: otherwise the export stops before creating the branch and
 lists those paths, so unrecorded edits in a colocated checkout or files in a
 fresh mirror are never overwritten. Record, move or remove them, then export
-again. The export also stops if the Git index already has staged entries.
+again. The export also stops if the Git index already has staged entries;
+commit them in Git, or keep a copy of any staged content you still need before
+unstaging it with `git rm -r --cached .`.
 Only missing files are written, with the exported bytes and no Git checkout
 filters; existing identical files and files outside the exported tree are left
 untouched. Exported paths that are unsafe as file names (such as `..` or an
 alias of `.git`), and Git symlinks or submodules, are refused. Files are written
 before the branch, HEAD and index change: if a write fails, for example because
-a file appeared at that path meanwhile, the destination stays without commits
-and the files already written stay in place. Fix the cause and export again to
-finish the checkout.
+a file appeared at that path meanwhile or the disk is full, the destination
+stays without commits, the complete files already written stay in place, and
+the file being written is removed. Fix the cause and export again to finish the
+checkout. If the export process is killed while writing, one incomplete file
+can remain; move it aside before exporting again.
 
 ## Colocated sync
 

@@ -82,7 +82,7 @@ pub enum GitExportError {
     /// The first checkout of a fresh Git working tree would replace staged
     /// index entries.
     #[error(
-        "refusing to check out the exported commit: the Git index already has {entries} staged entr(ies); commit them in Git, or unstage them with `git rm -r --cached .`, then export again"
+        "refusing to check out the exported commit: the Git index already has {entries} staged entr(ies); commit them in Git, or keep a copy of any staged content you still need and unstage everything with `git rm -r --cached .`, then export again"
     )]
     StagedIndex {
         /// Number of index entries present before export.
@@ -354,6 +354,19 @@ thread_local! {
     /// working tree the way a concurrent writer would.
     static AFTER_BOOTSTRAP_PLAN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
+    /// When set, the next file write stops after half of its bytes and fails,
+    /// as a full disk or a file-size limit would.
+    static FAIL_NEXT_FILE_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Writes `bytes` to a newly created checkout file.
+fn write_file_contents(handle: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_FILE_WRITE.take() {
+        io::Write::write_all(handle, &bytes[..bytes.len() / 2])?;
+        return Err(io::Error::other("injected write failure"));
+    }
+    io::Write::write_all(handle, bytes)
 }
 
 /// Working-tree paths for the first checkout of an exported commit.
@@ -379,7 +392,8 @@ struct MissingFile {
 /// directory, not a symlink, so the file cannot land outside the working
 /// tree even if a parent changed after planning (Git checks leading paths the
 /// same way). `create_new` refuses anything that appeared at the file's path
-/// instead of overwriting it.
+/// instead of overwriting it. If writing the bytes fails, the incomplete file
+/// is removed so a retry can create it again.
 fn write_missing_file(
     repo: &git2::Repository,
     workdir: &Path,
@@ -406,7 +420,14 @@ fn write_missing_file(
     }
     let blob = repo.find_blob(file.blob)?;
     let mut handle = options.open(&path).map_err(io_error)?;
-    io::Write::write_all(&mut handle, blob.content()).map_err(io_error)
+    if let Err(error) = write_file_contents(&mut handle, blob.content()) {
+        // This call created the file, so remove the incomplete copy; a retry
+        // would otherwise refuse it as a differing existing file.
+        drop(handle);
+        let _ = fs::remove_file(&path);
+        return Err(io_error(error));
+    }
+    Ok(())
 }
 
 /// Creates `dir` if needed and requires it to be a directory, not a symlink.
@@ -1053,6 +1074,30 @@ mod tests {
         for name in ["a.txt", ".gitignore", "git", "console", "com10", "nested ä"] {
             assert!(check_worktree_name(name, true).is_ok(), "{name:?}");
         }
+    }
+
+    #[test]
+    fn first_checkout_failed_write_leaves_the_destination_retryable() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("a.txt", b"aaaa\n"), ("b.txt", b"bbbb\n")]);
+        let dest = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dest.path()).unwrap();
+        // Writing `a.txt`, the first missing file, fails after half its bytes.
+        FAIL_NEXT_FILE_WRITE.set(true);
+
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).unwrap_err();
+
+        assert!(repo.head().is_err(), "HEAD stays unborn");
+        assert_eq!(repo.index().unwrap().len(), 0);
+
+        // Once the cause is fixed, a retry completes the checkout.
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).expect("retry");
+
+        assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"aaaa\n");
+        assert_eq!(std::fs::read(dest.path().join("b.txt")).unwrap(), b"bbbb\n");
+        let repo = git2::Repository::open(dest.path()).unwrap();
+        assert_eq!(repo.index().unwrap().len(), 2);
+        assert!(repo.statuses(None).unwrap().is_empty());
     }
 
     #[test]
