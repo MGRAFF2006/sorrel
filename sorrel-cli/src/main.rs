@@ -22,6 +22,7 @@ use sorrel_core::{
     ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind,
     Principal, SnapshotOptions, StackOptions, StatCache, Visibility,
 };
+use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
 use sorrel_cli::{cli_policy, hub, linediff, repo, sync, workspace, CommandOutput};
 
@@ -694,6 +695,23 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                     command: GitCommand::Import(_)
                 }
         );
+    // Taking the lock creates `.sorrel/`, so a first import runs its own
+    // read-only checks before that: a refused first import leaves no metadata.
+    // When the lock file already exists, another command may hold it; taking
+    // the lock then creates nothing, so take it first to report a busy
+    // workspace and run the checks under it.
+    let first_git_import = match &command {
+        Commands::Git {
+            command: GitCommand::Import(args),
+        } if !repo::is_initialized() => Some(args),
+        _ => None,
+    };
+    let preflight_under_lock = root.join("write.lock").exists();
+    if let Some(args) = first_git_import {
+        if !preflight_under_lock {
+            preflight_first_git_import(args)?;
+        }
+    }
     let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
@@ -703,6 +721,11 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
+    if let Some(args) = first_git_import {
+        if preflight_under_lock {
+            preflight_first_git_import(args)?;
+        }
+    }
     match command {
         Commands::Workspace { command } => {
             let json = match command {
@@ -2040,12 +2063,38 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
     })
 }
 
-fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
-    let git_path = if args.path.as_os_str().is_empty() {
+const GIT_WORKTREE_DIFFERS: &str = "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)";
+
+fn git_import_path(args: &GitImportArgs) -> PathBuf {
+    if args.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         args.path.clone()
-    };
+    }
+}
+
+/// Runs, without creating or writing anything, the checks that would refuse a
+/// first import: a pending merge (checked first, so its refusal wins), the
+/// Git repository and ref, entries the import cannot represent, and
+/// (colocated, without `--force`) uncommitted Git edits.
+/// `git_import_output` repeats them under the workspace lock; anything that
+/// fails after initialization keeps the new workspace.
+fn preflight_first_git_import(args: &GitImportArgs) -> io::Result<()> {
+    refuse_during_pending_merge("importing from Git")?;
+    let git_path = git_import_path(args);
+    let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
+    let mut options = GitImportOptions::new(&git_path, "git-import-preflight");
+    options.git_ref = args.git_ref.clone();
+    options.limit = args.limit;
+    to_io(validate_git_import(&options))?;
+    if colocated && !args.force && to_io(git_worktree_differs_from_ref(&options, Path::new(".")))? {
+        return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
+    }
+    Ok(())
+}
+
+fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
+    let git_path = git_import_path(&args);
 
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
     refuse_during_pending_merge("importing from Git")?;
@@ -2112,9 +2161,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         if !args.force
             && !to_io(snapshot_diff(&store, &imported.head_snapshot, &current.id))?.is_empty()
         {
-            return Err(io::Error::other(
-                "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)",
-            ));
+            return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
         current.id
     } else {

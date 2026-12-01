@@ -130,35 +130,7 @@ pub fn git_import(
     options: GitImportOptions,
 ) -> GitImportResult<ImportResult> {
     let repo = open_repository(&options.git_path)?;
-    let tip = resolve_commit(&repo, &options.git_ref)?;
-
-    let tip_sha = tip.id().to_string();
-    let mut oids = collect_commits(&repo, tip, options.limit, &options.known_commits)?;
-    let selection = repo
-        .workdir()
-        .map(|root| crate::workspace::WorkspaceSelection::load(store, root, None))
-        .transpose()?;
-    // Check all selected history before copying blobs. Use each commit's own
-    // provider configuration, including for bare repositories and old refs.
-    for oid in &oids {
-        let tree = repo.find_commit(*oid)?.tree()?;
-        let mut committed =
-            crate::workspace::WorkspaceSelection::empty(repo.workdir().unwrap_or(repo.path()));
-        for name in ["secretspec.toml", "sorrel.secrets.yml"] {
-            if let Some(entry) = tree.get_name(name) {
-                let blob = repo.find_blob(entry.id())?;
-                committed.add_provider_config(Path::new(name), blob.content())?;
-            }
-        }
-        validate_import_tree(
-            &repo,
-            &tree,
-            Path::new(""),
-            selection.as_ref(),
-            &committed,
-            &mut std::collections::BTreeSet::new(),
-        )?;
-    }
+    let (tip_sha, mut oids) = select_commits(store, &repo, &options)?;
 
     let empty_tree = write_tree(store, Vec::new())?;
     let mut empty_opts = SnapshotOptions::new(options.repo_id.clone());
@@ -245,6 +217,129 @@ pub fn git_import(
     })
 }
 
+/// Checks, without writing anything, that [`git_import`] would accept
+/// `options`: the repository opens, the ref resolves, and every selected
+/// commit's tree holds only entries the importer can represent.
+///
+/// This runs the same checks [`git_import`] runs before it writes objects, so
+/// a caller can refuse an import before creating any workspace state.
+pub fn validate_git_import(options: &GitImportOptions) -> GitImportResult<()> {
+    let repo = open_repository(&options.git_path)?;
+    select_commits(&HashOnlyStore::default(), &repo, options)?;
+    Ok(())
+}
+
+/// Reports whether the files in `worktree`, snapshotted as a workspace
+/// snapshot would record them, differ from the tree of the selected ref.
+///
+/// Nothing is written: objects are only hashed, and file contents are not kept.
+pub fn git_worktree_differs_from_ref(
+    options: &GitImportOptions,
+    worktree: &Path,
+) -> GitImportResult<bool> {
+    let store = HashOnlyStore::default();
+    let mut tip_only = options.clone();
+    tip_only.limit = Some(1);
+    tip_only.known_commits.clear();
+    let imported = git_import(&store, tip_only)?;
+    let current = crate::materialize_workspace_snapshot(
+        &store,
+        worktree,
+        Some(&imported.head_snapshot),
+        None,
+        SnapshotOptions::new(options.repo_id.clone()),
+    )?;
+    Ok(!crate::snapshot_diff(&store, &imported.head_snapshot, &current.id)?.is_empty())
+}
+
+/// Keeps trees, snapshots and changes but drops blob contents, which a
+/// comparison of snapshot trees never reads back.
+#[derive(Default)]
+struct HashOnlyStore {
+    objects: crate::InMemoryObjectStore,
+}
+
+impl ObjectStore for HashOnlyStore {
+    fn read(&self, id: &ObjectId) -> Result<Vec<u8>, ObjectStoreError> {
+        self.objects.read(id)
+    }
+
+    fn write(&self, bytes: &[u8]) -> Result<ObjectId, ObjectStoreError> {
+        if bytes.starts_with(crate::snapshot::BLOB_PREFIX) {
+            return Ok(ObjectId::for_bytes(bytes));
+        }
+        self.objects.write(bytes)
+    }
+
+    fn has(&self, id: &ObjectId) -> Result<bool, ObjectStoreError> {
+        self.objects.has(id)
+    }
+}
+
+/// Resolves the ref, walks the selected commits and validates their trees.
+/// Returns the tip SHA and the selected commits, newest first.
+fn select_commits(
+    store: &impl ObjectStore,
+    repo: &git2::Repository,
+    options: &GitImportOptions,
+) -> GitImportResult<(String, Vec<git2::Oid>)> {
+    let tip = resolve_commit(repo, &options.git_ref)?;
+    let tip_sha = tip.id().to_string();
+    let oids = collect_commits(repo, tip, options.limit, &options.known_commits)?;
+    let selection = repo
+        .workdir()
+        .map(|root| crate::workspace::WorkspaceSelection::load(store, root, None))
+        .transpose()?;
+    // Check all selected history before copying blobs. Use each commit's own
+    // provider configuration, including for bare repositories and old refs.
+    for oid in &oids {
+        let tree = repo.find_commit(*oid)?.tree()?;
+        let mut committed =
+            crate::workspace::WorkspaceSelection::empty(repo.workdir().unwrap_or(repo.path()));
+        for name in ["secretspec.toml", "sorrel.secrets.yml"] {
+            if let Some(entry) = tree.get_name(name) {
+                let blob = repo.find_blob(entry.id())?;
+                committed.add_provider_config(Path::new(name), blob.content())?;
+            }
+        }
+        validate_import_tree(
+            repo,
+            &tree,
+            Path::new(""),
+            selection.as_ref(),
+            &committed,
+            &mut std::collections::BTreeSet::new(),
+        )?;
+    }
+    Ok((tip_sha, oids))
+}
+
+/// How the importer represents a Git tree entry.
+enum ImportedEntry {
+    File { executable: bool },
+    Directory,
+}
+
+/// Classifies `entry` at `path`, rejecting what Sorrel cannot represent.
+/// Validation and import both use this, so they cannot disagree.
+fn classify_entry(entry: &git2::TreeEntry<'_>, path: &Path) -> GitImportResult<ImportedEntry> {
+    let unsupported = |detail: String| GitImportError::UnsupportedEntry {
+        path: path.to_string_lossy().replace('\\', "/"),
+        detail,
+    };
+    match entry.kind() {
+        Some(git2::ObjectType::Blob) => match entry.filemode() {
+            0o120000 => Err(unsupported("symlink".to_owned())),
+            0o160000 => Err(unsupported("submodule gitlink".to_owned())),
+            filemode => Ok(ImportedEntry::File {
+                executable: filemode == 0o100755,
+            }),
+        },
+        Some(git2::ObjectType::Tree) => Ok(ImportedEntry::Directory),
+        other => Err(unsupported(format!("object type {other:?}"))),
+    }
+}
+
 fn validate_import_tree(
     repo: &git2::Repository,
     tree: &git2::Tree<'_>,
@@ -274,7 +369,7 @@ fn validate_import_tree(
             return Err(GitImportError::UnsupportedEntry { path: path.display().to_string(),
                 detail: "metadata or protected secret-provider path in Git history; audit and remove it from history before importing".to_owned() });
         }
-        if entry.kind() == Some(git2::ObjectType::Tree) {
+        if let ImportedEntry::Directory = classify_entry(&entry, &path)? {
             validate_import_tree(
                 repo,
                 &repo.find_tree(entry.id())?,
@@ -410,27 +505,12 @@ fn import_tree(
         } else {
             prefix.join(name)
         };
-        let path_display = relative.to_string_lossy().replace('\\', "/");
-
-        match entry.kind() {
-            Some(git2::ObjectType::Blob) => {
-                let filemode = entry.filemode();
-                if filemode == 0o120000 {
-                    return Err(GitImportError::UnsupportedEntry {
-                        path: path_display,
-                        detail: "symlink".to_owned(),
-                    });
-                }
-                if filemode == 0o160000 {
-                    return Err(GitImportError::UnsupportedEntry {
-                        path: path_display,
-                        detail: "submodule gitlink".to_owned(),
-                    });
-                }
+        match classify_entry(&entry, &relative)? {
+            ImportedEntry::File { executable } => {
                 let blob = repo.find_blob(entry.id())?;
                 let content = blob.content();
                 let written = write_blob(store, content)?;
-                let mode = if filemode == 0o100755 {
+                let mode = if executable {
                     EntryMode::Executable
                 } else {
                     EntryMode::Normal
@@ -445,7 +525,7 @@ fn import_tree(
                     content_hash: Some(written.content_hash),
                 });
             }
-            Some(git2::ObjectType::Tree) => {
+            ImportedEntry::Directory => {
                 let child = repo.find_tree(entry.id())?;
                 let child_tree = import_tree(store, repo, &child, &relative, cache)?;
                 entries.push(TreeEntry {
@@ -456,12 +536,6 @@ fn import_tree(
                     mode: EntryMode::Directory,
                     size: None,
                     content_hash: None,
-                });
-            }
-            other => {
-                return Err(GitImportError::UnsupportedEntry {
-                    path: path_display,
-                    detail: format!("object type {other:?}"),
                 });
             }
         }
