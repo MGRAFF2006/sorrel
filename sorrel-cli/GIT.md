@@ -85,6 +85,16 @@ destination does not authorize an overwrite. Failed ancestry checks leave the
 destination branch and Sorrel mapping unchanged; newly generated Git objects
 may remain unreachable in the destination object database.
 
+Without `--branch`, export updates the branch checked out in the destination
+repository (for a bare repository, the branch its `HEAD` names), even if that
+branch has no commits yet. A destination that is not a Git repository of its
+own, or whose `HEAD` is detached, gets `main`. Export stops before writing
+anything if `git` cannot be run on an existing destination repository, or if
+the checked-out branch has a name that is not valid UTF-8; pass `--branch`
+then. Export moves only the branch: when that branch is checked out in a
+non-bare destination, its Git index is not updated, so `git status` there shows
+the previous tree as staged changes (a `git sync` push refreshes it; see below).
+
 When the destination is a non-bare repository with no commits yet (for example
 right after `git init`), export, and the first `git sync` push, also check out
 the exported commit. Existing files at exported paths must already have the
@@ -105,62 +115,6 @@ the file being written is removed. Fix the cause and export again to finish the
 checkout. One incomplete file can remain if the export process is killed while
 writing, or if removing it fails (the error then names the file); move it aside
 before exporting again.
-
-When the updated branch is checked out in the destination itself, export also
-updates that checkout's Git index to the new commit, leaving its working tree
-and every other ref untouched, so Git does not present the previous tree as
-staged changes. Unstaged working-tree differences from the new commit still
-show in `git status`. To keep staged Git content and in-progress Git work safe,
-export checks the destination before it moves any ref and refuses:
-
-- when the destination is a Git administrative directory (`.git`, a directory
-  inside it, or a linked worktree's `.git/worktrees/<id>`) instead of a work
-  tree or bare repository; export to the checkout itself;
-- while any worktree of the repository, detached ones and ones on unrelated
-  branches included, has a Git operation in progress (rebase, `git am`,
-  merge, cherry-pick or revert, including a paused cherry-pick or revert
-  sequence, or bisect) or a locked index (`index.lock`), because finishing or
-  aborting the operation may rewrite or restore any branch and a locked index
-  cannot be updated; finish or abort it, or wait for the Git command holding
-  the lock, first. Export only checks that this state exists and does not
-  read it, so `--branch` does not avoid this refusal;
-- while a linked worktree's metadata has no usable `gitdir` backlink; run
-  `git worktree repair` in that checkout, or `git worktree prune`;
-- while the branch is checked out in a different worktree (for example of a
-  bare destination), even if it is still unborn there, because export does
-  not update that worktree's index; switch that worktree to another branch
-  first;
-- while the branch is checked out in the destination and its index has
-  staged changes against the branch tip, including gitlinks (whatever
-  `diff.ignoreSubmodules` says) and `git add -N` intent-to-add entries; commit
-  or unstage them in Git first;
-- while the branch is checked out in the destination in a sparse checkout, or
-  its index has entries marked skip-worktree, assume-unchanged or unmerged,
-  which the index update cannot keep; restore a full checkout first
-  (`git sparse-checkout disable`).
-
-The last three refusals do not apply to a branch that is not checked out, so
-`--branch` can update such a branch instead. The index update keeps anything
-staged while the export ran.
-
-The index update runs after the branch and `.sorrel/git-map.json` have
-moved. If it fails (for example because an entry staged meanwhile conflicts
-with the exported change), or is skipped because the destination switched
-away from the branch while export ran, export and sync exit with an error and
-nothing is rolled back or retried. The error names the branch and its new
-commit, says that the destination's index was not updated (it still matches
-the previous tip plus anything staged since), and includes Git's message.
-Check `git status` and `git diff --cached` in the destination. If the branch is
-still checked out and nothing else is staged, `git read-tree <new commit>`
-updates only the index; `git reset` does the same but also unstages anything
-else staged, keeping working-tree files. Do not switch branches in the
-destination while export runs: the index update only checks that the branch
-is still checked out just before it runs, so a switch at that moment can
-leave the newly checked-out branch with the exported commit's index.
-
-To inspect an existing destination, export and sync run the `git` executable,
-which must be Git 2.13 or newer (for `git rev-parse --absolute-git-dir`), and
-stop if it is not available.
 
 ## Colocated sync
 
@@ -198,14 +152,9 @@ Notes:
   history, and a fresh (empty) Sorrel workspace adopts the Git history.
 - Pulling refuses to overwrite uncommitted working-tree changes unless
   `--force` is passed.
-- When the synced branch is checked out, a push updates the Git index to the
-  new commit so Git shows no staged reversal of it. A push applies the same
-  safeguards as export (see above): for example, it refuses while any
-  worktree has a Git operation in progress or a locked index, while another
-  worktree has the branch checked out, or while the checked-out branch's index
-  has staged changes or the checkout is sparse. It also finishes an index
-  update an earlier export or sync left pending before comparing the two
-  sides.
+- In a colocated checkout the Git index is refreshed after a push so
+  `git status` stays clean.
+- Without `--branch`, sync picks the branch the same way as export.
 
 Flags:
 
