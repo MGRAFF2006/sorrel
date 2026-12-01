@@ -286,8 +286,9 @@ One monorepo; Rust crates form a single Cargo workspace.
 
 ## Contributing
 
-Requirements: Rust 1.92+ with clippy and rustfmt, Node.js 22.11+ (22.22.2+,
-24.15.0+ or 26+ to run the Hub UI tests), and Docker only for container work.
+Requirements: Rust 1.92+ with clippy and rustfmt, Node.js 22.11+ (the Hub UI
+tests need 22.x from 22.22.2, 24.x from 24.15.0, or 26 and later), and Docker
+only for container work.
 
 ```sh
 npm run setup         # install locked dependencies, prefetch Cargo

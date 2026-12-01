@@ -15,7 +15,7 @@ Requirements:
 - Git
 - Rust 1.92+ with `clippy` and `rustfmt`
 - Node.js 22.11+ for the Hub's AuthKit SDK (current Node 22 LTS recommended);
-  the Hub UI tests (jsdom) need 22.22.2+, 24.15.0+ or 26+
+  the Hub UI tests (jsdom) need Node.js 22.x from 22.22.2, 24.x from 24.15.0, or 26 and later
 - Docker or Podman only for container-runner/Compose work
 
 ```sh

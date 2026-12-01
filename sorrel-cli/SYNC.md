@@ -94,6 +94,14 @@ cd sorrel-hub && SORREL_HUB_LOCAL_DEMO=1 SORREL_HUB_BOOTSTRAP_GRANTS=1 npm start
 # listening on http://127.0.0.1:3000
 ```
 
+To review in a browser (step 5), start the Hub UI in a second terminal, also
+from the monorepo root. It proxies `/api` to `http://127.0.0.1:3000`:
+
+```bash
+cd sorrel-hub-web && npm run dev
+# http://127.0.0.1:5180
+```
+
 Create or note the hub repository id (must match your local `manifest.json`
 `repoId`, or pass `--repo-id` explicitly when adding the remote).
 
@@ -181,21 +189,27 @@ comes from operator-provisioned authority, not client-supplied grant objects.
 
 ## 5. Submit a lane for review
 
+Replace `/path/to/workspace` with your workspace; the chain stops at the first
+failure, so nothing is written after a failed lane switch.
+
 ```bash
-LANE=$($SORREL lane create --name agent/tests --json | jq -r .object.id)
-$SORREL lane switch "$LANE"
-echo "test plan" > tests.txt
-$SORREL change create -m "Agent: add test plan"
-$SORREL lane submit --title "Add test plan"
-# Submitted proposal prop_<id> (open) on project proj_<id> via origin
+cd /path/to/workspace &&
+LANE=$($SORREL lane create --name agent/tests --json | jq -r .object.id) &&
+$SORREL lane switch "$LANE" &&
+echo "test plan" > tests.txt &&
+$SORREL change create -m "Agent: add test plan" &&
+$SORREL lane submit --title "Add test plan" &&
 $SORREL lane switch lane_main
+# Submitted proposal prop_<id> (open) on project proj_<id> via origin
 ```
 
 `lane submit` pushes the lane, ensures a project named after the repository id
 (or uses `--project-id`), and opens a proposal targeting `lane_main` (change it
-with `--target-lane`). Open the Hub UI (`sorrel-hub-web`, default
-<http://127.0.0.1:5180>), choose the project under **Projects**, and open the
-proposal from its **Work** board to compare the recorded snapshots. Merge the
+with `--target-lane`). Open the Hub UI started in step 1
+([http://127.0.0.1:5180](http://127.0.0.1:5180)), choose the project under
+**Projects**, and open the proposal from its **Work** board to compare the
+recorded snapshots. (The published `v0.1.0-alpha.2` UI lists it under the
+project's **Reviews** tab instead, without a comparison.) Merge the
 files locally with `$SORREL merge "$LANE"`. Without `jq`, copy the lane id from
 `$SORREL lane list`.
 

@@ -89,14 +89,13 @@ health checks, and carry build provenance and an SBOM. Replace `<TAG>` with the
 release tag and `<VERSION>` with the same value without the leading `v`:
 
 ```sh
-curl --proto '=https' --tlsv1.2 -LO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server.compose.yml
-curl --proto '=https' --tlsv1.2 -LO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server-images.txt
-curl --proto '=https' --tlsv1.2 -LO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server-assets.sha256
-sha256sum --check sorrel-server-assets.sha256
-
+curl --proto '=https' --tlsv1.2 -fLO \
+  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server.compose.yml &&
+curl --proto '=https' --tlsv1.2 -fLO \
+  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server-images.txt &&
+curl --proto '=https' --tlsv1.2 -fLO \
+  https://github.com/MGRAFF2006/sorrel/releases/download/<TAG>/sorrel-server-assets.sha256 &&
+sha256sum --check sorrel-server-assets.sha256 &&
 SORREL_VERSION=<VERSION> \
 SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_PORT=3000 \
@@ -233,7 +232,7 @@ secret backend are not part of this alpha.
 
 Source builds and the development Hub require Git, Rust 1.92+ with
 `clippy` and `rustfmt`, and Node.js 22.11+. The Hub UI test suite uses jsdom,
-which needs Node.js 22.22.2+ on the 22 line, 24.15.0+ on the 24 line, or 26+;
+which needs Node.js 22.x from 22.22.2, 24.x from 24.15.0, or 26 and later;
 use one of those to run `npm run check` or `npm run test:modules`. Docker or
 Podman is optional for the container preview.
 
@@ -512,9 +511,10 @@ sorrel pull origin   # downloads objects and restores the working tree
 
 ### Submit a lane for review
 
-`lane submit` uploads the active lane and the target lane tip, then opens a
-review proposal. Without `--project-id` it creates or reuses a Hub project named
-after the repository id.
+`lane submit` uploads the active lane and opens a review proposal; a
+source-built CLI also uploads the target lane tip so Hub can compare the two.
+Without `--project-id` it creates or reuses a Hub project named after the
+repository id.
 
 ```sh
 cd /tmp/sorrel-demo &&
@@ -526,9 +526,15 @@ sorrel lane submit --title "Add test plan" &&
 sorrel lane switch lane_main
 ```
 
-Open the Hub UI at <http://127.0.0.1:5180>, choose that project under
-**Projects**, and open the proposal from its **Work** board to compare the
-recorded before and after snapshots. Integrate the files locally with
+Open the Hub UI at [http://127.0.0.1:5180](http://127.0.0.1:5180) and choose
+that project under **Projects**:
+
+- **Source-built CLI and Hub:** open the proposal from the project's **Work**
+  board to compare the recorded before and after snapshots.
+- **Published `v0.1.0-alpha.2`:** open the project's **Reviews** tab. The alpha
+  CLI records only the lane's snapshot, so there is no before/after comparison.
+
+Integrate the files locally with
 `sorrel merge "$LANE"`; Hub's “Mark as merged” only records the decision.
 Without `jq`, copy the lane id from `sorrel lane list`.
 
