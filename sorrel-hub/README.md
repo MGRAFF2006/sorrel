@@ -174,7 +174,9 @@ Hub issues its own opaque, revocable CLI credentials of the form
 `srl_cli_<id>_<secret>`. A bearer with that prefix is resolved only through the
 Hub token store; it never falls through to JWT verification, browser cookies or
 local-demo identities. Unknown, malformed, expired and revoked tokens return
-`401 authentication_required`.
+`401 authentication_required` from protected endpoints; session discovery at
+`GET /session` returns `200` with `session: null`. A token revoked while a
+request waits in the Hub writer queue is rejected when that request starts.
 
 - Records live in the metadata store (`cliCredentials/<id>.json`) and survive
   restarts and backups. They hold a SHA-256 hash of the secret (compared in
@@ -182,7 +184,8 @@ local-demo identities. Unknown, malformed, expired and revoked tokens return
   the token, a label, scopes, `createdAt`, `expiresAt`, `lastUsedAt` (written at
   most hourly) and `revokedAt`. The plaintext secret is shown once and never
   stored or logged.
-- Tokens expire 30 days after issue, with no refresh.
+- Tokens expire 30 days after issue, with no refresh. A stored record without a
+  valid `expiresAt` is treated as expired.
   `SORREL_HUB_CLI_TOKEN_TTL_DAYS` (1–90) changes the lifetime for new tokens.
   Each principal can hold at most 50 active tokens.
 - A token authenticates its principal; it never grants access. Core grants stay
@@ -201,7 +204,8 @@ local-demo identities. Unknown, malformed, expired and revoked tokens return
 
 When browser sign-in is configured, `GET /capabilities` and `GET /session`
 advertise `auth.cliLogin: "device"` (otherwise `"none"`, and these routes return
-`404 cli_login_unavailable`). The flow follows RFC 8628 with JSON bodies:
+`404 cli_login_unavailable`); `GET /capabilities` then also reports
+`auth.cliTokenTtlDays`, the lifetime of issued tokens. The flow follows RFC 8628 with JSON bodies:
 
 1. `POST /auth/cli/device` with an optional `{ "label": "work laptop" }` returns
    `device_code`, `user_code` (`XXXX-XXXX`), `verification_uri`

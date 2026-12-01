@@ -48,6 +48,7 @@ export function createApp(options = {}) {
       authMode: authAdapter.mode,
       browserLogin: Boolean(browserAuth),
       cliLogin: deviceFlow ? 'device' : 'none',
+      cliTokenTtlDays: Math.round(cliTokens.ttlMs / (24 * 60 * 60 * 1000)),
       env: options.env,
       objectStorage: store.sync instanceof FsRepoSyncStore ? 'fs' : 'memory',
       convexEnabled: convexMirror.enabled === true,
@@ -162,12 +163,23 @@ export function createApp(options = {}) {
           });
         }
 
+        // Sessions are resolved before waiting in the writer queue; a CLI token
+        // revoked or expired meanwhile must not run the queued work.
+        const assertSessionLive = () => {
+          if (session?.credential?.kind === 'cli' && !cliTokens.isActive(session.credential.id)) {
+            throw new HttpError(401, 'a verified Hub session is required', 'authentication_required');
+          }
+        };
+
         if (isCliAuthPath(url.pathname)) {
-          return await serialize(async () => {
+          // Anonymous device-login routes read their bodies before queueing.
+          const queued = work => serialize(async () => {
             assertWiring();
             datasetLease?.assert();
-            return await handleCliAuthRoute(request, response, { url, session, cliTokens, deviceFlow });
+            assertSessionLive();
+            return await work();
           });
+          return await handleCliAuthRoute(request, response, { url, session, cliTokens, deviceFlow, serialize: queued });
         }
 
         if (!session) {
@@ -177,6 +189,7 @@ export function createApp(options = {}) {
         return await serialize(async () => {
           assertWiring();
           datasetLease?.assert();
+          assertSessionLive();
           integration.recover();
           const routeContext = {
             integration,

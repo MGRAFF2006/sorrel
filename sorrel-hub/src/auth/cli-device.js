@@ -8,7 +8,9 @@
  * Pending requests live in memory on this Hub instance, bounded in number and
  * lifetime, like pending browser logins. Codes work once. The approving
  * principal is always the verified cookie session's principal; the request body
- * can only name the user code and the decision.
+ * can only name the user code and the decision. Bounded request bodies are read
+ * before work enters the Hub writer queue, so a slow anonymous client cannot
+ * stall other operations; token issuance runs inside the queue.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -100,14 +102,30 @@ export function createCliDeviceFlow({ cliTokens, browserAuth, now = Date.now, au
   const approveFailures = createLimiter(APPROVE_FAILURE_LIMIT, now);
   const verificationUri = `${browserAuth.origin}/cli/activate`;
 
+  // Device codes that expired, remembered for one more code lifetime so a
+  // poll answers `expired_token` whether or not a sweep already removed the
+  // pending entry. Bounded like the pending map; the oldest are dropped first.
+  const expiredDeviceHashes = new Map();
+
   function forget(entry) {
     byUserCode.delete(entry.userCode);
     byDeviceHash.delete(entry.deviceHash);
   }
 
+  function expire(entry) {
+    forget(entry);
+    expiredDeviceHashes.delete(entry.deviceHash);
+    expiredDeviceHashes.set(entry.deviceHash, entry.expiresAt + DEVICE_CODE_TTL_MS);
+    for (const hash of expiredDeviceHashes.keys()) {
+      if (expiredDeviceHashes.size <= MAX_PENDING_DEVICE_CODES) break;
+      expiredDeviceHashes.delete(hash);
+    }
+  }
+
   function sweep() {
     const at = now();
-    for (const entry of byUserCode.values()) if (entry.expiresAt <= at) forget(entry);
+    for (const entry of byUserCode.values()) if (entry.expiresAt <= at) expire(entry);
+    for (const [hash, forgetAt] of expiredDeviceHashes) if (forgetAt <= at) expiredDeviceHashes.delete(hash);
   }
 
   async function start(request, response) {
@@ -153,20 +171,28 @@ export function createCliDeviceFlow({ cliTokens, browserAuth, now = Date.now, au
     });
   }
 
-  async function exchange(request, response) {
+  async function exchange(request, response, serialize) {
     const body = await readOAuthBody(request, response);
     if (!body) return;
+    return await serialize(() => exchangeBody(body, response));
+  }
+
+  function exchangeBody(body, response) {
     if (body.grant_type !== DEVICE_GRANT_TYPE) {
       return sendOAuthError(response, 400, 'unsupported_grant_type', `grant_type must be ${DEVICE_GRANT_TYPE}`);
     }
     if (typeof body.device_code !== 'string' || !body.device_code || body.device_code.length > 128) {
       return sendOAuthError(response, 400, 'invalid_request', 'device_code is required');
     }
-    const entry = byDeviceHash.get(sha256(body.device_code));
-    if (!entry) return sendOAuthError(response, 400, 'invalid_grant', 'Unknown or already used device code; run sorrel login again');
+    const deviceHash = sha256(body.device_code);
+    const entry = byDeviceHash.get(deviceHash);
     const at = now();
+    if (!entry && (expiredDeviceHashes.get(deviceHash) ?? 0) > at) {
+      return sendOAuthError(response, 400, 'expired_token', 'The login code expired; run sorrel login again');
+    }
+    if (!entry) return sendOAuthError(response, 400, 'invalid_grant', 'Unknown or already used device code; run sorrel login again');
     if (entry.expiresAt <= at) {
-      forget(entry);
+      expire(entry);
       return sendOAuthError(response, 400, 'expired_token', 'The login code expired; run sorrel login again');
     }
     if (entry.state === 'denied') {
@@ -239,13 +265,18 @@ export function createCliDeviceFlow({ cliTokens, browserAuth, now = Date.now, au
   return {
     verificationUri,
     get pendingCount() { sweep(); return byUserCode.size; },
-    async handle(request, response, action, session) {
+    /**
+     * Called outside the Hub writer queue; `serialize` runs work inside it.
+     * Start and approve change only this in-memory state, synchronously after
+     * their body is read; the exchange issues a stored credential in the queue.
+     */
+    async handle(request, response, action, session, serialize = work => work()) {
       if (request.method !== 'POST') {
         response.setHeader('allow', 'POST');
         throw new HttpError(405, 'method must be POST', 'method_not_allowed');
       }
       if (action === 'device') return await start(request, response);
-      if (action === 'token') return await exchange(request, response);
+      if (action === 'token') return await exchange(request, response, serialize);
       return await decide(request, response, session);
     },
   };

@@ -21,13 +21,22 @@ export function isCliAuthPath(pathname) {
   return pathname === '/auth/cli' || pathname.startsWith('/auth/cli/');
 }
 
+/**
+ * Called outside the Hub writer queue. `context.serialize` runs work inside
+ * it: token management runs there entirely, while device-login routes read
+ * their bounded request bodies first (see auth/cli-device.js).
+ */
 export async function handleCliAuthRoute(request, response, context) {
-  const { url, session, cliTokens, deviceFlow } = context;
+  const { url, session, cliTokens, deviceFlow, serialize } = context;
   const segments = url.pathname.split('/').filter(Boolean).slice(2);
   if (segments.length === 1 && ['device', 'token', 'approve'].includes(segments[0])) {
     if (!deviceFlow) throw new HttpError(404, 'CLI login is not configured on this Hub', 'cli_login_unavailable');
-    return await deviceFlow.handle(request, response, segments[0], session);
+    return await deviceFlow.handle(request, response, segments[0], session, serialize);
   }
+  return await serialize(() => handleTokenRoute(request, response, segments, session, cliTokens));
+}
+
+async function handleTokenRoute(request, response, segments, session, cliTokens) {
   if (segments[0] !== 'tokens' || segments.length > 2) {
     throw new HttpError(404, 'CLI auth route not found', 'not_found');
   }

@@ -66,7 +66,7 @@ async function withHub(t, { browserAuth = stubbedBrowserAuth() } = {}) {
   }
   const browser = who => ({ cookie: `__Host-sorrel-session=${who}`, origin });
   const poll = deviceCode => call('/auth/cli/token', { body: { grant_type: DEVICE_GRANT_TYPE, device_code: deviceCode } });
-  return { audits, call, browser, poll, advance(ms) { now += ms; } };
+  return { audits, call, browser, poll, port: server.address().port, advance(ms) { now += ms; } };
 }
 
 test('device login: request, pending polls, cookie approval, single-use token exchange', async t => {
@@ -253,5 +253,47 @@ test('user codes normalize and browser sign-in returns only to allow-listed acti
   assert.equal(await signIn('/cli/activate'), `${origin}/cli/activate`);
   for (const hostile of [undefined, 'https://evil.example/', '//evil.example', '/cli/activate?code=BCDF-GHJK&next=//evil', '/projects', '/cli/activate/../x']) {
     assert.equal(await signIn(hostile), `${origin}/`, String(hostile));
+  }
+});
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+test('expiry is reported as expired_token even after an unrelated login swept the pending code', async t => {
+  const hub = await withHub(t);
+  const first = (await hub.call('/auth/cli/device', { body: {} })).body;
+  hub.advance(10 * 60 * 1000);
+  // Starting another login sweeps expired pending codes.
+  assert.equal((await hub.call('/auth/cli/device', { body: {} })).status, 200);
+  const polled = await hub.poll(first.device_code);
+  assert.equal(polled.status, 400);
+  assert.equal(polled.body.error, 'expired_token');
+
+  // Expired codes are remembered only for one more code lifetime.
+  const second = (await hub.call('/auth/cli/device', { body: {} })).body;
+  hub.advance(20 * 60 * 1000);
+  assert.equal((await hub.call('/auth/cli/device', { body: {} })).status, 200);
+  assert.equal((await hub.poll(second.device_code)).body.error, 'invalid_grant');
+});
+
+test('a slow anonymous device-login body does not hold the Hub writer queue', async t => {
+  const hub = await withHub(t);
+  const pending = (await hub.call('/auth/cli/device', { body: {} })).body;
+  for (const path of ['/auth/cli/device', '/auth/cli/token']) {
+    const slow = http.request({ host: '127.0.0.1', port: hub.port, method: 'POST', path,
+      headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' } });
+    const slowDone = new Promise(resolve => slow.on('response', response => { response.resume(); response.on('end', resolve); }));
+    slow.write('{');
+    await delay(50);
+    // Queued operations: an authenticated token listing and a device-code exchange.
+    const listing = hub.call('/auth/cli/tokens', { method: 'GET', headers: { authorization: idpBearer } });
+    const polling = hub.poll(pending.device_code);
+    const settled = await Promise.race([Promise.all([listing, polling]), delay(2000).then(() => null)]);
+    // Release the slow body either way so a failure is reported instead of hanging the server.
+    slow.end('}');
+    await slowDone;
+    assert.ok(settled, `${path}: queued operations waited for the slow body`);
+    assert.equal(settled[0].status, 200);
+    assert.equal(settled[1].body.error, 'authorization_pending');
+    hub.advance(10 * 1000);
   }
 });

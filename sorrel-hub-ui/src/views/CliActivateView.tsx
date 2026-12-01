@@ -15,8 +15,9 @@ export function formatUserCode(value: string): string {
 /**
  * Approve or deny a pending `sorrel login`. Hub takes the identity from this
  * browser's signed-in session; the page only sends the code and the decision.
+ * Approval needs a deliberate click: Enter in the code field never approves.
  */
-export function CliActivateView() {
+export function CliActivateView(props: { tokenTtlDays?: number }) {
   const principal = useEffectivePrincipal();
   const linked = typeof window === 'undefined' ? '' : new URLSearchParams(window.location.search).get('code') ?? '';
   const [code, setCode] = createSignal(formatUserCode(linked));
@@ -32,14 +33,14 @@ export function CliActivateView() {
     <section class="cli-activate surface view-enter" aria-labelledby="cli-activate-title">
       <h1 id="cli-activate-title">Approve CLI sign-in</h1>
       <Show when={decision()} fallback={
-        <form onSubmit={(event) => { event.preventDefault(); if (complete()) decide('approve'); }}>
+        <form onSubmit={(event) => event.preventDefault()}>
           <p>
             Approve only if you just ran <code>sorrel login</code> yourself and the code below matches the one in
             your terminal. Never approve a code someone else sent you.
           </p>
           <p class="muted">
             Approving gives that terminal a revocable token that acts as <span class="mono">{principal().type}:{principal().id}</span> on
-            this Hub for 30 days. It cannot change what you have access to, and it cannot administer policies.
+            this Hub {props.tokenTtlDays ? `for ${props.tokenTtlDays} ${props.tokenTtlDays === 1 ? 'day' : 'days'}` : 'until it expires'}. It cannot change what you have access to, and it cannot administer policies.
           </p>
           <label class="cli-code-field">
             <span>Code from your terminal</span>
@@ -50,11 +51,18 @@ export function CliActivateView() {
               spellcheck={false}
               placeholder="XXXX-XXXX"
               value={code()}
-              onInput={(event) => setCode(formatUserCode(event.currentTarget.value))}
+              onInput={(event) => {
+                // Write the normalized code back: when formatting leaves the signal
+                // unchanged (an extra character), Solid would not update the field
+                // and it would show a different code from the one sent.
+                const next = formatUserCode(event.currentTarget.value);
+                setCode(next);
+                if (event.currentTarget.value !== next) event.currentTarget.value = next;
+              }}
             />
           </label>
           <div class="cli-activate-actions">
-            <button type="submit" disabled={!complete() || action.pending()}>{action.pending() ? 'Working…' : 'Approve'}</button>
+            <button type="button" disabled={!complete() || action.pending()} onClick={() => decide('approve')}>{action.pending() ? 'Working…' : 'Approve'}</button>
             <button type="button" class="ghost" disabled={!complete() || action.pending()} onClick={() => decide('deny')}>Deny</button>
           </div>
           <Show when={action.error()}><p class="error" role="alert">{action.error()}</p></Show>

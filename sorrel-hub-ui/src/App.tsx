@@ -263,7 +263,7 @@ export function HubApp(props: HubAppOptions) {
           <Route path="/orgs" component={OrganizationsView} />
           <Route path="/orgs/:orgId" component={OrganizationsView} />
           <Route path="/profile" component={() => <ProfileView cliTokens={capabilities()?.auth.mode !== 'dev'} />} />
-          <Route path="/cli/activate" component={CliActivateView} />
+          <Route path="/cli/activate" component={() => <CliActivateView tokenTtlDays={capabilities()?.auth.cliTokenTtlDays} />} />
         </Route>
         <Route path="/projects/:projectId" component={ProjectLayout}>
           <Route path="/" component={ProjectOverview} />

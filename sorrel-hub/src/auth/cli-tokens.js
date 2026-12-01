@@ -10,6 +10,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 
+import { bearerToken } from './adapter.js';
 import { POLICY_ACTION_GRANT, PolicyDeniedError } from '../core-policy.js';
 import { HttpError } from '../http.js';
 
@@ -61,9 +62,9 @@ export function refuseCliCredential(session, message) {
   if (session?.credential) throw new CredentialScopeError(message);
 }
 
+/** True for any bearer carrying the CLI prefix; such bearers resolve only through the token store. */
 export function isCliTokenBearer(authorization) {
-  const raw = Array.isArray(authorization) ? authorization[0] : authorization;
-  return typeof raw === 'string' && raw.startsWith(`Bearer ${CLI_TOKEN_PREFIX}`);
+  return bearerToken(authorization)?.startsWith(CLI_TOKEN_PREFIX) ?? false;
 }
 
 /** Absolute token lifetime: 30 days by default, operator cap of 90 days. */
@@ -102,7 +103,9 @@ const validPrincipal = principal => principal && typeof principal === 'object'
 
 function status(record, now) {
   if (record.revokedAt) return 'revoked';
-  if (Date.parse(record.expiresAt) <= now) return 'expired';
+  // A missing or unparsable expiry must never read as "not yet expired".
+  const expiresAt = typeof record.expiresAt === 'string' ? Date.parse(record.expiresAt) : NaN;
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return 'expired';
   return 'active';
 }
 
@@ -168,8 +171,7 @@ export function createCliTokens(store, options = {}) {
      * Unknown, malformed, expired or revoked tokens resolve to null (401).
      */
     resolve(authorization) {
-      const raw = Array.isArray(authorization) ? authorization[0] : authorization;
-      const match = typeof raw === 'string' ? TOKEN_PATTERN.exec(raw.slice('Bearer '.length).trim()) : null;
+      const match = TOKEN_PATTERN.exec(bearerToken(authorization) ?? '');
       if (!match) return null;
       const [, id, secret] = match;
       const record = find(id);
@@ -203,6 +205,16 @@ export function createCliTokens(store, options = {}) {
         transport: 'bearer',
         credential: { kind: 'cli', id, label: current.label, scopes, expiresAt: current.expiresAt },
       };
+    },
+
+    /**
+     * Whether the token behind a resolved session is still usable now.
+     * Sessions are resolved before requests wait in the writer queue, so
+     * queued work rechecks revocation and expiry when it starts.
+     */
+    isActive(id) {
+      const record = typeof id === 'string' ? find(id) : null;
+      return Boolean(record) && status(record, now()) === 'active';
     },
 
     /** Tokens owned by a principal, newest first, without secret hashes. */
