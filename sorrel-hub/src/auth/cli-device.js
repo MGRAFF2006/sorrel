@@ -238,6 +238,12 @@ export function createCliDeviceFlow({ cliTokens, browserAuth, now = Date.now, au
       throw new HttpError(429, 'Too many invalid codes; wait a few minutes and try again', 'rate_limited');
     }
     const body = await readJsonBody(request, BODY_LIMIT_BYTES);
+    // Check again after the body arrives: concurrent requests all pass the
+    // first check before any of them records a failure. From here to `hit`
+    // nothing awaits, so the limit holds.
+    if (approveFailures.blocked(principalKey)) {
+      throw new HttpError(429, 'Too many invalid codes; wait a few minutes and try again', 'rate_limited');
+    }
     // Only the code and decision come from the client; identity comes from the session.
     if (Object.keys(body).some(key => key !== 'user_code' && key !== 'decision')) {
       throw new HttpError(400, 'only user_code and decision may be supplied', 'invalid_request_body');
