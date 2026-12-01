@@ -10,7 +10,7 @@ Pick a path:
 - **Try the CLI in a minute:** [install the CLI](#install-the-cli), then
   [record your first change](#record-your-first-change).
 - **Review lanes in a local Hub:** [host a release server](#host-a-release-server)
-  with Docker, then [sync from the CLI](#cli--hub-sync).
+  with Docker, then [sync from the CLI](#sync-the-cli-with-a-hub).
 - **Use recovery, isolated lane directories or the latest fixes:**
   [build from source](#build-from-source-or-run-the-development-hub).
 - **Operate the invite-only hosted pilot:** [hosted pilot from current source](#hosted-pilot-from-current-source).
@@ -80,9 +80,9 @@ amd64 and arm64:
 - `ghcr.io/mgraff2006/sorrel-hub-web:<VERSION>` — browser UI host and `/api`
   proxy.
 
-Each GitHub Release includes `sorrel-server.compose.yml`, immutable image
-digests in `sorrel-server-images.txt`, and
-`sorrel-server-assets.sha256`. Images run as an unprivileged user, include
+Releases from `v0.1.0-alpha.2` onward include `sorrel-server.compose.yml`,
+immutable image digests in `sorrel-server-images.txt`, and
+`sorrel-server-assets.sha256` (`v0.1.0-alpha.1` has none). Images run as an unprivileged user, include
 health checks, and carry build provenance and an SBOM. Replace `<TAG>` with the
 release tag and `<VERSION>` with the same value without the leading `v`:
 
@@ -96,6 +96,7 @@ curl --proto '=https' --tlsv1.2 -LO \
 sha256sum --check sorrel-server-assets.sha256
 
 SORREL_VERSION=<VERSION> \
+SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_AUTH=dev \
 SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
@@ -103,8 +104,10 @@ SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
 docker compose -f sorrel-server.compose.yml up -d
 ```
 
-This development-auth example is intentionally bound to `127.0.0.1` by the
-Compose file. It persists Hub state in the `hub-data` volume and explicitly
+This development-auth example pins both ports to `127.0.0.1`, so an inherited
+`SORREL_BIND_ADDRESS` cannot expose it. `SORREL_HUB_LOCAL_DEMO=1` is needed by
+Compose files from the current release pipeline; the `v0.1.0-alpha.2` file does
+not pass it through and works without it. It persists Hub state in the `hub-data` volume and explicitly
 provisions broad local demo grants. Use these flags only for an isolated demo.
 Without demo mode, private API reads and writes require a verified session and
 matching operator-configured native Core grants. See the
@@ -443,7 +446,7 @@ the mirror stays disabled. Product clients and counters use the authenticated
 Hub API; no browser Convex URL is required. This profile is an integration
 spike, not a production deployment recipe.
 
-## CLI ↔ Hub sync
+## Sync the CLI with a Hub
 
 With Hub listening on port 3000:
 
@@ -459,8 +462,8 @@ sorrel remote add origin http://127.0.0.1:3000 --repo-id <repoId-from-source>
 sorrel pull origin   # downloads objects and restores the working tree
 ```
 
-The alpha Hub has no production authentication. Do not expose it to an
-untrusted network. See [`SECURITY.md`](../SECURITY.md).
+The alpha Hub verifies OIDC bearer tokens but has no browser sign-in or sealed
+sessions. Do not expose it to an untrusted network. See [`SECURITY.md`](../SECURITY.md).
 
 ## Run the mobile Hub companion
 

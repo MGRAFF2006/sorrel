@@ -22,7 +22,7 @@ build of `main`.
 | CLI ↔ Hub push/pull, `lane submit` review proposals | ✓ | ✓ |
 | Hub web UI | ✓ | ✓ recorded before/after review comparison, file browsing |
 | Secret references, local workflows, redacted run logs | ✓ | ✓ |
-| Hub server images and release Compose file | ✓ | ✓ |
+| Hub server images and release Compose file | ✓ (first release with them) | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
 | Selected-path recording (`change create --path`) | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
@@ -80,7 +80,8 @@ Tunnel, using source-built containers. It is not open for sign-up and is not a
 production-readiness claim. Acceptance is tracked in
 [#171](https://github.com/MGRAFF2006/sorrel/issues/171).
 
-Verified so far (bounded checks, sanitized evidence linked):
+Verified so far (bounded checks; the linked evidence comments include operator
+configuration context):
 
 - One operator completed real WorkOS email sign-in; session, granted private
   project reads, and a 403 for an unscoped ref behaved as expected, all with
@@ -137,8 +138,9 @@ not establish market demand; validate a complete workflow with design partners.
 has a **working local VCS loop** (init → change → lanes → merge → push/pull) on
 a content-addressed engine, **Git import/export and colocated sync**, a
 hostable Hub API with a writable web UI, and downloadable CLI installers. Its
-Hub has development authentication only and must not be exposed to an
-untrusted network. A root **no-mock E2E** (`npm test`) wires every active module
+Hub supports development auth and OIDC bearer-token verification but has no
+browser sign-in or sealed sessions; it must not be exposed to an untrusted
+network. A root **no-mock E2E** (`npm test`) wires every active module
 together. See the root [`CHANGELOG.md`](../CHANGELOG.md) for the shipped record.
 
 ## Working
@@ -175,7 +177,7 @@ actual native grants. Authority-chain signatures remain unverified.
 
 | Area | Gap |
 | --- | --- |
-| **Production auth** | `main` has WorkOS browser sign-in with sealed sessions for an invite-only pilot; live refresh/revocation and two-team isolation are unverified, and the published alpha has development auth only. |
+| **Production auth** | `main` has WorkOS browser sign-in with sealed sessions for an invite-only pilot; live refresh/revocation and two-team isolation are unverified, and the published alpha has development and OIDC bearer auth without browser sign-in. |
 | **Format migrations** | Protocol and object stores are `v0`; unknown versions fail closed, but no general workspace/Hub migration framework is shipped. |
 | **Agents control plane** | Register/claim/active-work with leased advisory claims (leases on `main` only); no authentication, enforcement, Hub API or instruction overlays yet. |
 | **SDKs** | Minimal Hub JS client + Rust `Workspace` wrapper shipped; embedding surface (C ABI / N-API / WASM / daemon) not shipped. |

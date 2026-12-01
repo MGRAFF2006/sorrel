@@ -106,22 +106,26 @@ Without `jq`, copy the id from `sorrel lane list`.
 
 **3. Review in Sorrel Hub (optional, needs Docker)**
 
-Each release ships a Compose file for the Hub API and web UI, bound to
-`127.0.0.1`. The flags below enable development authentication with broad
-demo grants: use them only on your own machine.
+The `v0.1.0-alpha.2` release includes a Compose file for the Hub API and web
+UI. The flags below turn on development authentication with broad demo grants,
+so the example pins both ports to `127.0.0.1`: use it only on your own machine.
+Run Compose from a directory next to `sorrel-demo`, not inside it, so the
+download does not dirty the checkout.
 
 ```sh
+mkdir ../sorrel-hub && cd ../sorrel-hub
 curl --proto '=https' --tlsv1.2 -LO \
   https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml
 
 SORREL_VERSION=0.1.0-alpha.2 \
+SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_AUTH=dev \
-SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
-docker compose -f sorrel-server.compose.yml up -d
+docker compose -f sorrel-server.compose.yml up -d --wait
 
-# In sorrel-demo: push, then submit a lane as a review proposal
+# Back in sorrel-demo: push, then submit a lane as a review proposal
+cd ../sorrel-demo
 sorrel remote add origin http://127.0.0.1:3000
 sorrel push origin
 LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id)
@@ -132,13 +136,18 @@ sorrel lane submit --title "Add test plan"
 sorrel lane switch lane_main
 ```
 
-Open <http://127.0.0.1:5180> to see the project and its open review.
-Stop it with
-`SORREL_VERSION=0.1.0-alpha.2 docker compose -f sorrel-server.compose.yml down`.
+Open <http://127.0.0.1:5180> to see the project and its open review. To stop
+the stack, run
+`SORREL_VERSION=0.1.0-alpha.2 docker compose -f sorrel-server.compose.yml down`
+in `../sorrel-hub`. For anything beyond a local demo, read the
+[deployment guide](docs/GETTING_STARTED.md#host-a-release-server).
 
-**Already on Git?** Run `sorrel git import` in a clean Git checkout to bring its
-history into Sorrel, and `sorrel git sync` to keep both sides aligned. See the
-[Git bridge guide](sorrel-cli/GIT.md).
+**Already on Git?** Run `sorrel git import` in a Git checkout to bring its
+history into Sorrel, and `sorrel git sync` to keep both sides aligned. Commit or
+stash your edits first: the alpha's first import can overwrite uncommitted
+changes to tracked files (source builds refuse unless you pass `--force`). Git
+import does not detect credentials committed in history, so audit it before
+uploading. See the [Git bridge guide](sorrel-cli/GIT.md).
 
 ### Try the source-only features
 
@@ -209,8 +218,10 @@ stable embedding API, Windows ARM64 binaries, and signed desktop installers.
   sandbox.
 - Recovery covers recorded history. An interrupted file write or process crash
   during restore can leave a partial working tree.
-- The Hub's development auth is for loopback demos. Production authentication
-  is limited to the operator-provisioned WorkOS pilot on `main`.
+- The alpha Hub offers development auth for loopback demos and OIDC bearer-token
+  verification, but no browser sign-in or sealed sessions. Browser sign-in exists
+  only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any
+  Hub to an untrusted network.
 - Hub "Mark as merged" only records a decision; it does not merge files.
 - Git import does not detect arbitrary credentials in history. Audit before
   uploading anything.
