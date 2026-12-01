@@ -1188,11 +1188,20 @@ pub fn save_stat_cache(cache: &sorrel_core::StatCache) -> io::Result<()> {
 /// regular `.sorrel` file does not exempt it. A lookup that fails for any
 /// reason other than absence (for example a permission error) is reported
 /// with its path instead of being treated as "no workspace".
+///
+/// The current directory is checked by relative path first, the way commands
+/// open it, so a workspace root stays usable even when an ancestor cannot be
+/// searched. Only then is the absolute path resolved for the ancestor walk.
+/// If resolving symlinks fails (an unsearchable ancestor, some network
+/// shares), the walk uses the unresolved absolute path from the OS instead:
+/// skipping it could allow a nested `init`, and each ancestor lookup still
+/// reports its own permission error.
 pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
-    let cwd = fs::canonicalize(std::env::current_dir()?)?;
-    if has_workspace_manifest(&cwd)? {
+    if has_workspace_manifest(Path::new(""))? {
         return Ok(None);
     }
+    let cwd = std::env::current_dir()?;
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
     for dir in cwd.ancestors().skip(1) {
         if has_workspace_manifest(dir)? {
             return Ok(Some(dir.to_path_buf()));

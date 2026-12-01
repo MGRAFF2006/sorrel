@@ -27,6 +27,25 @@ fn json(cwd: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// The form the CLI prints for a path: Windows drops the extended-length
+/// prefix that `fs::canonicalize` adds to plain drive paths (`\\?\C:\...`).
+fn shown(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return rest.to_owned();
+            }
+        }
+    }
+    text
+}
+
 #[test]
 fn subdirectory_commands_name_the_workspace_root_and_never_nest() {
     let temp = TempDir::new().unwrap();
@@ -50,7 +69,7 @@ fn subdirectory_commands_name_the_workspace_root_and_never_nest() {
         assert!(!output.status.success(), "{args:?} must fail in a subdir");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains(&root.display().to_string()),
+            stderr.contains(&shown(&root)),
             "{args:?} should name the workspace root: {stderr}"
         );
         assert!(!stderr.contains("run `sorrel init`"), "{stderr}");
@@ -92,10 +111,7 @@ fn assert_names_root(cwd: &Path, args: &[&str], root: &Path) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{args:?} must fail: {stderr}");
     assert!(
-        stderr.contains(&format!(
-            "inside the Sorrel workspace at {}",
-            root.display()
-        )),
+        stderr.contains(&format!("inside the Sorrel workspace at {}", shown(root))),
         "{args:?} should name the workspace root: {stderr}"
     );
 }
@@ -164,6 +180,93 @@ fn an_unreadable_ancestor_workspace_is_reported_not_treated_as_absent() {
             stderr.contains(&format!(
                 "cannot check for a Sorrel workspace at {}",
                 metadata.join("manifest.json").display()
+            )),
+            "{args:?} should report the unreadable workspace: {stderr}"
+        );
+        assert!(!stderr.contains("sorrel init"), "{stderr}");
+    }
+    assert!(!sub.join(".sorrel").exists(), "no nested workspace");
+}
+
+/// A workspace root must stay usable when an ancestor directory cannot be
+/// searched (the current directory is still reachable), and a subdirectory
+/// there must still be refused rather than allowed to nest a workspace.
+#[cfg(unix)]
+#[test]
+fn an_unsearchable_ancestor_does_not_block_a_workspace_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let outer = fs::canonicalize(temp.path()).unwrap().join("outer");
+    let root = outer.join("work");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    json(&root, &["init"]);
+    fs::write(
+        root.join("sorrel.workflow.yml"),
+        include_str!("fixtures/sorrel.workflow.yml"),
+    )
+    .unwrap();
+    let _restore = Restore(outer.clone());
+
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o600)).unwrap();
+    let enforced = fs::metadata(root.join(".sorrel/manifest.json")).is_err();
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+    if !enforced {
+        eprintln!("skipping: permissions are not enforced for this user");
+        return;
+    }
+
+    // Enter the directory first, then revoke search permission on `outer`:
+    // the shell's working directory stays reachable by relative path.
+    let run = |cwd: &Path, args: &[&str]| {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(r#"cd "$1" && chmod 600 "$2" && shift 2 && exec "$@""#)
+            .arg("sh")
+            .arg(cwd)
+            .arg(&outer)
+            .arg(env!("CARGO_BIN_EXE_sorrel"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(
+        &root,
+        &[
+            "workflow",
+            "validate",
+            "--file",
+            "./sorrel.workflow.yml",
+            "--json",
+        ],
+    );
+    fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        output.status.success(),
+        "a workspace root must not be blocked by its ancestors: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let validated: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(validated["status"], "valid");
+
+    for args in [&["status"][..], &["init"]] {
+        let output = run(&sub, args);
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "cannot check for a Sorrel workspace at {}",
+                root.join(".sorrel/manifest.json").display()
             )),
             "{args:?} should report the unreadable workspace: {stderr}"
         );
