@@ -85,3 +85,123 @@ fn a_directory_with_its_own_workspace_keeps_working_inside_another() {
         serde_json::json!(["x.txt"])
     );
 }
+
+/// Asserts a command run in `cwd` fails, names `root`, and does not suggest init.
+fn assert_names_root(cwd: &Path, args: &[&str], root: &Path) {
+    let output = sorrel(cwd, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "inside the Sorrel workspace at {}",
+            root.display()
+        )),
+        "{args:?} should name the workspace root: {stderr}"
+    );
+}
+
+#[test]
+fn an_empty_or_file_sorrel_entry_does_not_hide_the_enclosing_workspace() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    json(&root, &["init"]);
+
+    let empty_dir = root.join("empty");
+    fs::create_dir_all(empty_dir.join(".sorrel")).unwrap();
+    for args in [&["status"][..], &["init"]] {
+        assert_names_root(&empty_dir, args, &root);
+    }
+    assert!(!empty_dir.join(".sorrel/manifest.json").exists());
+
+    let file_entry = root.join("file");
+    fs::create_dir_all(&file_entry).unwrap();
+    fs::write(file_entry.join(".sorrel"), "not a workspace\n").unwrap();
+    for args in [&["status"][..], &["init"]] {
+        assert_names_root(&file_entry, args, &root);
+    }
+
+    let status = json(&root, &["status"]);
+    let added = status["worktree"]["changes"]["added"].as_array().unwrap();
+    assert!(
+        !added
+            .iter()
+            .any(|path| path == "empty/.sorrel/manifest.json"),
+        "{added:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_ancestor_workspace_is_reported_not_treated_as_absent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    json(&root, &["init"]);
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    let metadata = root.join(".sorrel");
+    fs::set_permissions(&metadata, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Restore(metadata.clone());
+    if fs::metadata(metadata.join("manifest.json")).is_ok() {
+        eprintln!("skipping: permissions are not enforced for this user");
+        return;
+    }
+
+    for args in [&["status"][..], &["init"]] {
+        let output = sorrel(&sub, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "cannot check for a Sorrel workspace at {}",
+                metadata.join("manifest.json").display()
+            )),
+            "{args:?} should report the unreadable workspace: {stderr}"
+        );
+        assert!(!stderr.contains("sorrel init"), "{stderr}");
+    }
+    assert!(!sub.join(".sorrel").exists(), "no nested workspace");
+}
+
+#[test]
+fn hub_sign_in_commands_still_run_in_a_workspace_subdirectory() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("work");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    json(&root, &["init"]);
+    let config = temp.path().join("config");
+    let run = |args: &[&str]| {
+        Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(&sub)
+            .env("SORREL_CONFIG_DIR", &config)
+            .env_remove("SORREL_HUB_TOKEN")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let status = run(&["auth", "status", "--json"]);
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["hubs"], serde_json::json!([]));
+
+    let logout = run(&["logout"]);
+    assert!(String::from_utf8_lossy(&logout.stderr).contains("not signed in to any Hub"));
+    let login = run(&["login", "http://hub.example.com/api"]);
+    assert!(String::from_utf8_lossy(&login.stderr).contains("plain HTTP"));
+}

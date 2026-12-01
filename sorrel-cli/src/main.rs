@@ -616,7 +616,7 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
 fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     let cli = Cli { json, command };
     if let Some(root) = repo::enclosing_workspace_root()? {
-        let root = root.display();
+        let root = repo::display_path(&root);
         return Err(io::Error::other(format!(
             "this directory is inside the Sorrel workspace at {root}; run sorrel from {root} \
              (commands do not yet find the workspace from a subdirectory, and a workspace \
