@@ -2113,13 +2113,19 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 }
 
 /// The registered name of a lane for human-facing text, falling back to its id
-/// when the lane's registry record is missing, not a regular file (so a FIFO
-/// cannot block), unreadable, not JSON, or has no or an empty name.
+/// unless the id is canonical (a legacy alpha `HEAD` may hold a noncanonical
+/// selector whose sanitized filename names another lane's record) and its
+/// registry record is a readable regular file (so a FIFO cannot block) holding
+/// JSON whose `id` equals `lane_id` and whose `name` is non-empty.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
-    let path = registry_dir(LANES_DIR).join(format!("{}.json", sanitize_id(lane_id)));
+    if !is_lane_id_syntax(lane_id) {
+        return lane_id.to_owned();
+    }
+    let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
     read_lane_record(&path)
         .ok()
+        .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(lane_id))
         .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| lane_id.to_owned())
