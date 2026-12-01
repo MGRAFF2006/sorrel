@@ -1,13 +1,23 @@
 # Getting started
 
-Last updated: 2026-10-14
+Last updated: 2026-12-01
 
 How to install Sorrel, record a first local change, host a release server, build
 from source, and start the development Hub stack.
 
-The published `v0.1.0-alpha.2` remains a developer preview. The new hosted
-login and data-safety fixes described below require a source build. Evaluate
-older binaries in disposable checkouts.
+Pick a path:
+
+- **Try the CLI in a minute:** [install the CLI](#install-the-cli), then
+  [record your first change](#record-your-first-change).
+- **Review lanes in a local Hub:** [host a release server](#host-a-release-server)
+  with Docker, then [sync from the CLI](#cli--hub-sync).
+- **Use recovery, isolated lane directories or the latest fixes:**
+  [build from source](#build-from-source-or-run-the-development-hub).
+- **Operate the invite-only hosted pilot:** [hosted pilot from current source](#hosted-pilot-from-current-source).
+
+The published `v0.1.0-alpha.2` is a developer preview. Everything merged since
+then, including hosted sign-in, recovery commands and data-safety fixes, needs a
+source build. Use disposable checkouts.
 
 ## Install the CLI
 
@@ -127,16 +137,17 @@ sorrel change create -m "add a.txt"
 sorrel diff          # after more edits
 sorrel log
 
-# Lanes + merge
-sorrel lane create --name feature
+# Lanes + merge (lane commands take the id, not the name)
+LANE=$(sorrel lane create --name feature --json | jq -r .object.id)
 sorrel lane list
-# switch using the lane id from `lane list`
-sorrel lane switch <feature-lane-id>
+sorrel lane switch "$LANE"
 echo feature > b.txt
 sorrel change create -m "add b"
 sorrel lane switch lane_main
-sorrel merge <feature-lane-id>
+sorrel merge "$LANE"
 ```
+
+Without `jq`, copy the feature lane's id from `sorrel lane list`.
 
 Longer walkthrough: [`sorrel-cli/DEMO.md`](../sorrel-cli/DEMO.md).  
 Sync (push/pull) against Hub: [`sorrel-cli/SYNC.md`](../sorrel-cli/SYNC.md).  
@@ -218,10 +229,20 @@ The source-built CLI also supports literal file/subtree recording, for example
 `sorrel change create -m "Parser fix" --path src/parser.rs --path tests/parser`.
 Omitting `--path` records the whole visible workspace. Unselected edits remain
 untouched and dirty for a later change; ignore and secret protections still
-apply. This is absent from the published alpha and does not provide hunk staging
-or isolated lane checkouts. See [selector rules](../sorrel-cli/README.md#workspace-file-selection).
+apply. This is absent from the published alpha and does not provide hunk staging.
+See [selector rules](../sorrel-cli/README.md#workspace-file-selection).
+
+To give a lane its own working directory, opt the repository in once with
+`sorrel workspace enable --apply` (preflight plus metadata backup), then run
+`sorrel workspace add <lane-id> ../<dir>`. See
+[isolated lane directories](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
 ## Hub API + Hub UI
+
+To try Hub locally, use the
+[one-command local dashboard](#one-command-local-dashboard-recommended-for-testing)
+or [Docker Compose](#with-docker-compose-from-repo-root). The hosted pilot section
+below is for operators deploying an invite-only Hub.
 
 ### Hosted pilot from current source
 
