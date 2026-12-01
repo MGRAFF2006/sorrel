@@ -615,6 +615,14 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
 
 fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     let cli = Cli { json, command };
+    if let Some(root) = repo::enclosing_workspace_root()? {
+        let root = repo::display_path(&root);
+        return Err(io::Error::other(format!(
+            "this directory is inside the Sorrel workspace at {root}; run sorrel from {root} \
+             (commands do not yet find the workspace from a subdirectory, and a workspace \
+             initialized here would be recorded as ordinary files by the outer one)"
+        )));
+    }
     // Check before recovery, registry writes, or launching external commands.
     workspace::configure()?;
     let _ = repo::load_manifest()?;
@@ -4470,7 +4478,10 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
     ] {
         for path in changes[key].as_array().into_iter().flatten() {
             if let Some(path) = path.as_str() {
-                text.push_str(&format!("\n  {label} {}", quote_path_for_terminal(path)));
+                text.push_str(&format!(
+                    "\n  {label} {}",
+                    repo::quote_path_for_terminal(path)
+                ));
             }
         }
     }
@@ -4482,33 +4493,6 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
         );
     }
     text
-}
-
-/// Render a path as exactly one unambiguous terminal row. Paths with line
-/// breaks, other control characters (including ESC), Unicode line separators,
-/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
-/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
-/// JSON output keeps the original path.
-fn quote_path_for_terminal(path: &str) -> String {
-    let needs_quoting =
-        |c: char| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}');
-    if !path.chars().any(needs_quoting) {
-        return path.to_string();
-    }
-    let mut quoted = String::from("\"");
-    for c in path.chars() {
-        match c {
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            c if needs_quoting(c) => quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
 }
 
 fn workspace_initialized() -> bool {
