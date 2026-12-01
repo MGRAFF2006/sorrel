@@ -3,7 +3,10 @@
 //! Talks to a live `sorrel-hub` over HTTP — no mocks. Sync transport stays in
 //! [`crate::sync`]; this module covers the product/metadata collaboration API.
 
-use std::io;
+use std::io::{self, Read};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -32,7 +35,7 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
     );
     let listed: Value = apply_hub_authorization(agent.get(&list_url), token.as_deref())
         .call()
-        .map_err(http_error)?
+        .map_err(|error| http_error(error, token.as_deref()))?
         .into_json()
         .map_err(|error| io::Error::other(error.to_string()))?;
     if let Some(projects) = listed.get("data").and_then(Value::as_array) {
@@ -54,7 +57,7 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
             "name": name,
             "description": "Auto-created by sorrel lane submit",
         }))
-        .map_err(http_error)?
+        .map_err(|error| http_error(error, token.as_deref()))?
         .into_json()
         .map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -115,7 +118,7 @@ pub fn lane_submit_with_target_snapshot(
         .set("x-sorrel-acting-principal", DEFAULT_ACTING_PRINCIPAL);
     let response = apply_hub_authorization(request, token.as_deref())
         .send_json(&body)
-        .map_err(http_error)?;
+        .map_err(|error| http_error(error, token.as_deref()))?;
 
     let status = response.status();
     let payload: Value = response
@@ -146,24 +149,131 @@ pub fn lane_submit_with_target_snapshot(
     })
 }
 
-/// Converts a Hub request failure into an error that keeps the Hub's own
-/// explanation: the request URL, status code, and (bounded) response body.
-pub(crate) fn http_error(error: ureq::Error) -> io::Error {
-    const MAX_BODY_CHARS: usize = 500;
+/// Upper bound on the error-response bytes read for a diagnostic.
+const ERROR_BODY_MAX_BYTES: u64 = 16 * 1024;
+/// How long a diagnostic waits for an error-response body before reporting
+/// the status alone. Successful responses are not affected.
+const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(2);
+/// Upper bound on the characters shown from a server-provided message.
+const ERROR_MESSAGE_MAX_CHARS: usize = 300;
+
+/// Converts a Hub request failure into a single-line error naming the request
+/// URL (without credentials or query), the status, and the Hub's structured
+/// `error.message` when the body is the Hub's JSON error envelope.
+///
+/// Other bodies are not shown, so a proxy that echoes request headers or
+/// uploads cannot put them in terminal or CI logs. The body read is bounded in
+/// bytes and time, server text is reduced to printable characters, and
+/// `bearer_token` is redacted from anything shown.
+pub(crate) fn http_error(error: ureq::Error, bearer_token: Option<&str>) -> io::Error {
     match error {
         ureq::Error::Status(code, response) => {
-            let url = response.get_url().to_owned();
-            let body = response.into_string().unwrap_or_default();
-            let body = body.trim();
-            if body.is_empty() {
-                return io::Error::other(format!("{url}: hub HTTP {code}"));
+            let mut summary = format!("hub HTTP {code}");
+            let status_text = printable(response.status_text(), bearer_token, 64);
+            if !status_text.is_empty() {
+                summary.push(' ');
+                summary.push_str(&status_text);
             }
-            let mut detail: String = body.chars().take(MAX_BODY_CHARS).collect();
-            if detail.len() < body.len() {
-                detail.push('…');
+            if let Some(url) = display_url(response.get_url()) {
+                summary = format!("{url}: {summary}");
             }
-            io::Error::other(format!("{url}: hub HTTP {code}: {detail}"))
+            let message = read_error_body(response)
+                .and_then(|body| hub_error_message(&body))
+                .map(|message| printable(&message, bearer_token, ERROR_MESSAGE_MAX_CHARS))
+                .filter(|message| !message.is_empty());
+            match message {
+                Some(message) => io::Error::other(format!("{summary}: {message}")),
+                None => io::Error::other(summary),
+            }
         }
         other => io::Error::other(other.to_string()),
+    }
+}
+
+/// A request URL safe to print: no userinfo, query, or fragment.
+pub(crate) fn display_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+/// Reads at most [`ERROR_BODY_MAX_BYTES`] of an error body, giving up after
+/// [`ERROR_BODY_DEADLINE`]. The reader thread is left to finish on its own if
+/// the server stalls; the caller still gets the status immediately after the
+/// deadline.
+fn read_error_body(response: ureq::Response) -> Option<Vec<u8>> {
+    let (sender, receiver) = mpsc::channel();
+    let reader = response.into_reader();
+    thread::Builder::new()
+        .name("sorrel-hub-error-body".to_owned())
+        .spawn(move || {
+            let mut body = Vec::new();
+            let result = reader
+                .take(ERROR_BODY_MAX_BYTES)
+                .read_to_end(&mut body)
+                .map(|_| body);
+            let _ = sender.send(result);
+        })
+        .ok()?;
+    receiver.recv_timeout(ERROR_BODY_DEADLINE).ok()?.ok()
+}
+
+/// The `error.message` of a Hub JSON error envelope.
+fn hub_error_message(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Server-provided `text` as one printable line: the bearer token redacted,
+/// control and bidirectional-override characters replaced by spaces, trimmed,
+/// and cut to `max_chars`.
+fn printable(text: &str, bearer_token: Option<&str>, max_chars: usize) -> String {
+    let redacted = match bearer_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => text.replace(token, "[redacted]"),
+        None => text.to_owned(),
+    };
+    let neutral: String = redacted
+        .chars()
+        .map(|c| if is_unsafe_display_char(c) { ' ' } else { c })
+        .collect();
+    let neutral = neutral.trim();
+    let mut shown: String = neutral.chars().take(max_chars).collect();
+    if shown.len() < neutral.len() {
+        shown.push('…');
+    }
+    shown
+}
+
+fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_url;
+
+    #[test]
+    fn error_urls_omit_credentials_query_and_fragment() {
+        assert_eq!(
+            display_url(
+                "https://user:secret@hub.example:8443/collaboration/lane-submit?token=abc#x"
+            )
+            .as_deref(),
+            Some("https://hub.example:8443/collaboration/lane-submit")
+        );
+        assert_eq!(display_url("not a url"), None);
     }
 }
