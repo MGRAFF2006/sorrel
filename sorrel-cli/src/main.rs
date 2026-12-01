@@ -2265,7 +2265,12 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     });
     repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
     if let Some(previous_tip) = checked_out_tip {
-        git_refresh_checked_out_index(&git_path, &previous_tip, &exported.head_git_sha)?;
+        git_refresh_checked_out_index(
+            &git_path,
+            &exported.branch,
+            &previous_tip,
+            &exported.head_git_sha,
+        )?;
     }
 
     Ok(CommandOutput {
@@ -2562,7 +2567,7 @@ fn git_sync_push(
     // index so `git status` stays clean after the ref moved (worktree already
     // matches the exported content).
     if let Some(previous_tip) = checked_out_tip {
-        git_refresh_checked_out_index(git_path, &previous_tip, &exported.head_git_sha)?;
+        git_refresh_checked_out_index(git_path, branch, &previous_tip, &exported.head_git_sha)?;
     }
 
     let created = exported.commits.iter().filter(|c| c.created).count();
@@ -2823,13 +2828,19 @@ fn default_git_branch(git_path: &Path, explicit: Option<String>) -> String {
         .unwrap_or_else(|| "main".to_owned())
 }
 
+/// Whether `git_path` is itself a Git repository (a working tree with `.git`,
+/// or a bare repository) rather than a plain directory inside some other
+/// checkout, which `git` would otherwise resolve by searching upwards.
+fn is_git_repository_root(git_path: &Path) -> bool {
+    git_path.join(".git").exists()
+        || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir())
+}
+
 /// Returns the branch checked out in the repository rooted at `git_path`, if
 /// its HEAD is a symbolic ref to `refs/heads/...`. A plain directory inside
 /// some other checkout has no checked-out branch of its own.
 fn git_checked_out_branch(git_path: &Path) -> Option<String> {
-    let is_repository_root = git_path.join(".git").exists()
-        || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir());
-    if !is_repository_root {
+    if !is_git_repository_root(git_path) {
         return None;
     }
     // The full ref name: `--short` abbreviates to `heads/<name>` when a tag of
@@ -2849,23 +2860,135 @@ fn git_checked_out_branch(git_path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Guards moving `branch` when it is checked out in a non-bare repository at
-/// `git_path`: the index is refreshed to the new commit afterwards, so any
-/// staged change would otherwise be lost. Returns the current tip when the
-/// caller must refresh the index after the move (see
-/// [`git_refresh_checked_out_index`]); `None` when `branch` is not checked
-/// out there, or is still unborn (the export checks it out itself).
+/// Runs `git` in `git_path`; failing to start Git at all is an error, so the
+/// index guard is never skipped silently.
+fn git_output(git_path: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    git_command(git_path).args(args).output().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not run git in {}: {error}", git_path.display()),
+        )
+    })
+}
+
+/// Paths of the Git worktrees (listed from the repository at `git_path`)
+/// that have `refname` checked out.
+fn git_worktrees_on_branch(git_path: &Path, refname: &str) -> io::Result<Vec<PathBuf>> {
+    let output = git_output(git_path, &["worktree", "list", "--porcelain", "-z"])?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not list the Git worktrees of {} ({})",
+            git_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut worktree: Option<&str> = None;
+    let mut on_branch = Vec::new();
+    for field in listing.split('\0') {
+        if let Some(path) = field.strip_prefix("worktree ") {
+            worktree = Some(path);
+        } else if field.strip_prefix("branch ") == Some(refname) {
+            if let Some(path) = worktree {
+                on_branch.push(PathBuf::from(path));
+            }
+        }
+    }
+    Ok(on_branch)
+}
+
+/// The Git operation (merge, cherry-pick, revert or rebase) in progress in
+/// the worktree at `git_path`, if any.
+fn git_operation_in_progress(git_path: &Path) -> io::Result<Option<&'static str>> {
+    let output = git_output(git_path, &["rev-parse", "--absolute-git-dir"])?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "could not locate the Git directory of {} ({})",
+            git_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let git_dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim_end_matches('\n'));
+    const MARKERS: &[(&str, &str)] = &[
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+    ];
+    Ok(MARKERS
+        .iter()
+        .find(|(marker, _)| git_dir.join(marker).exists())
+        .map(|(_, operation)| *operation))
+}
+
+/// Guards moving `branch` when it is checked out in a worktree of the Git
+/// repository at `git_path`. Each worktree has its own index; one that still
+/// matches the old tip would present the exported change, reversed, as staged
+/// changes. Only the worktree at `git_path` itself is refreshed after the move
+/// (see [`git_refresh_checked_out_index`]), so this refuses when the branch is
+/// checked out in another (linked) worktree, when a Git merge, cherry-pick,
+/// revert or rebase is in progress, or when the index has staged changes.
+///
+/// Returns the validated tip when the caller must refresh the index after the
+/// move; `None` when `git_path` is not an existing repository, the branch does
+/// not exist yet, or no worktree has it checked out.
 fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Option<String>> {
-    if !git_path.join(".git").exists()
-        || git_checked_out_branch(git_path).as_deref() != Some(branch)
-    {
+    if !is_git_repository_root(git_path) {
         return Ok(None);
     }
-    let Some(tip) = git_branch_tip(git_path, branch) else {
+    let refname = format!("refs/heads/{branch}");
+    let tip = git_output(
+        git_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{refname}^{{commit}}"),
+        ],
+    )?;
+    if !tip.status.success() {
         return Ok(None);
-    };
+    }
+    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+
+    let own_worktree = fs::canonicalize(git_path)?;
+    let mut checked_out_here = false;
+    for worktree in git_worktrees_on_branch(git_path, &refname)? {
+        if fs::canonicalize(&worktree).ok().as_deref() == Some(own_worktree.as_path()) {
+            checked_out_here = true;
+        } else {
+            return Err(io::Error::other(format!(
+                "Git branch '{branch}' is checked out in the worktree {}, whose index export \
+                 cannot refresh; switch that worktree to another branch (or remove it with \
+                 `git worktree remove`/`git worktree prune`) first, or pass --branch to \
+                 update a different branch",
+                worktree.display()
+            )));
+        }
+    }
+    if !checked_out_here {
+        return Ok(None);
+    }
+
+    if let Some(operation) = git_operation_in_progress(git_path)? {
+        return Err(io::Error::other(format!(
+            "a Git {operation} is in progress in {} on checked-out branch '{branch}'; \
+             finish or abort it in Git first, or pass --branch to update a different branch",
+            git_path.display()
+        )));
+    }
+    // `--ignore-submodules=none` overrides `diff.ignoreSubmodules` and
+    // `.gitmodules` settings that would hide staged gitlinks.
     let status = git_command(git_path)
-        .args(["diff", "--cached", "--quiet", &tip, "--"])
+        .args([
+            "diff",
+            "--cached",
+            "--quiet",
+            "--ignore-submodules=none",
+            &tip,
+            "--",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()?;
@@ -2884,22 +3007,34 @@ fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Opti
     }
 }
 
-/// `git reset --mixed <sha>` after the checked-out branch moved from
-/// `previous_tip`, so Git does not present the old tree as staged changes.
-/// The working tree is left untouched; the guard ensured nothing was staged.
-fn git_refresh_checked_out_index(git_path: &Path, previous_tip: &str, sha: &str) -> io::Result<()> {
-    if previous_tip == sha {
+/// Refreshes the index of the worktree at `git_path` after `branch` moved
+/// from `previous_tip` to `new_tip`, so Git does not present the previous
+/// tree as staged changes. Only the index changes, never a ref or the working
+/// tree, and only while `branch` is still checked out there.
+///
+/// `git read-tree -m -i <previous> <new>` is an index-only two-tree merge:
+/// entries that still match the previous tip take the new commit's version,
+/// anything staged after the guard ran is kept, and a staged entry that
+/// conflicts with the exported change makes it fail without writing the index.
+fn git_refresh_checked_out_index(
+    git_path: &Path,
+    branch: &str,
+    previous_tip: &str,
+    new_tip: &str,
+) -> io::Result<()> {
+    if previous_tip == new_tip || git_checked_out_branch(git_path).as_deref() != Some(branch) {
         return Ok(());
     }
-    let output = git_command(git_path)
-        .args(["reset", "--quiet", "--mixed", sha])
-        .output()?;
+    let output = git_output(git_path, &["read-tree", "-m", "-i", previous_tip, new_tip])?;
     if output.status.success() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "updated the Git branch, but refreshing the Git index in {} failed ({}); \
-             run `git reset --mixed {sha}` there",
+            "updated Git branch '{branch}' to {new_tip}, but could not refresh the Git index \
+             in {} ({}); the index was left unchanged, so `git status` there may show the \
+             exported change reversed as staged changes. Check `git status` and \
+             `git diff --cached`; if '{branch}' is still checked out and nothing else is \
+             staged, `git read-tree {new_tip}` updates only the index",
             git_path.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         )))
@@ -4593,4 +4728,91 @@ fn slice_file_name(name: &str) -> PathBuf {
         .collect();
 
     PathBuf::from(format!("{safe_name}.json"))
+}
+
+#[cfg(test)]
+mod git_index_refresh_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = git_command(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// A repository on `main` at commit M (`a.txt` = two) whose index still
+    /// holds the previous commit H (`a.txt` = one), as right after export
+    /// moved the branch. Returns (H, M).
+    fn moved_branch(dir: &Path) -> (String, String) {
+        git(dir, &["init", "--quiet", "--initial-branch", "main"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        fs::write(dir.join("keep.txt"), "keep\n").unwrap();
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "--quiet", "-m", "H"]);
+        let previous = git(dir, &["rev-parse", "HEAD"]);
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+        git(dir, &["commit", "--quiet", "-am", "M"]);
+        let new = git(dir, &["rev-parse", "HEAD"]);
+        git(dir, &["read-tree", &previous]);
+        (previous, new)
+    }
+
+    #[test]
+    fn refresh_keeps_entries_staged_after_the_guard() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let (previous, new) = moved_branch(dir);
+        fs::write(dir.join("keep.txt"), "staged later\n").unwrap();
+        fs::write(dir.join("late.txt"), "late\n").unwrap();
+        git(dir, &["add", "keep.txt", "late.txt"]);
+
+        git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap();
+
+        assert_eq!(git(dir, &["show", ":a.txt"]), "two");
+        assert_eq!(git(dir, &["show", ":keep.txt"]), "staged later");
+        assert_eq!(git(dir, &["show", ":late.txt"]), "late");
+    }
+
+    #[test]
+    fn refresh_fails_without_touching_a_conflicting_staged_entry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let (previous, new) = moved_branch(dir);
+        fs::write(dir.join("a.txt"), "staged later\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        fs::write(dir.join("a.txt"), "two\n").unwrap();
+
+        let error = git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap_err();
+
+        assert!(
+            error.to_string().contains("index was left unchanged"),
+            "{error}"
+        );
+        assert_eq!(git(dir, &["show", ":a.txt"]), "staged later");
+    }
+
+    #[test]
+    fn refresh_skips_a_worktree_switched_to_another_branch() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        let (previous, new) = moved_branch(dir);
+        git(dir, &["branch", "other", &previous]);
+        git(dir, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+
+        git_refresh_checked_out_index(dir, "main", &previous, &new).unwrap();
+
+        assert_eq!(git(dir, &["rev-parse", "refs/heads/other"]), previous);
+        assert_eq!(git(dir, &["show", ":a.txt"]), "one");
+    }
 }

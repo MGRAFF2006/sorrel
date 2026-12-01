@@ -419,3 +419,179 @@ fn sync_and_export_refuse_to_move_a_checked_out_branch_over_staged_changes() {
         ""
     );
 }
+
+#[test]
+fn sync_and_export_see_staged_gitlinks_despite_ignore_submodules_config() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    // A staged new gitlink that `diff.ignoreSubmodules=all` hides from a
+    // plain `git diff --cached`.
+    git(root, &["config", "diff.ignoreSubmodules", "all"]);
+    let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub", tip.trim()),
+        ],
+    );
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+
+    for args in [
+        &["git", "sync", "--json"][..],
+        &["git", "export", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("staged changes"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/master"]), tip);
+        assert!(
+            git_stdout(root, &["ls-files", "--stage", "--", "sub"]).starts_with("160000 "),
+            "the staged gitlink is kept"
+        );
+    }
+}
+
+#[test]
+fn sync_and_export_refuse_to_move_a_branch_during_a_git_merge() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    git(root, &["switch", "--quiet", "-c", "side"]);
+    git(
+        root,
+        &["commit", "--quiet", "--allow-empty", "-m", "side work"],
+    );
+    git(root, &["switch", "--quiet", "master"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    // A merge whose index still matches the branch tip.
+    git(
+        root,
+        &[
+            "merge",
+            "--quiet",
+            "-s",
+            "ours",
+            "--no-ff",
+            "--no-commit",
+            "side",
+        ],
+    );
+    assert!(root.join(".git/MERGE_HEAD").is_file());
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/master"]);
+
+    for args in [
+        &["git", "sync", "--json"][..],
+        &["git", "export", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("merge is in progress"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            git_stdout(root, &["rev-parse", "refs/heads/master"]),
+            before
+        );
+        assert!(root.join(".git/MERGE_HEAD").is_file(), "the merge is kept");
+    }
+}
+
+#[test]
+fn export_refuses_a_branch_checked_out_in_a_linked_worktree() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let bare_temp = TempDir::new().expect("bare");
+    let bare = bare_temp.path();
+    let linked_temp = TempDir::new().expect("linked");
+    let linked = linked_temp.path().join("checkout");
+    git(
+        bare,
+        &["init", "--quiet", "--bare", "--initial-branch", "trunk"],
+    );
+
+    sorrel_json(source, &["init", "--json"]);
+    std::fs::write(source.join("a.txt"), b"one\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "first", "--json"]);
+    let bare_arg = bare.to_str().unwrap();
+    let exported = sorrel_json(source, &["git", "export", bare_arg, "--json"]);
+    assert_eq!(exported["branch"], "trunk");
+    git(
+        bare,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            linked.to_str().unwrap(),
+            "trunk",
+        ],
+    );
+
+    std::fs::write(source.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(bare, &["rev-parse", "refs/heads/trunk"]);
+    for args in [
+        &["git", "export", bare_arg, "--json"][..],
+        &["git", "sync", bare_arg, "--json"][..],
+    ] {
+        let stderr = sorrel_failure(source, args);
+        assert!(
+            stderr.contains("is checked out in the worktree"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(git_stdout(bare, &["rev-parse", "refs/heads/trunk"]), before);
+        assert_eq!(git_stdout(&linked, &["status", "--porcelain"]).trim(), "");
+    }
+
+    // With the worktree on another branch, the export goes through.
+    git(&linked, &["switch", "--quiet", "--detach"]);
+    let exported = sorrel_json(source, &["git", "export", bare_arg, "--json"]);
+    assert_eq!(exported["branch"], "trunk");
+    assert_eq!(
+        git_stdout(bare, &["log", "-1", "--format=%s", "trunk"]).trim(),
+        "second"
+    );
+}
+
+#[test]
+fn export_into_an_existing_repository_requires_the_git_executable() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let empty_path = TempDir::new().expect("empty PATH");
+    colocated_workspace(root);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/main"]);
+
+    let output = Command::cargo_bin("sorrel")
+        .expect("sorrel binary")
+        .current_dir(root)
+        .env("PATH", empty_path.path())
+        .args(["git", "export", "--json"])
+        .output()
+        .expect("run sorrel");
+    assert!(!output.status.success(), "export must not skip the guard");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not run git"),
+        "unexpected error: {stderr}"
+    );
+    assert_eq!(git_stdout(root, &["rev-parse", "refs/heads/main"]), before);
+}

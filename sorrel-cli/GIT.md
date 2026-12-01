@@ -106,12 +106,29 @@ checkout. One incomplete file can remain if the export process is killed while
 writing, or if removing it fails (the error then names the file); move it aside
 before exporting again.
 
-When the updated branch is checked out in a non-bare destination, export also
-resets that repository's Git index to the new commit (like `git reset
---mixed`), leaving its working tree untouched, so Git does not present the
-previous tree as staged changes. Because that reset would drop anything staged
-in Git, export refuses to move a checked-out branch while its index has staged
-changes; commit or unstage them in Git first, or pass `--branch`.
+When the updated branch is checked out in the destination itself, export also
+updates that checkout's Git index to the new commit, leaving its working tree
+and every other ref untouched, so Git does not present the previous tree as
+staged changes. Unstaged working-tree differences from the new commit still
+show in `git status`. To keep staged Git content safe, export refuses to move a
+checked-out branch while:
+
+- its index has staged changes against the branch tip (including gitlinks,
+  whatever `diff.ignoreSubmodules` says); commit or unstage them in Git first;
+- a Git merge, cherry-pick, revert or rebase is in progress there; finish or
+  abort it first;
+- the branch is checked out in a different, linked worktree (for example of a
+  bare destination), whose index export does not update; switch that worktree
+  to another branch first.
+
+Alternatively pass `--branch` to update a branch that is not checked out. The
+index update keeps anything staged while the export ran; if such an entry
+conflicts with the exported change, or the index is locked, the branch has
+already moved and export reports that the index was left unchanged: check
+`git status` and `git diff --cached` there. The update is skipped when the
+checkout switched to another branch meanwhile. To inspect an existing
+destination, export and sync run the `git` executable and stop if it is not
+available.
 
 ## Colocated sync
 
@@ -149,9 +166,11 @@ Notes:
   history, and a fresh (empty) Sorrel workspace adopts the Git history.
 - Pulling refuses to overwrite uncommitted working-tree changes unless
   `--force` is passed.
-- When the synced branch is checked out, the Git index is refreshed after a
-  push so `git status` stays clean. A push refuses to move a checked-out branch
-  while its Git index has staged changes, which that refresh would drop.
+- When the synced branch is checked out, a push updates the Git index to the
+  new commit so Git shows no staged reversal of it. A push applies the same
+  safeguards as export (see above): it refuses to move a checked-out branch
+  while its index has staged changes or a Git merge, cherry-pick, revert or
+  rebase is in progress, or while a linked worktree has it checked out.
 
 Flags:
 
