@@ -1974,19 +1974,43 @@ fn load_head_raw() -> io::Result<Option<Head>> {
 /// only when it equals, byte for byte, the id stored in the record found under
 /// its filename: on a case-insensitive volume `LANE_MAIN.json` opens
 /// `lane_main.json`, and a lane named `LANE_MAIN` must not resolve to the
-/// default lane. Any other selector must be the name of exactly one registered
-/// lane. Name resolution reads every lane record and fails, naming the record,
-/// when one cannot be read or a matching record has no id: skipping it could
-/// resolve a name to the wrong lane.
+/// default lane. If the record under the selector's filename exists but cannot
+/// be read, is not JSON or has no id, resolution fails naming that record
+/// instead of trying the selector as a name: the selector may be that lane's
+/// id, and a name match could silently pick a different lane. A selector with
+/// no such record must be the name of exactly one registered lane. Name
+/// resolution reads every lane record and fails, naming the record, when one
+/// cannot be read or a matching record has no id: skipping it could resolve a
+/// name to the wrong lane.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
     let dir = registry_dir(LANES_DIR);
     if valid_component(selector) {
-        let stored_id = fs::read(dir.join(format!("{selector}.json")))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .and_then(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned));
-        if stored_id.as_deref() == Some(selector) {
-            return Ok(selector.to_owned());
+        let file = dir.join(format!("{selector}.json"));
+        let damaged = |problem: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot resolve lane `{selector}`: lane record {} {problem}; restore its `\"id\": \"{selector}\"` field or remove the record",
+                    file.display()
+                ),
+            )
+        };
+        match fs::read(&file) {
+            Ok(bytes) => {
+                let entry: Value = serde_json::from_slice(&bytes)
+                    .map_err(|error| damaged(format!("is unreadable ({error})")))?;
+                match entry.get("id").and_then(Value::as_str) {
+                    Some(id) if id == selector => return Ok(selector.to_owned()),
+                    // A different stored id means the filesystem matched the
+                    // selector to another lane's record, e.g. `LANE_MAIN.json`
+                    // opening `lane_main.json` on a case-insensitive volume.
+                    // The selector is then not an id; look it up as a name.
+                    Some(id) if !id.is_empty() => {}
+                    _ => return Err(damaged("has no lane id".to_owned())),
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(damaged(format!("is unreadable ({error})"))),
         }
     }
     let mut files: Vec<PathBuf> = if dir.is_dir() {

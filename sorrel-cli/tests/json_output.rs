@@ -990,11 +990,15 @@ fn lane_name_differing_only_in_case_from_an_id_resolves_to_the_named_lane() {
     command_json(root, &["change", "create", "-m", "named", "--json"]);
     command_json(root, &["lane", "switch", "lane_main", "--json"]);
 
-    // Simulate a case-insensitive volume (macOS/Windows default), where
-    // opening `LANE_MAIN.json` yields the default lane's `lane_main.json`.
-    // On such a volume this copy is a no-op.
+    // On a case-insensitive volume (macOS/Windows default) opening
+    // `LANE_MAIN.json` already yields the default lane's `lane_main.json`.
+    // Elsewhere, simulate that with a copy. Never copy onto the alias: it is
+    // the same file there, and copying a file onto itself can truncate it.
     let lanes = root.join(".sorrel/lanes");
-    std::fs::copy(lanes.join("lane_main.json"), lanes.join("LANE_MAIN.json")).expect("copy");
+    let alias = lanes.join("LANE_MAIN.json");
+    if !alias.exists() {
+        std::fs::copy(lanes.join("lane_main.json"), &alias).expect("copy");
+    }
 
     let merged = command_json(root, &["merge", "LANE_MAIN", "--json"]);
     assert_eq!(merged["status"], "merged");
@@ -1039,6 +1043,58 @@ fn lane_name_match_without_a_lane_id_is_rejected() {
         head_before,
         std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
     );
+}
+
+#[test]
+fn damaged_record_for_a_lane_id_selector_is_rejected_not_resolved_by_name() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("base.txt"), b"base\n").expect("write");
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    // Another lane is *named* like the default lane's id.
+    let colliding = command_json(root, &["lane", "create", "--name", "lane_main", "--json"]);
+    let colliding_id = colliding["object"]["id"].as_str().expect("lane id");
+    assert_ne!(colliding_id, "lane_main");
+    command_json(root, &["lane", "switch", colliding_id, "--json"]);
+    std::fs::write(root.join("colliding.txt"), b"colliding\n").expect("write");
+    command_json(root, &["change", "create", "-m", "colliding", "--json"]);
+    command_json(root, &["lane", "switch", "main", "--json"]);
+    std::fs::write(root.join("main.txt"), b"main\n").expect("write");
+    command_json(root, &["change", "create", "-m", "main", "--json"]);
+    command_json(root, &["lane", "switch", colliding_id, "--json"]);
+
+    let lanes = root.join(".sorrel/lanes");
+    let damaged = lanes.join("lane_main.json");
+    let mut record: Value =
+        serde_json::from_slice(&std::fs::read(&damaged).expect("read")).expect("json");
+    record.as_object_mut().expect("object").remove("id");
+    let without_id = serde_json::to_vec(&record).expect("json");
+    let head_before = std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD");
+
+    for contents in [without_id, b"{not json".to_vec()] {
+        std::fs::write(&damaged, &contents).expect("write");
+        for args in [
+            ["lane", "switch", "lane_main"],
+            ["merge", "lane_main", "--json"],
+        ] {
+            let output = Command::cargo_bin("sorrel")
+                .unwrap()
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{args:?} succeeded");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("lane_main.json"), "{stderr}");
+            assert!(!stderr.contains(colliding_id), "{stderr}");
+        }
+        assert_eq!(
+            head_before,
+            std::fs::read(root.join(".sorrel/HEAD")).expect("read HEAD")
+        );
+        assert!(!root.join("main.txt").exists());
+    }
 }
 
 #[test]
