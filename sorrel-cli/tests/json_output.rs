@@ -182,6 +182,99 @@ fn status_detects_dirty_working_tree() {
 }
 
 #[test]
+fn human_status_lists_each_unrecorded_path() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    std::fs::write(root.join("kept.txt"), b"one\n").unwrap();
+    std::fs::write(root.join("removed.txt"), b"gone\n").unwrap();
+    command_json(root, &["init", "--json"]);
+    command_json(root, &["change", "create", "-m", "baseline", "--json"]);
+
+    let clean = human_stdout(root, &["status"]);
+    assert!(clean.contains(": clean"), "{clean}");
+    assert!(!clean.contains("Unrecorded changes"), "{clean}");
+
+    std::fs::write(root.join("kept.txt"), b"two\n").unwrap();
+    std::fs::remove_file(root.join("removed.txt")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(root.join("src/new.txt"), b"new\n").unwrap();
+
+    let dirty = human_stdout(root, &["status"]);
+    assert!(dirty.contains(": dirty"), "{dirty}");
+    assert!(dirty.contains("added:    src/new.txt"), "{dirty}");
+    assert!(dirty.contains("modified: kept.txt"), "{dirty}");
+    assert!(dirty.contains("deleted:  removed.txt"), "{dirty}");
+    assert!(dirty.contains("sorrel change create"), "{dirty}");
+}
+
+/// A filename may contain line breaks or terminal escapes on POSIX. Human
+/// status must keep each path on one row, so a crafted name cannot fake extra
+/// rows (such as a deletion) or color the terminal; JSON keeps the raw name.
+#[cfg(unix)]
+#[test]
+fn human_status_escapes_control_characters_in_paths() {
+    let temp_dir = TempDir::new().expect("temp dir is available");
+    let root = temp_dir.path();
+    std::fs::write(root.join("kept.txt"), b"one\n").unwrap();
+    command_json(root, &["init", "--json"]);
+    command_json(root, &["change", "create", "-m", "baseline", "--json"]);
+
+    let forged = "x\n  deleted:  kept.txt";
+    let escape = "red\u{1b}[31m\tname";
+    std::fs::write(root.join(forged), b"a\n").unwrap();
+    std::fs::write(root.join(escape), b"b\n").unwrap();
+    std::fs::write(root.join("plain \"q\".txt"), b"c\n").unwrap();
+
+    let human = human_stdout(root, &["status"]);
+    assert!(
+        !human.lines().any(|line| line.starts_with("  deleted:")),
+        "{human}"
+    );
+    assert!(!human.contains('\u{1b}'), "{human}");
+    assert!(
+        human.contains("added:    \"x\\n  deleted:  kept.txt\""),
+        "{human}"
+    );
+    assert!(
+        human.contains("added:    \"red\\u{1b}[31m\\tname\""),
+        "{human}"
+    );
+    assert!(
+        human.contains("added:    \"plain \\\"q\\\".txt\""),
+        "{human}"
+    );
+    let rows: Vec<_> = human
+        .lines()
+        .filter(|line| line.starts_with("  added:") || line.starts_with("  deleted:"))
+        .collect();
+    assert_eq!(rows.len(), 3, "{human}");
+
+    let json = command_json(root, &["status", "--json"]);
+    let added = json["worktree"]["changes"]["added"]
+        .as_array()
+        .expect("added is an array");
+    assert!(added.iter().any(|path| path == forged), "{json}");
+    assert!(added.iter().any(|path| path == escape), "{json}");
+    assert!(json["worktree"]["changes"]["deleted"]
+        .as_array()
+        .expect("deleted is an array")
+        .is_empty());
+}
+
+fn human_stdout(current_dir: &Path, args: &[&str]) -> String {
+    let output = Command::cargo_bin("sorrel")
+        .expect("sorrel binary is available")
+        .current_dir(current_dir)
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(output).expect("stdout is UTF-8")
+}
+
+#[test]
 fn status_saves_only_durable_stat_cache_entries() {
     let temp_dir = TempDir::new().expect("temp dir is available");
     command_json(temp_dir.path(), &["init", "--json"]);
@@ -1202,6 +1295,10 @@ fn merge_conflict_writes_markers_and_merge_state_abort_restores() {
     assert!(human_status.status.success());
     let text = String::from_utf8(human_status.stdout).unwrap();
     assert!(text.contains("merge in progress") && text.contains("1 pending conflict"));
+    // The conflicted file is listed, but recording is not offered: a pending
+    // merge is finished with `merge --continue`, never `change create`.
+    assert!(text.contains("modified: a.txt"), "{text}");
+    assert!(!text.contains("change create"), "{text}");
 
     assert_eq!(status["headSnapshot"]["id"], main_snapshot);
 

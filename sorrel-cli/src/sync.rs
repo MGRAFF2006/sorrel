@@ -114,25 +114,26 @@ impl SyncClient {
     }
 
     fn get_json(&self, path: &str) -> io::Result<Value> {
-        let request = apply_hub_authorization(
-            self.agent.get(&self.url(path)),
-            self.bearer_token.as_deref(),
-        );
-        let response = request.call().map_err(http_error)?;
+        let url = self.url(path);
+        let request = apply_hub_authorization(self.agent.get(&url), self.bearer_token.as_deref());
+        let response = request
+            .call()
+            .map_err(|error| http_error(error, &url, self.bearer_token.as_deref()))?;
         response
             .into_json()
             .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn post_json(&self, path: &str, body: &Value) -> io::Result<Value> {
+        let url = self.url(path);
         let request = self
             .agent
-            .post(&self.url(path))
+            .post(&url)
             .set("Content-Type", "application/json")
             .set("x-sorrel-acting-principal", &self.principal_header);
         let response = apply_hub_authorization(request, self.bearer_token.as_deref())
             .send_json(body)
-            .map_err(http_error)?;
+            .map_err(|error| http_error(error, &url, self.bearer_token.as_deref()))?;
         response
             .into_json()
             .map_err(|error| io::Error::other(error.to_string()))
@@ -655,14 +656,17 @@ fn parse_missing_ids(value: &Value) -> io::Result<Vec<ObjectId>> {
         .collect()
 }
 
-fn http_error(error: ureq::Error) -> io::Error {
-    if let ureq::Error::Status(401, response) = &error {
-        return io::Error::other(format!(
-            "{}: Hub authentication required; run `sorrel login <hub-url>` or set {HUB_TOKEN_ENV}",
-            response.get_url()
-        ));
+fn http_error(error: ureq::Error, request_url: &str, bearer_token: Option<&str>) -> io::Error {
+    if let ureq::Error::Status(401, _) = &error {
+        let hint = format!(
+            "Hub authentication required; run `sorrel login <hub-url>` or set {HUB_TOKEN_ENV}"
+        );
+        return io::Error::other(match crate::hub::display_url(request_url, bearer_token) {
+            Some(url) => format!("{url}: {hint}"),
+            None => hint,
+        });
     }
-    io::Error::other(error.to_string())
+    crate::hub::http_error(error, request_url, bearer_token)
 }
 
 fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
@@ -929,6 +933,198 @@ mod tests {
         client.upload_objects(&[(&id, b"fixture")]).unwrap();
         client.advance_ref("HEAD", &id, false).unwrap();
         server.join().unwrap();
+    }
+
+    /// Serves one canned HTTP response to a single `list_refs` request made
+    /// with `token`, keeps the connection open until `hold` elapses, and
+    /// returns the client's error message plus how long the client took.
+    fn list_refs_error(
+        response: Vec<u8>,
+        hold: std::time::Duration,
+        token: Option<&str>,
+    ) -> (String, std::time::Duration) {
+        list_refs_error_after(vec![response], hold, token)
+    }
+
+    /// Serves one response per connection, in order, then holds the last one.
+    fn list_refs_error_after(
+        responses: Vec<Vec<u8>>,
+        hold: std::time::Duration,
+        token: Option<&str>,
+    ) -> (String, std::time::Duration) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let server = thread::spawn(move || {
+            // The last connection stays open until `hold` ends, so a stalled
+            // body really stalls instead of ending at EOF.
+            let mut last_stream = None;
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(&response).expect("write response");
+                stream.flush().expect("flush response");
+                last_stream = Some(stream);
+            }
+            thread::sleep(hold);
+            drop(last_stream);
+        });
+
+        let remote = Remote {
+            url: format!("http://{address}"),
+            repo_id: "repo_errors".to_owned(),
+        };
+        let client = SyncClient::with_auth(&remote, DEFAULT_ACTING_PRINCIPAL, token)
+            .expect("build sync client");
+        let started = std::time::Instant::now();
+        let error = client.list_refs().expect_err("error status must fail");
+        let elapsed = started.elapsed();
+        server.join().expect("test server joins");
+        (error.to_string(), elapsed)
+    }
+
+    fn http_response(status: &str, content_type: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn sync_errors_keep_the_hub_error_message() {
+        let (message, _) = list_refs_error(
+            http_response(
+                "409 Conflict",
+                "application/json",
+                r#"{"error":{"code":"ref_conflict","message":"ref HEAD moved; pull before pushing","details":{"ref":"HEAD"}}}"#,
+            ),
+            std::time::Duration::ZERO,
+            None,
+        );
+        assert!(message.contains("409"), "{message}");
+        assert!(message.contains("/repo_errors/refs"), "{message}");
+        assert!(
+            message.ends_with(": ref HEAD moved; pull before pushing"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn sync_errors_neutralize_terminal_control_characters() {
+        let unsafe_char = |c: char| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c);
+        let (message, _) = list_refs_error(
+            http_response(
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":{"code":"bad","message":"\u001b[2Jbad\r\nsorrel: forged\u202e"}}"#,
+            ),
+            std::time::Duration::ZERO,
+            None,
+        );
+        assert!(message.contains("400"), "{message}");
+        assert!(message.contains("bad"), "{message}");
+        assert!(!message.chars().any(unsafe_char), "{message:?}");
+
+        let (message, _) = list_refs_error(
+            http_response(
+                "400 Bad\x1b[31m Request",
+                "text/plain",
+                "\x1b[2Jplain\r\nsorrel: forged line",
+            ),
+            std::time::Duration::ZERO,
+            None,
+        );
+        assert!(message.contains("400"), "{message}");
+        assert!(!message.chars().any(unsafe_char), "{message:?}");
+    }
+
+    #[test]
+    fn sync_errors_do_not_reflect_the_bearer_token_or_raw_bodies() {
+        let (message, _) = list_refs_error(
+            http_response(
+                "500 Internal Server Error",
+                "application/json",
+                r#"{"error":{"code":"boom","message":"bad header Authorization: Bearer secret-token-123"}}"#,
+            ),
+            std::time::Duration::ZERO,
+            Some("secret-token-123"),
+        );
+        assert!(message.contains("500"), "{message}");
+        assert!(message.contains("bad header"), "{message}");
+        assert!(!message.contains("secret-token-123"), "{message}");
+
+        let (message, _) = list_refs_error(
+            http_response(
+                "502 Bad Gateway",
+                "text/plain",
+                "upstream echo: authorization: Bearer proxy-secret",
+            ),
+            std::time::Duration::ZERO,
+            Some("other-token"),
+        );
+        assert!(message.contains("502"), "{message}");
+        assert!(!message.contains("proxy-secret"), "{message}");
+    }
+
+    #[test]
+    fn sync_errors_name_the_request_url_not_a_redirect_target() {
+        // The redirect target echoes the token; only the requested URL is shown.
+        let redirect = |status: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: /echo/secret-token-123/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        for (status, expected) in [
+            ("401 Unauthorized", "Hub authentication required"),
+            ("500 Internal Server Error", "hub HTTP 500"),
+        ] {
+            let (message, _) = list_refs_error_after(
+                vec![
+                    redirect("302 Found"),
+                    http_response(status, "text/plain", "nope"),
+                ],
+                std::time::Duration::ZERO,
+                Some("secret-token-123"),
+            );
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("/repo_errors/refs"), "{message}");
+            assert!(!message.contains("secret-token-123"), "{message}");
+            assert!(!message.contains("/echo/"), "{message}");
+        }
+    }
+
+    #[test]
+    fn sync_transport_errors_do_not_reflect_the_bearer_token() {
+        // An unparseable redirect target becomes a transport error whose text
+        // quotes the server-provided `Location`.
+        let (message, _) = list_refs_error(
+            b"HTTP/1.1 302 Found\r\nLocation: http://[secret-token-123/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+            std::time::Duration::ZERO,
+            Some("secret-token-123"),
+        );
+        assert!(message.contains("Bad redirection"), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(!message.contains("secret-token-123"), "{message}");
+    }
+
+    #[test]
+    fn sync_errors_report_the_status_when_the_body_stalls() {
+        let (message, elapsed) = list_refs_error(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{\"error\":".to_vec(),
+            std::time::Duration::from_secs(6),
+            None,
+        );
+        assert!(message.contains("503"), "{message}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
     }
 
     #[test]
