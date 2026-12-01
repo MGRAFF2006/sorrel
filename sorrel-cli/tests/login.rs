@@ -498,3 +498,67 @@ fn logout_keeps_a_credential_saved_while_it_revoked() {
         "logout removes only its own Hub's credential"
     );
 }
+
+#[test]
+fn stored_tokens_are_only_sent_inside_their_hub_path() {
+    let (server, requests) = recording_server();
+    let hub_a = format!("{server}/hub-a");
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    seed_credentials(&config, &[(&hub_a, "srl_cli_hub_a_fixture")]);
+    sorrel(&work, &config).arg("init").assert().success();
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    sorrel(&work, &config)
+        .args(["change", "create", "-m", "one"])
+        .assert()
+        .success();
+
+    // A differently spelled remote for the same Hub sends requests below the
+    // canonical Hub path, with the Hub's token.
+    let spelled = format!("{}/hub-a//", server.replace("http://", "HTTP://"));
+    sorrel(&work, &config)
+        .args(["remote", "add", "origin", &spelled, "--repo-id", "repo_x"])
+        .assert()
+        .success();
+    let push = sorrel(&work, &config)
+        .args(["push", "origin"])
+        .output()
+        .unwrap();
+    assert!(!push.status.success(), "the recording Hub answers 401");
+    let head = requests.try_recv().expect("request to the Hub");
+    assert!(head.starts_with("get /hub-a/repo_x/refs "), "{head}");
+    assert!(
+        head.contains("authorization: bearer srl_cli_hub_a_fixture\r\n"),
+        "{head}"
+    );
+
+    // A repository id that is not exactly one safe path segment is refused
+    // before any request carries the token elsewhere on that origin.
+    for repo_id in [
+        "../hub-b/repo_x",
+        "..",
+        "repo_x/../../hub-b/repo_x",
+        "repo_x%2F..",
+        "repo_x?",
+        "repo_x#",
+        "",
+    ] {
+        sorrel(&work, &config)
+            .args(["remote", "add", "evil", &hub_a, "--repo-id", repo_id])
+            .assert()
+            .success();
+        let push = sorrel(&work, &config)
+            .args(["push", "evil"])
+            .output()
+            .unwrap();
+        assert!(!push.status.success(), "{repo_id:?}");
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        assert!(stderr.contains("repository id"), "{repo_id:?}: {stderr}");
+        assert!(
+            requests.try_recv().is_err(),
+            "{repo_id:?}: no request may be sent"
+        );
+    }
+}

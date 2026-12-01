@@ -8,7 +8,7 @@ use std::io;
 use serde_json::{json, Value};
 
 use crate::repo::Remote;
-use crate::sync::{apply_hub_authorization, hub_bearer_token_for, DEFAULT_ACTING_PRINCIPAL};
+use crate::sync::{apply_hub_authorization, hub_base_and_token, DEFAULT_ACTING_PRINCIPAL};
 
 /// Result of `POST /collaboration/lane-submit`.
 #[derive(Debug, Clone)]
@@ -20,12 +20,16 @@ pub struct LaneSubmitResult {
 
 /// Ensure a Hub project exists for this workspace (create if missing).
 pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> io::Result<String> {
-    let base = hub_base_url.trim_end_matches('/');
+    let (base, token) = hub_base_and_token(hub_base_url)?;
     let agent = ureq::Agent::new();
-    let token = hub_bearer_token_for(hub_base_url)?;
 
     // Prefer an existing project with the same name in the org.
-    let list_url = format!("{base}/projects?organizationId={organization_id}");
+    let list_url = format!(
+        "{base}/projects?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("organizationId", organization_id)
+            .finish()
+    );
     let listed: Value = apply_hub_authorization(agent.get(&list_url), token.as_deref())
         .call()
         .map_err(http_error)?
@@ -91,8 +95,7 @@ pub fn lane_submit_with_target_snapshot(
     target_lane: &str,
     target_snapshot: Option<&str>,
 ) -> io::Result<LaneSubmitResult> {
-    let base = remote.url.trim_end_matches('/');
-    let token = hub_bearer_token_for(&remote.url)?;
+    let (base, token) = hub_base_and_token(&remote.url)?;
     let body = json!({
         "projectId": project_id,
         "syncRepoId": remote.repo_id,

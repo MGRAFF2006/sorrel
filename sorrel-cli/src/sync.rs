@@ -69,31 +69,42 @@ impl SyncClient {
     ///
     /// Returns an error when stored credentials exist but cannot be used safely.
     pub fn new(remote: &Remote) -> io::Result<Self> {
-        let token = hub_bearer_token_for(&remote.url)?;
-        Ok(Self::with_auth(
-            remote,
-            DEFAULT_ACTING_PRINCIPAL,
-            token.as_deref(),
-        ))
+        let (_, token) = hub_base_and_token(&remote.url)?;
+        Self::with_auth(remote, DEFAULT_ACTING_PRINCIPAL, token.as_deref())
     }
 
     /// Builds a client with a custom acting-principal JSON header value.
-    #[must_use]
-    pub fn with_principal(remote: &Remote, principal_header: &str) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid remote URL or repository id.
+    pub fn with_principal(remote: &Remote, principal_header: &str) -> io::Result<Self> {
         Self::with_auth(remote, principal_header, None)
     }
 
     /// Builds a client with explicit development principal and bearer token.
-    #[must_use]
-    pub fn with_auth(remote: &Remote, principal_header: &str, bearer_token: Option<&str>) -> Self {
-        let base_url = remote.url.trim_end_matches('/').to_owned();
-        Self {
+    ///
+    /// Requests go to `<canonical Hub URL>/<repository id>/…`: the same
+    /// normalized URL used to look up stored credentials, and a repository id
+    /// that is exactly one path segment, so a token never leaves its Hub path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid remote URL or repository id.
+    pub fn with_auth(
+        remote: &Remote,
+        principal_header: &str,
+        bearer_token: Option<&str>,
+    ) -> io::Result<Self> {
+        let base_url = canonical_hub_base(&remote.url)?;
+        validate_repo_id(&remote.repo_id)?;
+        Ok(Self {
             base_url,
             repo_id: remote.repo_id.clone(),
             agent: ureq::Agent::new(),
             principal_header: principal_header.to_owned(),
             bearer_token: bearer_token.map(str::to_owned),
-        }
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -205,17 +216,47 @@ impl SyncClient {
     }
 }
 
-/// Bearer token for a Hub URL: `SORREL_HUB_TOKEN` overrides; otherwise the
-/// credential stored by `sorrel login` for exactly this normalized Hub URL.
-/// A stored token is never sent to any other URL.
-pub(crate) fn hub_bearer_token_for(hub_url: &str) -> io::Result<Option<String>> {
+/// Canonical Hub base URL for a remote: the normalized URL that stored
+/// credentials are keyed by. Every Hub request is built from it.
+pub(crate) fn canonical_hub_base(remote_url: &str) -> io::Result<String> {
+    crate::credentials::normalize_hub_url(remote_url)
+        .map_err(|error| io::Error::new(error.kind(), format!("remote URL is not usable: {error}")))
+}
+
+/// Canonical Hub base URL and bearer token for a remote URL. The token is
+/// `SORREL_HUB_TOKEN` when set; otherwise the credential `sorrel login` stored
+/// for exactly this canonical URL. Build requests only from the returned base.
+pub(crate) fn hub_base_and_token(remote_url: &str) -> io::Result<(String, Option<String>)> {
+    let base = canonical_hub_base(remote_url)?;
     if let Some(token) = std::env::var(HUB_TOKEN_ENV)
         .ok()
         .and_then(|token| normalize_hub_token(&token).map(str::to_owned))
     {
-        return Ok(Some(token));
+        return Ok((base, Some(token)));
     }
-    Ok(crate::credentials::lookup(hub_url)?.map(|credential| credential.token))
+    let token = crate::credentials::lookup(&base)?.map(|credential| credential.token);
+    Ok((base, token))
+}
+
+/// Require a repository id that is exactly one safe URL path segment, so it
+/// cannot move a request (and its bearer token) to another Hub path.
+fn validate_repo_id(repo_id: &str) -> io::Result<()> {
+    let safe = !repo_id.is_empty()
+        && repo_id != "."
+        && repo_id != ".."
+        && repo_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'));
+    if safe {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "remote repository id {repo_id:?} is not valid; use letters, digits, `_`, `.`, `:` and `-` only (for example repo_abc123)"
+            ),
+        ))
+    }
 }
 
 pub(crate) fn apply_hub_authorization(
@@ -249,7 +290,7 @@ pub fn push(
     principal_header: Option<&str>,
 ) -> io::Result<PushResult> {
     let client = match principal_header {
-        Some(header) => SyncClient::with_principal(remote, header),
+        Some(header) => SyncClient::with_principal(remote, header)?,
         None => SyncClient::new(remote)?,
     };
 
@@ -340,7 +381,7 @@ pub fn fetch(
     principal_header: Option<&str>,
 ) -> io::Result<PullResult> {
     let client = match principal_header {
-        Some(header) => SyncClient::with_principal(remote, header),
+        Some(header) => SyncClient::with_principal(remote, header)?,
         None => SyncClient::new(remote)?,
     };
 
@@ -812,7 +853,8 @@ mod tests {
             &remote,
             DEFAULT_ACTING_PRINCIPAL,
             Some("synthetic-test-token"),
-        );
+        )
+        .unwrap();
         let id = ObjectId::for_bytes(b"fixture");
         client.upload_objects(&[(&id, b"fixture")]).unwrap();
         client.advance_ref("HEAD", &id, false).unwrap();
@@ -853,7 +895,8 @@ mod tests {
             url: format!("http://{address}"),
             repo_id: "repo_auth_test".to_owned(),
         };
-        let client = SyncClient::with_auth(&remote, DEFAULT_ACTING_PRINCIPAL, Some("test-token"));
+        let client =
+            SyncClient::with_auth(&remote, DEFAULT_ACTING_PRINCIPAL, Some("test-token")).unwrap();
         let refs = client.list_refs().expect("authenticated request succeeds");
         assert_eq!(refs["refs"], json!([]));
         server.join().expect("test server joins");
