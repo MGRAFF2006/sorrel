@@ -357,7 +357,7 @@ the UI distinguishes local sign-out from incomplete identity-provider sign-out.
 
 Invited users sign the CLI in themselves: `sorrel login https://<hub>/api` prints
 a code and an activation link; approving it in the signed-in browser stores a
-30-day, revocable Hub token for that Hub only (see
+revocable Hub token (30 days by default) for that Hub only (see
 [`sorrel-cli/SYNC.md`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/SYNC.md#sign-in-to-a-hosted-hub)). Signing
 in grants no access by itself; Core grants still decide. Users review and
 revoke their CLI tokens on their Hub profile. `SORREL_HUB_TOKEN` still overrides

@@ -116,8 +116,8 @@ Important remaining product gaps:
   pagination, safe format migrations, and general disaster-recovery validation
   are pending. Core grants remain authoritative after login.
 - Managed CLI login: `sorrel login <hub-url>` uses a device flow approved in the
-  signed-in browser and stores a Hub-issued, 30-day, revocable `srl_cli_` token
-  (hashed on the Hub, `0600` file locally) for that Hub only. CLI tokens cannot
+  signed-in browser and stores a Hub-issued, revocable `srl_cli_` token (30 days
+  by default; hashed on the Hub; a `0600` file locally on Unix) for that Hub only. CLI tokens cannot
   perform policy administration or proposal approval/integration. Covered by a
   local root E2E with a stubbed browser session; a real invited user's WorkOS
   sign-in and push/pull on the hosted pilot are not yet verified.
