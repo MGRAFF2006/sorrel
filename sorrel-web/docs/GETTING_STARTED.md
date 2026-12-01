@@ -495,8 +495,10 @@ sorrel pull origin   # downloads objects and restores the working tree
 ```
 
 For a Hub with browser sign-in, run `sorrel login <hub-url>` first;
-`sorrel auth status` shows where you are signed in and `sorrel logout` revokes
-the token.
+`sorrel auth status` shows where you are signed in, and `sorrel logout` removes
+the stored token and asks the Hub to revoke it. If the Hub is unreachable,
+logout still removes the local copy and reports `revoked: false`; revoke the
+token from your Hub profile page in that case.
 
 The alpha Hub verifies OIDC bearer tokens but has no browser sign-in or sealed
 sessions. Do not expose it to an untrusted network. See [`SECURITY.md`](https://github.com/MGRAFF2006/sorrel/blob/main/SECURITY.md).

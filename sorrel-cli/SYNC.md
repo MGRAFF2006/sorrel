@@ -41,8 +41,8 @@ hosted web UI that is its `/api` URL.
   `SORREL_CONFIG_DIR` replaces `<config dir>/sorrel`). The file is written
   atomically, and concurrent logins and logouts never overwrite each other's
   changes. On Unix the directory is `0700` and the file `0600`, and the CLI
-  refuses a credentials file that group or others can access; run `chmod 600`
-  on it or sign in again. On Windows the file inherits its directory's
+  refuses a credentials file that group or others can access (`login` included):
+  run `chmod 600` on it, or delete it and sign in again. On Windows the file inherits its directory's
   permissions.
 - A token is looked up by the normalized Hub URL (lower-case scheme and host,
   no default port or trailing slash) and is only sent to that Hub. `push`,
@@ -56,8 +56,10 @@ hosted web UI that is its `/api` URL.
   and `auth status` still report the missing directory.
 - `sorrel login` refuses plain `http://` Hubs except on loopback.
 - `sorrel auth status` shows each Hub, principal, label and expiry (never the
-  token). `sorrel logout [<hub-url>]` revokes the token on the Hub and removes
-  it locally; without a URL it signs out of the only stored Hub. All three
+  token). `sorrel logout [<hub-url>]` removes the token locally and asks the
+  Hub to revoke it; without a URL it signs out of the only stored Hub. If the
+  Hub cannot be reached, logout still succeeds locally and reports
+  `revoked: false`; revoke the token from your Hub profile page then. All three
   commands accept `--json`.
 - Signing in never grants access: Core grants on the Hub still decide what the
   token may do, and CLI tokens cannot administer policies or approve and
