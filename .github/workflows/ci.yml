@@ -72,8 +72,10 @@ jobs:
         id: restic
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         # The Boat runner image carries third-party apt sources whose Release
-        # "Label" can change (for example a PPA marked deprecated). Accept only
-        # a Label change; origin, suite and codename changes still fail.
+        # "Label" can change (for example a PPA marked deprecated). This adds an
+        # exception for Label changes only; other release-info fields keep APT's
+        # defaults (Origin and Codename changes still fail). Signatures and
+        # package hashes are still verified.
         run: |
           sudo apt-get -o Acquire::AllowReleaseInfoChange::Label=true update
           sudo apt-get install --yes --no-install-recommends restic
