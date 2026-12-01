@@ -1355,6 +1355,50 @@ fn merge_abort_ignores_current_lane_only_changes_for_records_without_tentative_s
     assert!(!state_path.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn merge_abort_reports_an_incoming_mode_change_for_records_without_tentative_snapshot() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    command_json(root, &["init", "--json"]);
+    std::fs::write(root.join("a.txt"), b"base\n").unwrap();
+    std::fs::write(root.join("run.sh"), b"echo run\n").unwrap();
+    std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    command_json(root, &["change", "create", "-m", "base", "--json"]);
+    let lane = command_json(root, &["lane", "create", "--name", "feature", "--json"]);
+    let lane_id = lane["object"]["id"].as_str().unwrap().to_owned();
+    std::fs::remove_file(root.join("run.sh")).unwrap();
+    command_json(root, &["change", "create", "-m", "ours deletes", "--json"]);
+    command_json(root, &["lane", "switch", &lane_id, "--json"]);
+    // The incoming lane changes only the executable bit, not the bytes.
+    std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    command_json(root, &["change", "create", "-m", "theirs chmod", "--json"]);
+    command_json(root, &["lane", "switch", "lane_main", "--json"]);
+    let merge = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["merge", &lane_id, "--json"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "run.sh must conflict");
+    assert!(root.join("run.sh").is_file());
+    let state_path = root.join(".sorrel/MERGE_STATE");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    state
+        .as_object_mut()
+        .unwrap()
+        .remove("workingSnapshot")
+        .unwrap();
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let aborted = command_json(root, &["merge", "--abort", "--json"]);
+
+    assert_eq!(aborted["leftInPlace"], json!(["run.sh"]));
+    assert!(root.join("run.sh").is_file());
+    assert!(!state_path.exists());
+}
+
 #[test]
 fn merge_abort_keeps_and_reports_incoming_paths_for_records_without_tentative_snapshot() {
     let dir = TempDir::new().unwrap();

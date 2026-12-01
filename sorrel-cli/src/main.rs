@@ -3002,14 +3002,25 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
             ambiguous.join(", ")
         )));
     }
-    let left_in_place = theirs_files
-        .iter()
-        .filter(|(path, bytes)| {
-            !head_files.contains_key(*path)
-                && base_files.get(*path) != Some(*bytes)
+    // Use the snapshot diff so mode-only changes (for example `chmod +x`)
+    // count as incoming changes too.
+    let incoming_changes = to_io(snapshot_diff(store, &base, &theirs))?;
+    let left_in_place = incoming_changes
+        .changes
+        .into_iter()
+        .filter(|change| {
+            matches!(
+                change.kind,
+                PathChangeKind::Added | PathChangeKind::Modified
+            )
+        })
+        .map(|change| change.path)
+        .filter(|path| {
+            theirs_files.contains_key(path)
+                && !head_files.contains_key(path)
                 && fs::symlink_metadata(path).is_ok()
         })
-        .map(|(path, _)| path.to_string_lossy().into_owned())
+        .map(|path| path.to_string_lossy().into_owned())
         .collect();
     Ok(AbortPlan::Restore {
         from: *head_snapshot,
