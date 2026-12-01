@@ -27,6 +27,7 @@ build of `main`.
 | Hub server images and release Compose file | ✓ (first release with them) | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
 | Selected-path recording (`change create --path`) | — | ✓ |
+| Lane selection by unique name (`lane switch`, `merge`); `lane create` requires `--name` | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
