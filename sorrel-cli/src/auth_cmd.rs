@@ -48,9 +48,11 @@ pub enum AuthCommand {
     Status,
 }
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
+        .timeout(REQUEST_TIMEOUT)
         .redirects(0)
         .build()
 }
@@ -128,8 +130,10 @@ pub fn login(args: LoginArgs) -> io::Result<CommandOutput> {
             "refusing to sign in to {hub} over plain HTTP; use https:// (http is allowed only for loopback Hubs)"
         )));
     }
-    // Fail before contacting the Hub if stored credentials are unusable.
-    let mut stored = credentials::load()?;
+    // Fail before contacting the Hub if stored credentials are unusable. The
+    // file is re-read when the token is saved, since other logins or logouts
+    // may change it while this one waits for approval.
+    credentials::load()?;
     let agent = agent();
 
     let (status, capabilities) = send(agent.get(&format!("{hub}/capabilities")), None)?;
@@ -185,17 +189,26 @@ pub fn login(args: LoginArgs) -> io::Result<CommandOutput> {
     drop(stderr);
 
     let deadline = Instant::now() + Duration::from_secs(expires_in);
+    let expired = || io::Error::other("the login code expired; run sorrel login again");
     let token = loop {
-        thread::sleep(Duration::from_secs(interval));
-        if Instant::now() >= deadline {
-            return Err(io::Error::other(
-                "the login code expired; run sorrel login again",
-            ));
+        // Never wait or poll past the advertised expiry, even after slow_down.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(Duration::from_secs(interval).min(remaining));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(expired());
         }
-        let (status, body) = send(
-            agent.post(&format!("{hub}/auth/cli/token")),
+        let request = agent
+            .post(&format!("{hub}/auth/cli/token"))
+            .timeout(remaining.min(REQUEST_TIMEOUT));
+        let (status, body) = match send(
+            request,
             Some(&json!({ "grant_type": DEVICE_GRANT_TYPE, "device_code": device_code })),
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(_) if Instant::now() >= deadline => return Err(expired()),
+            Err(error) => return Err(error),
+        };
         if status == 200 {
             break body;
         }
@@ -232,8 +245,7 @@ pub fn login(args: LoginArgs) -> io::Result<CommandOutput> {
         expires_at: require_str(&token, "expires_at")?.to_owned(),
     };
     let json = credential.public_json(&hub);
-    let previous = stored.hubs.insert(hub.clone(), credential);
-    credentials::save(&stored)?;
+    let previous = credentials::update(|stored| Ok(stored.hubs.insert(hub.clone(), credential)))?;
     if let Some(previous) = previous {
         // Best effort: retire the token this login replaced.
         let _ = revoke_on_hub(&hub, &previous.token);
@@ -273,7 +285,7 @@ fn revoke_on_hub(hub: &str, token: &str) -> io::Result<bool> {
 
 /// `sorrel logout [<hub-url>]`.
 pub fn logout(args: LogoutArgs) -> io::Result<CommandOutput> {
-    let mut stored = credentials::load()?;
+    let stored = credentials::load()?;
     let hub = match args.hub_url {
         Some(url) => credentials::normalize_hub_url(&url)?,
         None => match stored.hubs.len() {
@@ -287,7 +299,7 @@ pub fn logout(args: LogoutArgs) -> io::Result<CommandOutput> {
             }
         },
     };
-    let Some(credential) = stored.hubs.remove(&hub) else {
+    let Some(credential) = stored.hubs.get(&hub).cloned() else {
         return Err(io::Error::other(format!("not signed in to {hub}")));
     };
     let revoked = match revoke_on_hub(&hub, &credential.token) {
@@ -297,9 +309,25 @@ pub fn logout(args: LogoutArgs) -> io::Result<CommandOutput> {
             false
         }
     };
-    // Remove locally even if the Hub was unreachable: the user asked to sign out.
-    credentials::save(&stored)?;
-    let human = if revoked {
+    // Remove locally even if the Hub was unreachable: the user asked to sign
+    // out. Re-read the file, since other logins may have saved meanwhile, and
+    // keep a newer token that a concurrent login stored for this Hub.
+    let removed = credentials::update(|stored| {
+        let unchanged = stored
+            .hubs
+            .get(&hub)
+            .is_some_and(|current| current.token == credential.token);
+        if unchanged {
+            stored.hubs.remove(&hub);
+        }
+        Ok(unchanged)
+    })?;
+    let human = if !removed {
+        format!(
+            "Another login or logout changed the credential for {hub} meanwhile; kept the current one. The token this logout found was {}revoked.",
+            if revoked { "" } else { "not confirmed " }
+        )
+    } else if revoked {
         format!("Signed out of {hub}; the token was revoked.")
     } else {
         format!(
@@ -308,7 +336,7 @@ pub fn logout(args: LogoutArgs) -> io::Result<CommandOutput> {
         )
     };
     Ok(CommandOutput {
-        json: json!({ "hub": hub, "removed": true, "revoked": revoked, "tokenId": credential.token_id }),
+        json: json!({ "hub": hub, "removed": removed, "revoked": revoked, "tokenId": credential.token_id }),
         human,
     })
 }

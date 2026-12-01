@@ -30,16 +30,20 @@ $SORREL login https://hub.example/api            # add --open to launch the brow
 
 The CLI prints a short code and an activation link. Open the link in a browser,
 sign in with your usual Hub account, check that the code matches and approve it.
-The CLI then stores a Hub-issued token (`srl_cli_…`) that expires after 30 days
-and can be revoked at any time. Use the same URL you use for remotes; for the
+The CLI then stores a Hub-issued token (`srl_cli_…`) that can be revoked at any
+time. It expires after 30 days by default; Hub operators can configure a
+different lifetime. Use the same URL you use for remotes; for the
 hosted web UI that is its `/api` URL.
 
 - `--label <text>` names the token in the Hub UI (default `Sorrel CLI on <host>`).
 - Tokens go to `<config dir>/sorrel/credentials.json` (`~/.config` on Linux,
   `~/Library/Application Support` on macOS, `%APPDATA%` on Windows;
-  `SORREL_CONFIG_DIR` replaces `<config dir>/sorrel`). The directory is `0700`
-  and the file `0600`, written atomically. On Unix the CLI refuses a credentials
-  file that group or others can access; run `chmod 600` on it or sign in again.
+  `SORREL_CONFIG_DIR` replaces `<config dir>/sorrel`). The file is written
+  atomically, and concurrent logins and logouts never overwrite each other's
+  changes. On Unix the directory is `0700` and the file `0600`, and the CLI
+  refuses a credentials file that group or others can access; run `chmod 600`
+  on it or sign in again. On Windows the file inherits its directory's
+  permissions.
 - A token is looked up by the normalized Hub URL (lower-case scheme and host,
   no default port or trailing slash) and is only sent to that Hub. `push`,
   `pull`, `lane submit` and its project lookup use it automatically.

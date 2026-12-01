@@ -88,8 +88,28 @@ fn json_of(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("json stdout")
 }
 
-/// Run `sorrel login`, approving the printed code in the stubbed browser.
-fn login(hub: &LoginHub, cwd: &Path, config: &Path) -> (Value, String) {
+/// A `sorrel login` process that printed its code and waits for approval.
+struct PendingLogin {
+    child: Child,
+    stderr: BufReader<std::process::ChildStderr>,
+    transcript: String,
+    code: String,
+}
+
+impl PendingLogin {
+    /// Wait for the login to finish after its code was approved.
+    fn finish(mut self) -> (Value, String) {
+        let mut rest = String::new();
+        self.stderr.read_to_string(&mut rest).unwrap();
+        self.transcript.push_str(&rest);
+        let output = self.child.wait_with_output().unwrap();
+        assert!(output.status.success(), "login failed: {}", self.transcript);
+        (json_of(&output), self.transcript)
+    }
+}
+
+/// Start `sorrel login` and wait until it prints the approval code.
+fn start_login(hub: &LoginHub, cwd: &Path, config: &Path) -> PendingLogin {
     let mut child = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
         .args(["login", &hub.url, "--label", "rust test", "--json"])
         .current_dir(cwd)
@@ -114,13 +134,57 @@ fn login(hub: &LoginHub, cwd: &Path, config: &Path) -> (Value, String) {
             break code.to_owned();
         }
     };
-    hub.approve(&code);
-    let mut rest = String::new();
-    stderr.read_to_string(&mut rest).unwrap();
-    transcript.push_str(&rest);
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "login failed: {transcript}");
-    (json_of(&output), transcript)
+    PendingLogin {
+        child,
+        stderr,
+        transcript,
+        code,
+    }
+}
+
+/// Run `sorrel login`, approving the printed code in the stubbed browser.
+fn login(hub: &LoginHub, cwd: &Path, config: &Path) -> (Value, String) {
+    let pending = start_login(hub, cwd, config);
+    hub.approve(&pending.code);
+    pending.finish()
+}
+
+fn stored_hubs(config: &Path) -> Vec<String> {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(config.join("credentials.json")).unwrap()).unwrap();
+    file["hubs"].as_object().unwrap().keys().cloned().collect()
+}
+
+/// Write a credentials file the way `sorrel login` would have.
+fn seed_credentials(config: &Path, hubs: &[(&str, &str)]) {
+    std::fs::create_dir_all(config).unwrap();
+    let hubs: serde_json::Map<String, Value> = hubs
+        .iter()
+        .map(|(hub, token)| {
+            (
+                (*hub).to_owned(),
+                serde_json::json!({
+                    "token": token,
+                    "tokenId": format!("id_{token}"),
+                    "principal": {"type": "user", "id": "u"},
+                    "label": "fixture",
+                    "expiresAt": "2099-01-01T00:00:00.000Z",
+                }),
+            )
+        })
+        .collect();
+    let path = config.join("credentials.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({ "version": 1, "hubs": hubs })).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 fn stored_token(config: &Path, hub: &str) -> String {
@@ -317,4 +381,120 @@ fn login_refuses_plain_http_hubs_and_hubs_without_device_login() {
     assert!(!unsupported.status.success());
     assert!(String::from_utf8_lossy(&unsupported.stderr).contains("does not offer CLI login"));
     assert!(!config.join("credentials.json").exists());
+}
+
+#[test]
+fn concurrent_logins_keep_each_others_credentials() {
+    let hub_a = LoginHub::start();
+    let hub_b = LoginHub::start();
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+
+    // Both logins read the (empty) credentials file before either is approved.
+    let login_a = start_login(&hub_a, temp.path(), &config);
+    let login_b = start_login(&hub_b, temp.path(), &config);
+    hub_a.approve(&login_a.code);
+    login_a.finish();
+    assert_eq!(stored_hubs(&config), vec![hub_a.url.clone()]);
+    hub_b.approve(&login_b.code);
+    login_b.finish();
+
+    let mut expected = vec![hub_a.url, hub_b.url];
+    expected.sort();
+    assert_eq!(
+        stored_hubs(&config),
+        expected,
+        "the second login must not drop the first one's credential"
+    );
+}
+
+#[test]
+fn login_does_not_restore_a_credential_logged_out_while_it_waited() {
+    let hub_a = LoginHub::start();
+    let hub_b = LoginHub::start();
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    login(&hub_a, temp.path(), &config);
+
+    let login_b = start_login(&hub_b, temp.path(), &config);
+    let logout = sorrel(temp.path(), &config)
+        .args(["logout", &hub_a.url, "--json"])
+        .output()
+        .unwrap();
+    assert!(logout.status.success());
+    assert_eq!(json_of(&logout)["revoked"], true);
+    hub_b.approve(&login_b.code);
+    login_b.finish();
+
+    assert_eq!(
+        stored_hubs(&config),
+        vec![hub_b.url],
+        "a login must not write back the credential logout removed"
+    );
+}
+
+#[test]
+fn logout_keeps_a_credential_saved_while_it_revoked() {
+    // A Hub that holds the revoke request until the test lets it answer.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_a = format!("http://{}", listener.local_addr().unwrap());
+    let (received_tx, received) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+            head.push(byte[0]);
+        }
+        received_tx
+            .send(String::from_utf8_lossy(&head).to_lowercase())
+            .unwrap();
+        release_rx.recv().unwrap();
+        let body = br#"{"data":{"revoked":true}}"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(body);
+    });
+
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    seed_credentials(&config, &[(&hub_a, "srl_cli_a")]);
+    let logout = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .args(["logout", &hub_a, "--json"])
+        .current_dir(temp.path())
+        .env("SORREL_CONFIG_DIR", &config)
+        .env_remove("SORREL_HUB_TOKEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let head = received
+        .recv_timeout(Duration::from_secs(15))
+        .expect("revoke request");
+    assert!(
+        head.starts_with("delete /auth/cli/tokens/current "),
+        "{head}"
+    );
+
+    // Another login stores a credential while logout waits for the Hub.
+    let hub_b = "https://hub-b.example";
+    seed_credentials(&config, &[(&hub_a, "srl_cli_a"), (hub_b, "srl_cli_b")]);
+    release.send(()).unwrap();
+    let output = logout.wait_with_output().unwrap();
+    server.join().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(json_of(&output)["revoked"], true);
+    assert_eq!(
+        stored_hubs(&config),
+        vec![hub_b.to_owned()],
+        "logout removes only its own Hub's credential"
+    );
 }

@@ -2,9 +2,14 @@
 //!
 //! Credentials live in `<config dir>/sorrel/credentials.json`, keyed by the
 //! normalized Hub URL so a token is only ever sent to the Hub that issued it.
-//! The directory is created `0700` and the file is written `0600` through an
-//! atomic temp-file rename. On Unix, a credentials file readable by group or
-//! others is refused rather than used.
+//! On Unix the directory is created `0700` and the file is written `0600`;
+//! every write is an atomic temp-file rename. On Unix, a credentials file
+//! readable by group or others is refused rather than used.
+//!
+//! Login and logout change the file with [`update`], which re-reads and
+//! rewrites it under an exclusive lock on a sibling `credentials.json.lock`, so
+//! concurrent commands never write back a stale copy. The lock is held only for
+//! that short read-modify-write, never while waiting for the Hub.
 //!
 //! `SORREL_CONFIG_DIR` replaces `<config dir>/sorrel` (useful for tests and
 //! isolated agents). `SORREL_HUB_TOKEN` still overrides stored credentials.
@@ -20,6 +25,7 @@ use serde_json::Value;
 /// Environment variable that replaces `<config dir>/sorrel`.
 pub const CONFIG_DIR_ENV: &str = "SORREL_CONFIG_DIR";
 const CREDENTIALS_FILE: &str = "credentials.json";
+const LOCK_FILE: &str = "credentials.json.lock";
 const FILE_VERSION: u32 = 1;
 
 /// One Hub's stored CLI credential. `token` is the only secret field.
@@ -64,12 +70,13 @@ pub struct CredentialFile {
 ///
 /// Lower-cases scheme and host, drops default ports and trailing slashes, and
 /// rejects credentials, queries and fragments. Two remotes share a credential
-/// only when their normalized URLs are identical.
+/// only when their normalized URLs are identical. Errors never repeat the
+/// input, which may contain a password.
 pub fn normalize_hub_url(raw: &str) -> io::Result<String> {
     let invalid = |reason: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid Hub URL {raw:?}: {reason}"),
+            format!("invalid Hub URL: {reason}"),
         )
     };
     let url = url::Url::parse(raw.trim()).map_err(|error| invalid(&error.to_string()))?;
@@ -216,12 +223,36 @@ fn load_from(path: &Path) -> io::Result<CredentialFile> {
     Ok(file)
 }
 
-/// Atomically replace the credentials file (0700 directory, 0600 file).
-pub fn save(file: &CredentialFile) -> io::Result<()> {
-    save_to(&credentials_path()?, file)
+/// Re-read the credentials file, apply `change` and save the result, all
+/// under an exclusive lock shared by every `update`. Keep `change` short: other
+/// logins and logouts wait for it.
+pub fn update<T>(change: impl FnOnce(&mut CredentialFile) -> io::Result<T>) -> io::Result<T> {
+    update_at(&credentials_path()?, change)
 }
 
-fn save_to(path: &Path, file: &CredentialFile) -> io::Result<()> {
+fn update_at<T>(
+    path: &Path,
+    change: impl FnOnce(&mut CredentialFile) -> io::Result<T>,
+) -> io::Result<T> {
+    let dir = private_parent_dir(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options.open(dir.join(LOCK_FILE))?;
+    // Released when `lock` is dropped, including on error.
+    lock.lock()?;
+    let mut file = load_from(path)?;
+    let result = change(&mut file)?;
+    save_to(path, &file)?;
+    Ok(result)
+}
+
+/// Create the credentials directory if needed and make it private (Unix 0700).
+fn private_parent_dir(path: &Path) -> io::Result<&Path> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("credentials path has no parent directory"))?;
@@ -231,6 +262,12 @@ fn save_to(path: &Path, file: &CredentialFile) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
+    Ok(dir)
+}
+
+/// Atomically replace the credentials file (Unix: 0700 directory, 0600 file).
+fn save_to(path: &Path, file: &CredentialFile) -> io::Result<()> {
+    let dir = private_parent_dir(path)?;
     let mut payload = serde_json::to_vec_pretty(&CredentialFile {
         version: FILE_VERSION,
         hubs: file.hubs.clone(),
@@ -310,6 +347,60 @@ mod tests {
         ] {
             assert_eq!(is_secure_hub_url(url), secure, "{url}");
         }
+    }
+
+    #[test]
+    fn invalid_url_errors_do_not_repeat_the_input() {
+        let error = normalize_hub_url("https://alice:hunter2@hub.example.com").unwrap_err();
+        assert!(!error.to_string().contains("hunter2"), "{error}");
+        assert!(error.to_string().contains("credentials in the URL"));
+    }
+
+    fn credential(token: &str) -> StoredCredential {
+        StoredCredential {
+            token: token.to_owned(),
+            token_id: format!("id_{token}"),
+            principal: serde_json::json!({"type": "user", "id": "u"}),
+            label: "laptop".to_owned(),
+            expires_at: "2099-01-01T00:00:00.000Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn concurrent_updates_each_see_the_others_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("sorrel").join(CREDENTIALS_FILE);
+        update_at(&path, |file| {
+            file.hubs
+                .insert("https://a.example".to_owned(), credential("a"));
+            Ok(())
+        })
+        .unwrap();
+
+        // Many logins and logouts at once: each must land, none may resurrect
+        // or drop another's entry.
+        let threads: Vec<_> = (0..16)
+            .map(|index| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    update_at(&path, |file| {
+                        // Widen the read-modify-write window an unlocked
+                        // update would lose entries in.
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        file.hubs
+                            .insert(format!("https://hub{index}.example"), credential("t"));
+                        Ok(())
+                    })
+                })
+            })
+            .collect();
+        update_at(&path, |file| Ok(file.hubs.remove("https://a.example"))).unwrap();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        let file = load_from(&path).unwrap();
+        assert_eq!(file.hubs.len(), 16);
+        assert!(!file.hubs.contains_key("https://a.example"));
     }
 
     #[cfg(unix)]
