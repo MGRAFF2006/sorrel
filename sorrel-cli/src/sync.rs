@@ -114,27 +114,26 @@ impl SyncClient {
     }
 
     fn get_json(&self, path: &str) -> io::Result<Value> {
-        let request = apply_hub_authorization(
-            self.agent.get(&self.url(path)),
-            self.bearer_token.as_deref(),
-        );
+        let url = self.url(path);
+        let request = apply_hub_authorization(self.agent.get(&url), self.bearer_token.as_deref());
         let response = request
             .call()
-            .map_err(|error| http_error(error, self.bearer_token.as_deref()))?;
+            .map_err(|error| http_error(error, &url, self.bearer_token.as_deref()))?;
         response
             .into_json()
             .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn post_json(&self, path: &str, body: &Value) -> io::Result<Value> {
+        let url = self.url(path);
         let request = self
             .agent
-            .post(&self.url(path))
+            .post(&url)
             .set("Content-Type", "application/json")
             .set("x-sorrel-acting-principal", &self.principal_header);
         let response = apply_hub_authorization(request, self.bearer_token.as_deref())
             .send_json(body)
-            .map_err(|error| http_error(error, self.bearer_token.as_deref()))?;
+            .map_err(|error| http_error(error, &url, self.bearer_token.as_deref()))?;
         response
             .into_json()
             .map_err(|error| io::Error::other(error.to_string()))
@@ -657,17 +656,17 @@ fn parse_missing_ids(value: &Value) -> io::Result<Vec<ObjectId>> {
         .collect()
 }
 
-fn http_error(error: ureq::Error, bearer_token: Option<&str>) -> io::Error {
-    if let ureq::Error::Status(401, response) = &error {
+fn http_error(error: ureq::Error, request_url: &str, bearer_token: Option<&str>) -> io::Error {
+    if let ureq::Error::Status(401, _) = &error {
         let hint = format!(
             "Hub authentication required; run `sorrel login <hub-url>` or set {HUB_TOKEN_ENV}"
         );
-        return io::Error::other(match crate::hub::display_url(response.get_url()) {
+        return io::Error::other(match crate::hub::display_url(request_url, bearer_token) {
             Some(url) => format!("{url}: {hint}"),
             None => hint,
         });
     }
-    crate::hub::http_error(error, bearer_token)
+    crate::hub::http_error(error, request_url, bearer_token)
 }
 
 fn base64_decode(encoded: &str) -> Option<Vec<u8>> {
@@ -944,21 +943,32 @@ mod tests {
         hold: std::time::Duration,
         token: Option<&str>,
     ) -> (String, std::time::Duration) {
+        list_refs_error_after(vec![response], hold, token)
+    }
+
+    /// Serves one response per connection, in order, then holds the last one.
+    fn list_refs_error_after(
+        responses: Vec<Vec<u8>>,
+        hold: std::time::Duration,
+        token: Option<&str>,
+    ) -> (String, std::time::Duration) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().expect("test server address");
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept request");
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).expect("read request");
-                if read == 0 {
-                    break;
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
                 }
-                request.extend_from_slice(&chunk[..read]);
+                stream.write_all(&response).expect("write response");
+                stream.flush().expect("flush response");
             }
-            stream.write_all(&response).expect("write response");
-            stream.flush().expect("flush response");
             thread::sleep(hold);
         });
 
@@ -1057,6 +1067,34 @@ mod tests {
         );
         assert!(message.contains("502"), "{message}");
         assert!(!message.contains("proxy-secret"), "{message}");
+    }
+
+    #[test]
+    fn sync_errors_name_the_request_url_not_a_redirect_target() {
+        // The redirect target echoes the token; only the requested URL is shown.
+        let redirect = |status: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\nLocation: /echo/secret-token-123/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        for (status, expected) in [
+            ("401 Unauthorized", "Hub authentication required"),
+            ("500 Internal Server Error", "hub HTTP 500"),
+        ] {
+            let (message, _) = list_refs_error_after(
+                vec![
+                    redirect("302 Found"),
+                    http_response(status, "text/plain", "nope"),
+                ],
+                std::time::Duration::ZERO,
+                Some("secret-token-123"),
+            );
+            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("/repo_errors/refs"), "{message}");
+            assert!(!message.contains("secret-token-123"), "{message}");
+            assert!(!message.contains("/echo/"), "{message}");
+        }
     }
 
     #[test]

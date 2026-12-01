@@ -35,7 +35,7 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
     );
     let listed: Value = apply_hub_authorization(agent.get(&list_url), token.as_deref())
         .call()
-        .map_err(|error| http_error(error, token.as_deref()))?
+        .map_err(|error| http_error(error, &list_url, token.as_deref()))?
         .into_json()
         .map_err(|error| io::Error::other(error.to_string()))?;
     if let Some(projects) = listed.get("data").and_then(Value::as_array) {
@@ -48,8 +48,9 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
         }
     }
 
+    let create_url = format!("{base}/projects");
     let request = agent
-        .post(&format!("{base}/projects"))
+        .post(&create_url)
         .set("Content-Type", "application/json");
     let created: Value = apply_hub_authorization(request, token.as_deref())
         .send_json(json!({
@@ -57,7 +58,7 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
             "name": name,
             "description": "Auto-created by sorrel lane submit",
         }))
-        .map_err(|error| http_error(error, token.as_deref()))?
+        .map_err(|error| http_error(error, &create_url, token.as_deref()))?
         .into_json()
         .map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -112,13 +113,14 @@ pub fn lane_submit_with_target_snapshot(
         "open": true,
     });
 
+    let submit_url = format!("{base}/collaboration/lane-submit");
     let request = ureq::Agent::new()
-        .post(&format!("{base}/collaboration/lane-submit"))
+        .post(&submit_url)
         .set("Content-Type", "application/json")
         .set("x-sorrel-acting-principal", DEFAULT_ACTING_PRINCIPAL);
     let response = apply_hub_authorization(request, token.as_deref())
         .send_json(&body)
-        .map_err(|error| http_error(error, token.as_deref()))?;
+        .map_err(|error| http_error(error, &submit_url, token.as_deref()))?;
 
     let status = response.status();
     let payload: Value = response
@@ -156,16 +158,24 @@ const ERROR_BODY_MAX_BYTES: u64 = 16 * 1024;
 const ERROR_BODY_DEADLINE: Duration = Duration::from_secs(2);
 /// Upper bound on the characters shown from a server-provided message.
 const ERROR_MESSAGE_MAX_CHARS: usize = 300;
+/// Upper bound on the characters shown from a request URL.
+const ERROR_URL_MAX_CHARS: usize = 512;
 
 /// Converts a Hub request failure into a single-line error naming the request
 /// URL (without credentials or query), the status, and the Hub's structured
 /// `error.message` when the body is the Hub's JSON error envelope.
 ///
+/// `request_url` is the URL the CLI requested. The response URL is not shown:
+/// after a redirect it is chosen by the server and may carry request data.
 /// Other bodies are not shown, so a proxy that echoes request headers or
 /// uploads cannot put them in terminal or CI logs. The body read is bounded in
 /// bytes and time, server text is reduced to printable characters, and
 /// `bearer_token` is redacted from anything shown.
-pub(crate) fn http_error(error: ureq::Error, bearer_token: Option<&str>) -> io::Error {
+pub(crate) fn http_error(
+    error: ureq::Error,
+    request_url: &str,
+    bearer_token: Option<&str>,
+) -> io::Error {
     match error {
         ureq::Error::Status(code, response) => {
             let mut summary = format!("hub HTTP {code}");
@@ -174,7 +184,7 @@ pub(crate) fn http_error(error: ureq::Error, bearer_token: Option<&str>) -> io::
                 summary.push(' ');
                 summary.push_str(&status_text);
             }
-            if let Some(url) = display_url(response.get_url()) {
+            if let Some(url) = display_url(request_url, bearer_token) {
                 summary = format!("{url}: {summary}");
             }
             let message = read_error_body(response)
@@ -190,14 +200,15 @@ pub(crate) fn http_error(error: ureq::Error, bearer_token: Option<&str>) -> io::
     }
 }
 
-/// A request URL safe to print: no userinfo, query, or fragment.
-pub(crate) fn display_url(raw: &str) -> Option<String> {
+/// A request URL safe to print: no userinfo, query, or fragment, the bearer
+/// token redacted, and reduced to printable characters.
+pub(crate) fn display_url(raw: &str, bearer_token: Option<&str>) -> Option<String> {
     let mut url = url::Url::parse(raw).ok()?;
     url.set_username("").ok()?;
     url.set_password(None).ok()?;
     url.set_query(None);
     url.set_fragment(None);
-    Some(url.to_string())
+    Some(printable(url.as_str(), bearer_token, ERROR_URL_MAX_CHARS))
 }
 
 /// Reads at most [`ERROR_BODY_MAX_BYTES`] of an error body, giving up after
@@ -269,11 +280,16 @@ mod tests {
     fn error_urls_omit_credentials_query_and_fragment() {
         assert_eq!(
             display_url(
-                "https://user:secret@hub.example:8443/collaboration/lane-submit?token=abc#x"
+                "https://user:secret@hub.example:8443/collaboration/lane-submit?token=abc#x",
+                None,
             )
             .as_deref(),
             Some("https://hub.example:8443/collaboration/lane-submit")
         );
-        assert_eq!(display_url("not a url"), None);
+        assert_eq!(
+            display_url("https://hub.example/tok-123/refs", Some("tok-123")).as_deref(),
+            Some("https://hub.example/[redacted]/refs")
+        );
+        assert_eq!(display_url("not a url", None), None);
     }
 }
