@@ -2,7 +2,7 @@
 
 # Sorrel status
 
-Last updated: 2026-10-15
+Last updated: 2026-12-01
 
 What works today, what does not, and where to look next. For how to run the
 stack, see [GETTING_STARTED.md](GETTING_STARTED.md). The forward plan is
@@ -10,115 +10,103 @@ stack, see [GETTING_STARTED.md](GETTING_STARTED.md). The forward plan is
 
 ## Snapshot
 
-### Current source versus the published alpha
+### Release versus source
 
-The current source adds WorkOS browser sign-in, SDK-sealed cookies, refresh,
-logout, authenticated UI gating, and an invite-only HTTPS deployment/provisioning
-path. It also protects first Git import and Hub pull from overwriting unfinished
-work, rejects non-fast-forward pulls, and checks restore paths and objects before
-deletions. **These changes are not in the published alpha artifacts.** The
-invite-only staging deployment is running; end-to-end live sessions remain
-unverified. This is not a general production-readiness claim.
+The latest release is
+[`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
+(2026-09-01), a developer preview. Everything merged since then needs a source
+build of `main`.
 
-The source-built CLI now includes a durable operation log, named checkpoints of
-recorded snapshots, and guarded undo of local active-HEAD transitions. Checkpoint
-creation, restore and undo refuse dirty working trees and pending merges. Restore
-uses the current lane; undo appends history and preserves unrelated lane heads.
-These commands do not save unfinished work, ignored/untracked files or secrets,
-and are not in the published alpha. See
+| Capability | `v0.1.0-alpha.2` | `main` |
+| --- | :---: | :---: |
+| Local history, lanes, stacks, three-way merge | ✓ | ✓ |
+| Git import, export, colocated sync | ✓ | ✓ first import (without `--force`), Hub pull and restore protect unfinished work |
+| CLI ↔ Hub push/pull, `lane submit` review proposals | ✓ | ✓ |
+| Hub web UI | ✓ | ✓ recorded before/after review comparison, file browsing |
+| Secret references, local workflows, redacted run logs | ✓ | ✓ |
+| Hub server images and release Compose file | ✓ (first release with them) | ✓ |
+| Operation log, checkpoints, guarded undo | — | ✓ |
+| Selected-path recording (`change create --path`) | — | ✓ |
+| Opt-in fixed-lane isolated working directories | — | ✓ |
+| Advisory agent path claims with leases | — | ✓ |
+| Hub integration gated by non-author approval and trusted tests | — | ✓ |
+| WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
+
+On 2026-12-01 the published Linux x64 installer, the local lane/merge loop, Git
+import, and push plus `lane submit` against the release Compose stack were
+re-run successfully. Other platforms were not re-tested.
+
+### What `main` adds
+
+**Recovery.** A durable operation log records every HEAD and lane-pointer
+transition. Named checkpoints point at recorded snapshots; `checkpoint restore`
+and `undo` refuse dirty working trees and pending merges, append history and
+leave unrelated lanes alone. They do not save unfinished work, ignored or
+untracked files, or secrets. See
 [the CLI recovery guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#local-operations-checkpoints-and-undo).
 
-The source-built CLI also adds repeatable literal `change create --path` selectors
-for exact files and directory subtrees. Selected additions, modifications,
-deletions and modes overlay HEAD without changing working files; unrelated edits
-remain dirty and can be recorded later. Existing ignore/provider protections and
-operation history still apply. This is absent from published alpha artifacts;
-hunk staging remains future work. See
-[selective recording](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#workspace-file-selection).
+**Selective recording.** Repeatable `change create --path` selectors record
+exact files and directory subtrees; unrelated edits stay dirty. Hunk staging is
+future work. See [selective recording](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#workspace-file-selection).
 
-The source-built CLI adds opt-in fixed-lane isolated directories through
-`workspace enable`, explicit `workspace enable --apply`, `workspace add` and
-`workspace list`. Preflight and a durable original-metadata backup precede the
-local format gate; older CLIs refuse enabled repositories. Native checkouts share
-objects, authoritative lane heads, policy registries and one command lock while
-keeping HEAD, merges, caches, operations and checkpoints local. Linked Git
-commands, moves/removal, ownership transfer and SDK linkage are unsupported.
-This is absent from published alpha binaries and is not a security sandbox or
-working-file rollback. See [the opt-in and backup guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
+**Isolated lane directories.** `workspace enable --apply` opts a repository in
+after a preflight and a durable metadata backup; `workspace add` then gives a
+fixed lane its own directory. Directories share objects, lane heads and policy
+and keep their own HEAD, merges, operations and checkpoints. Older CLIs refuse
+enabled repositories. Linked Git commands, directory moves/removal, ownership
+transfer and SDK linkage are unsupported. This separates files for cooperative
+clients; it is not a security sandbox. See
+[the opt-in and backup guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
-The source agent library adds owner-specific release, heartbeat of active claims,
-and 15-minute default leases. Expired claims leave the active view and overlap
-warnings; registrations and stored records remain. Legacy claims without expiry
-stay active indefinitely until explicitly released, reclaimed or renewed. This
-is local advisory coordination with caller-supplied owner IDs and lexical,
-case-sensitive paths, without authentication, enforcement, cleanup or Hub APIs.
-See [claim lifecycle and limitations](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-agents/README.md#claim-lifecycle).
+**Agent claims.** The agent library adds owner-specific release, heartbeat and
+15-minute default leases. Claims are local advisory coordination with
+caller-supplied owner IDs, without authentication or enforcement. See
+[claim lifecycle and limitations](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-agents/README.md#claim-lifecycle).
 
-The operator selected `sorrel.humunkulud.com` on `homelab-services` through the
-existing Cloudflare Tunnel. Tested source-built containers are healthy, DNS and
-ingress are active, and no additional public ports are open. The WorkOS account,
-Sorrel Hub staging application, exact callback/sign-out/login URLs, passwordless
-email login and disabled public signup are configured. The operator's pilot user
-has exact Core workspace grants. Private credentials are outside Git.
-
-The operator personally upgraded the Cloudflare zone to Pro monthly. The exact
-Sorrel hostname rule skips only `http_request_sbfm`; hostname-only Browser
-Integrity Check disablement remains, with global Browser Integrity Check enabled.
-Old Bot Fight Mode was removed, and Super Bot Fight Mode uses
-`managed_challenge` for definite bots outside Sorrel. All 20 ordinary Python/curl
-probes across `homelab-dev` and the laptop returned the expected app 200,
-anonymous session 200/null, private projects/refs 401 and WorkOS login 302.
-API/login responses had `no-store` / `DYNAMIC` and no `cf-mitigated`; the shared
-Tunnel remained healthy. These are bounded client checks, not a general launch
-claim. Other hostnames were affected: museum and portfolio laptop curl changed
-from 200 to a 403 challenge without exemptions; homelab requests remained 403
-before and after.
-[Sanitized Cloudflare evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6189431323).
-
-The operator completed real WorkOS email sign-in in the laptop's existing Zen
-profile. Same-origin checks returned session 200 with identity and principal
-present and projects 200 with one private project, all with `no-store`; unscoped
-`repo_pilot/refs` returned 403. After the Cloudflare changes, the existing human
-session and granted project/linked-ref reads remained 200 with `no-store`.
-No identity, email, token or cookie values were exposed, and the valid session
-was preserved. This verifies one-user login and scoped private reads only;
-refresh, revocation, two-user isolation, scoped
-upload, integration and recovery remain unverified on the live pilot.
-[Sanitized sign-in evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6189070173).
-
-A daily encrypted Restic backup runs at 00:30 Europe/Berlin using the existing
-homelab repository and shared backup lock. The first snapshot (`73ee29b9`) was
-restored separately with all 627 files verified; metadata, grants and private
-configuration matched, and an isolated restored Hub passed health and anonymous
-access checks. Live refresh/revocation, two-team isolation, public CLI
-upload and populated/authenticated off-host recovery checks remain pending.
-The updated pilot's scheduled 2026-10-15 backup completed successfully at 00:30
-Berlin time using discovery of the running Hub's actual data mount; both
-containers resumed healthy. This is backup evidence, not an off-host restore.
-
-The 2026-10-14 audit reproduced first-import data loss, dirty/diverged pulls,
-ignored-file and symlink restore collisions, and broken browser cookie/redirect
-transport. Regression coverage is in
+**Data safety.** First Git import without `--force` and Hub pull refuse to
+overwrite unfinished work, non-fast-forward pulls are rejected, and restore
+checks paths and objects before deleting files. Regression coverage is in
 [`git_import.rs`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/tests/git_import.rs),
 [`restore_safety.rs`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/tests/restore_safety.rs),
 [`sync.rs`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/tests/sync.rs), and
 [`workos-browser.test.js`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-hub/test/workos-browser.test.js).
 
-The 2026-10-15 restore of immutable pilot image `5d54e633` ran on the distinct
-`homelab-dev` VM: Restic verified 757 entries / 4,851,504 bytes, and all five
-actual data/configuration files matched the source SHA set (three metadata files,
-environment and grants), with no missing or extra files. The pilot sync store
-contained **zero objects and zero refs**. The restored WorkOS/filesystem Hub
-returned health 200, an anonymous null session, and 401 for protected API and CLI
-pull. No legitimate bearer was available. This is limited cross-VM restore and
-anonymous fail-closed evidence on a shared physical hypervisor, not offsite or
-populated-repository recovery, authenticated pull, live identity recovery, or full #171
-acceptance. [Sanitized restore evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6188394580).
+**Hosted sign-in.** WorkOS browser sign-in with sealed cookies, refresh, logout,
+authenticated UI gating, and an invite-only HTTPS deployment and provisioning
+path. Signing in grants nothing by itself; Core grants decide access.
+
+### Hosted pilot
+
+An invite-only staging Hub runs on the operator's homelab behind a Cloudflare
+Tunnel, using source-built containers. It is not open for sign-up and is not a
+production-readiness claim. Acceptance is tracked in
+[#171](https://github.com/MGRAFF2006/sorrel/issues/171).
+
+Verified so far (bounded checks; the linked evidence comments include operator
+configuration context):
+
+- One operator completed real WorkOS email sign-in; session, granted private
+  project reads, and a 403 for an unscoped ref behaved as expected, all with
+  `no-store`
+  ([evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6189070173)).
+- Ordinary CLI-style HTTP clients reach the app, anonymous session, 401 for
+  private routes and the WorkOS login redirect without Cloudflare bot
+  challenges ([evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6189431323)).
+- A daily encrypted Restic backup runs at 00:30 Europe/Berlin. A restore of the
+  pilot data onto a separate VM matched every data and configuration file and
+  served health, anonymous session and fail-closed 401 responses. The pilot sync
+  store was empty at the time, so this does not prove populated or authenticated
+  recovery ([evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6188394580)).
+
+Not yet verified on the live pilot: session refresh and revocation, two-team
+isolation, CLI upload, proposal integration with trusted reporters, and
+off-host recovery of populated data.
 
 Important remaining product gaps:
 
-- Lanes keep independent heads but share a checkout; separate directories,
-  hunk staging and authenticated remote agent coordination remain future work. Local leases do not isolate execution or authorize writes.
+- Lanes keep independent heads and share one checkout unless a repository opts
+  into isolated lane directories. Hunk staging and authenticated remote agent
+  coordination remain future work. Local leases do not isolate execution or authorize writes.
 - Filesystem Hub integration prepares real Core candidates and conflicts,
   requires one authenticated non-author approval plus configured trusted test
   reporters bound to the exact candidate, and publishes with target CAS, a durable
@@ -142,12 +130,11 @@ Important remaining product gaps:
 - Git import protects conventional provider paths and current provider
   configuration, not arbitrary leaked credentials or every historical provider
   configuration. Audit existing history and rotate any exposed credentials.
-- The verified alpha release has five CLI platform archives, no Windows ARM64
-  archive and no desktop bundles, despite the intended next-release matrix.
-  Its Linux x64 archive checksum and binary startup were verified. Other native
-  platform behavior was not tested in this audit.
-- The repository is already public. GitHub's homepage field is empty; the live
-  landing URL and its current deployment were not verified in this audit.
+- The alpha release has five CLI platform archives (Linux x64/ARM64, macOS
+  Intel/Apple Silicon, Windows x64), no Windows ARM64 archive and no desktop
+  bundles. Only the Linux x64 installer was exercised.
+- GitHub's homepage field is empty, and the landing site's production URL is not
+  recorded in this repository.
 
 The forward plan in [`ROADMAP.md`](https://github.com/MGRAFF2006/sorrel/blob/main/ROADMAP.md) incorporates the hosted launch
 choice and the recovery/isolation/review feedback. Architecture scope alone does
@@ -155,21 +142,14 @@ not establish market demand; validate a complete workflow with design partners.
 
 ### Published alpha baseline
 
-Sorrel already has a **working local VCS loop** (init → change → lanes → merge →
-push/pull) on a real content-addressed engine, plus **Git import/export and
-colocated bidirectional sync**, a deployable Hub API, and a writable Hub UI
-companion. The public landing site is live. A root **no-mock E2E** (`npm test`)
-wires every active module together. A native mobile Hub companion now covers
-projects, reviews, and repository refs, and native desktop hosts cover Windows,
-macOS, and Linux. Still ahead: production auth, richer agents/SDKs, signed
-desktop distribution, and on-device Core embedding.
-
-The latest coordinated release is
-**[`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)**,
-an installable developer preview with downloadable CLI artifacts and hostable
-server images. The Hub is not safe for untrusted network exposure without a
-production AuthAdapter and network controls. See the root
-[`CHANGELOG.md`](https://github.com/MGRAFF2006/sorrel/blob/main/CHANGELOG.md) for the complete shipped record.
+[`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
+has a **working local VCS loop** (init → change → lanes → merge → push/pull) on
+a content-addressed engine, **Git import/export and colocated sync**, a
+hostable Hub API with a writable web UI, and downloadable CLI installers. Its
+Hub supports development auth and OIDC bearer-token verification but has no
+browser sign-in or sealed sessions; it must not be exposed to an untrusted
+network. A root **no-mock E2E** (`npm test`) wires every active module
+together. See the root [`CHANGELOG.md`](https://github.com/MGRAFF2006/sorrel/blob/main/CHANGELOG.md) for the shipped record.
 
 ## Working
 
@@ -185,11 +165,11 @@ production AuthAdapter and network controls. See the root
 | **Slices** | TS/JS slice manifest generator (prototype). |
 | **Hub API** | JSON HTTP server: health, projects/repository linking, admin collections with GET/PATCH, server-owned proposal transitions, lane-submit collaboration, sync transport, bounded tree/text browsing and recorded snapshot comparison, FS persistence; private reads/writes require verified sessions and Core grants; explicit local demo remains available. |
 | **Hub UI** | Shared Solid `sorrel-hub-ui` — guided organization/repository connection, file previews and recorded before/after review comparisons, proposal-backed Work board, global Inbox, organization/profile surfaces; keyboard-accessible dialogs with pending/error/retry states. Hosted by thin `sorrel-hub-web`. |
-| **Desktop app** | Tauri host for the shared Hub UI; native installers are built for Windows, macOS, and Linux on x64 and ARM64. The app connects to a local loopback Hub and wires scoped native notification/external-link adapters. |
-| **Mobile app** | Native Expo/React Native Hub companion for iPhone, iPad, Android phones, and Android tablets; native stacks/tabs, secure bearer storage, project/review/comment lifecycle, and repository refs. |
+| **Desktop app** | Tauri host for the shared Hub UI for Windows, macOS, and Linux; build from source (no published or signed installers yet). The app connects to a local loopback Hub and wires scoped native notification/external-link adapters. |
+| **Mobile app** | Native Expo/React Native Hub companion for iPhone, iPad, Android phones, and Android tablets; native stacks/tabs, secure bearer storage, project/review/comment lifecycle, and repository refs. Run from source; not in app stores. |
 | **Hub install seams** | `GET /capabilities` + `GET /session`; AuthAdapter (`dev` / `workos` / OIDC JWKS); server-only internal `sorrel-hub/convex/` metadata mirror for SaaS + self-host; scoped proposal counters poll Hub. |
 | **Server distribution** | Release automation for unprivileged, health-checked Linux amd64/arm64 Hub API and browser-host images, with GHCR publication, SBOM/provenance, immutable digests, checksums, and a release Compose file. |
-| **Landing (`sorrel-web`)** | Static marketing site (Nord theme). Production deploy is Cloudflare Pages; local Docker is optional preview only. |
+| **Landing (`sorrel-web`)** | Static marketing site (Nord theme) deployed with Cloudflare Pages; local Docker is optional preview only. |
 | **Root E2E / CI** | `npm test` E2E and `npm run test:modules` from one checkout. Root Actions checks out the monorepo directly — no submodule PAT. |
 
 Privileged Hub sync and repository/policy administration now use the packaged
@@ -205,9 +185,9 @@ actual native grants. Authority-chain signatures remain unverified.
 
 | Area | Gap |
 | --- | --- |
-| **Production auth** | AuthAdapter (`dev` / WorkOS / OIDC JWKS), `GET /session`, bind-safety; WorkOS sealed sessions + UI IdP login still ahead. |
+| **Production auth** | `main` has WorkOS browser sign-in with sealed sessions for an invite-only pilot; live refresh/revocation and two-team isolation are unverified, and the published alpha has development and OIDC bearer auth without browser sign-in. |
 | **Format migrations** | Protocol and object stores are `v0`; unknown versions fail closed, but no general workspace/Hub migration framework is shipped. |
-| **Agents control plane** | Minimal register/claim/active-work surface shipped; no instruction overlays yet. |
+| **Agents control plane** | Register/claim/active-work with leased advisory claims (leases on `main` only); no authentication, enforcement, Hub API or instruction overlays yet. |
 | **SDKs** | Minimal Hub JS client + Rust `Workspace` wrapper shipped; embedding surface (C ABI / N-API / WASM / daemon) not shipped. |
 | **App embedding** | Desktop and mobile ship as thin Hub companions only; neither embeds Core or operates a local workspace until the stable embedding surface exists. Desktop remote-Hub selection, keychain use, and deep links are not yet shipped. |
 | **Hub secret backend** | Optional hosted / BYO provider binding (Phase 4) not shipped; local keyring/dotenv remain default. |
@@ -229,7 +209,7 @@ actual native grants. Authority-chain signatures remain unverified.
 | `sorrel-hub-desktop` | Native Tauri host for Hub UI | Active (local-Hub companion) |
 | `sorrel-hub-mobile` | Native phone/tablet Hub companion | Active (HTTP companion) |
 | `sorrel-hub-web` | Thin browser host | Active (Vite host over hub-ui; release container) |
-| `sorrel-web` | Public landing | Live (Cloudflare) |
+| `sorrel-web` | Public landing | Active (static, Cloudflare Pages) |
 | `sorrel-agents` | Agent control plane (register/claim/active work) | Active (minimal) |
 | `sorrel-sdk-js` | Hub HTTP client SDK | Active (minimal) |
 | `sorrel-sdk-rust` | Rust SDK over `sorrel-core` | Active (minimal) |
