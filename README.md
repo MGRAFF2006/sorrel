@@ -223,9 +223,9 @@ save unfinished edits, ignored files, or remote state. Details:
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
 | Desktop (Windows, macOS, Linux) and mobile Hub companions | — | ✓ build from source; not packaged or signed |
 
-**Not available yet:** a public hosted service or sign-up, managed
-`sorrel login` for the CLI, hunk-level staging, an MCP adapter for agents, a
-stable embedding API, Windows ARM64 binaries, and signed desktop installers.
+**Not available yet:** a public hosted service or sign-up, hunk-level staging,
+an MCP adapter for agents, a stable embedding API, Windows ARM64 binaries, and
+signed desktop installers.
 
 ## Limitations
 
