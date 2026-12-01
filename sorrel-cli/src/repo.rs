@@ -1191,17 +1191,31 @@ pub fn save_stat_cache(cache: &sorrel_core::StatCache) -> io::Result<()> {
 ///
 /// The current directory is checked by relative path first, the way commands
 /// open it, so a workspace root stays usable even when an ancestor cannot be
-/// searched. Only then is the absolute path resolved for the ancestor walk.
-/// If resolving symlinks fails (an unsearchable ancestor, some network
-/// shares), the walk uses the unresolved absolute path from the OS instead:
-/// skipping it could allow a nested `init`, and each ancestor lookup still
-/// reports its own permission error.
+/// searched or its path cannot be resolved. Only then is the absolute path
+/// resolved for the ancestor walk. If the current directory cannot be
+/// determined or resolved (an unsearchable ancestor, some network shares),
+/// the lookup fails closed with that error: walking an unresolved path could
+/// follow a symlink's lexical parents, miss the real enclosing workspace, and
+/// allow a nested `init`.
 pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
     if has_workspace_manifest(Path::new(""))? {
         return Ok(None);
     }
-    let cwd = std::env::current_dir()?;
-    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let cwd = std::env::current_dir().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot determine the current directory to look for an enclosing Sorrel workspace: {error}"),
+        )
+    })?;
+    let cwd = fs::canonicalize(&cwd).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot resolve the current directory {} to look for an enclosing Sorrel workspace: {error}",
+                display_path(&cwd)
+            ),
+        )
+    })?;
     for dir in cwd.ancestors().skip(1) {
         if has_workspace_manifest(dir)? {
             return Ok(Some(dir.to_path_buf()));
@@ -1234,10 +1248,13 @@ fn has_workspace_manifest(dir: &Path) -> io::Result<bool> {
 
 /// Formats a path for messages users may paste into a shell. Windows
 /// canonical paths carry the extended-length prefix (`\\?\C:\...`), which
-/// PowerShell cannot `Set-Location` to; plain drive paths drop it.
+/// PowerShell cannot `Set-Location` to; plain drive paths drop it. The result
+/// is escaped like `sorrel status` paths ([`quote_path_for_terminal`]) so a
+/// directory name cannot add lines or terminal controls to a message. Windows
+/// separators alone do not trigger quoting there.
 #[must_use]
 pub fn display_path(path: &Path) -> String {
-    let text = path.display().to_string();
+    let mut text = path.display().to_string();
     if cfg!(windows) {
         if let Some(rest) = text.strip_prefix(r"\\?\") {
             let bytes = rest.as_bytes();
@@ -1246,11 +1263,46 @@ pub fn display_path(path: &Path) -> String {
                 && bytes[1] == b':'
                 && bytes[2] == b'\\'
             {
-                return rest.to_owned();
+                text = rest.to_owned();
             }
         }
+        if !text.chars().any(|c| c != '\\' && needs_terminal_quoting(c)) {
+            return text;
+        }
     }
-    text
+    quote_path_for_terminal(&text)
+}
+
+fn needs_terminal_quoting(c: char) -> bool {
+    c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}')
+}
+
+/// Render a path as exactly one unambiguous terminal row. Paths with line
+/// breaks, other control characters (including ESC), Unicode line separators,
+/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
+/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
+/// JSON output keeps the original path.
+#[must_use]
+pub fn quote_path_for_terminal(path: &str) -> String {
+    if !path.chars().any(needs_terminal_quoting) {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if needs_terminal_quoting(c) => {
+                quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Returns true when a workspace manifest already exists.

@@ -190,7 +190,10 @@ fn an_unreadable_ancestor_workspace_is_reported_not_treated_as_absent() {
 
 /// A workspace root must stay usable when an ancestor directory cannot be
 /// searched (the current directory is still reachable), and a subdirectory
-/// there must still be refused rather than allowed to nest a workspace.
+/// there must still be refused rather than allowed to nest a workspace. The
+/// lookup fails closed when the current directory cannot be resolved; how
+/// that surfaces differs by platform (macOS `getcwd` itself fails there), so
+/// only Linux checks the exact message.
 #[cfg(unix)]
 #[test]
 fn an_unsearchable_ancestor_does_not_block_a_workspace_root() {
@@ -263,14 +266,52 @@ fn an_unsearchable_ancestor_does_not_block_a_workspace_root() {
         fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+        #[cfg(target_os = "linux")]
         assert!(
             stderr.contains(&format!(
-                "cannot check for a Sorrel workspace at {}",
-                root.join(".sorrel/manifest.json").display()
+                "cannot resolve the current directory {} to look for an enclosing Sorrel workspace",
+                sub.display()
             )),
-            "{args:?} should report the unreadable workspace: {stderr}"
+            "{args:?} should report the unresolvable directory: {stderr}"
         );
         assert!(!stderr.contains("sorrel init"), "{stderr}");
+    }
+    assert!(!sub.join(".sorrel").exists(), "no nested workspace");
+}
+
+/// Paths in these messages come from directory names. They are escaped like
+/// `sorrel status` paths, so a name cannot add lines or terminal controls.
+#[cfg(unix)]
+#[test]
+fn workspace_root_messages_escape_control_characters_in_paths() {
+    let temp = TempDir::new().unwrap();
+    let root = fs::canonicalize(temp.path())
+        .unwrap()
+        .join("work\nsorrel: forged line\u{1b}[31m");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    json(&root, &["init"]);
+
+    let quoted = format!(
+        "\"{}\"",
+        root.display()
+            .to_string()
+            .replace('\n', "\\n")
+            .replace('\u{1b}', "\\u{1b}")
+    );
+    for args in [&["status"][..], &["init"]] {
+        let output = sorrel(&sub, args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?} must fail: {stderr}");
+        assert!(
+            stderr.contains(&format!("inside the Sorrel workspace at {quoted}")),
+            "{args:?} should name the escaped workspace root: {stderr:?}"
+        );
+        assert!(
+            !stderr.contains('\u{1b}'),
+            "{args:?} leaked ESC: {stderr:?}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{args:?}: {stderr:?}");
     }
     assert!(!sub.join(".sorrel").exists(), "no nested workspace");
 }
