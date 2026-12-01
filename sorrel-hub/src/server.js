@@ -24,7 +24,14 @@ const dataDir = process.env.SORREL_HUB_DATA_DIR ?? './data/sync';
 const metadataDir =
   process.env.SORREL_HUB_METADATA_DIR ?? path.join(dataDir, '..', 'metadata');
 
-const datasetLease = syncStoreKind === 'memory' ? undefined : await acquireDatasetWriter([dataDir, metadataDir]);
+// A missing Core binary or a second writer is an operator setup problem: report
+// the actionable message instead of an uncaught-exception stack trace.
+const datasetLease = syncStoreKind === 'memory'
+  ? undefined
+  : await acquireDatasetWriter([dataDir, metadataDir]).catch(error => {
+    console.error(`sorrel-hub: ${error.message}`);
+    process.exit(1);
+  });
 
 const store =
   syncStoreKind === 'memory'

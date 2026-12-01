@@ -57,7 +57,8 @@ export async function acquireDatasetWriter(roots) {
     return { original: path.resolve(root), canonical: fs.realpathSync(root) };
   });
   const canonical = [...new Set(aliases.map(root => root.canonical))].sort();
-  const child = spawn(integrationBinary(), ['lock', ...canonical], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const binary = integrationBinary();
+  const child = spawn(binary, ['lock', ...canonical], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   const token = randomBytes(32).toString('hex');
   let port;
   let alive = true;
@@ -68,7 +69,10 @@ export async function acquireDatasetWriter(roots) {
       let text = '';
       const timer = setTimeout(() => reject(new Error('dataset writer lease timed out')), 5000);
       const done = error => { clearTimeout(timer); error ? reject(error) : resolve(); };
-      child.once('error', () => done(new Error('Core integration executable is required for filesystem writer locking')));
+      child.once('error', error => done(new Error(
+        `Core integration executable is required for filesystem writer locking, but ${binary} could not be started (${error.code ?? error.message}). ` +
+        'Build it with `cargo build -p sorrel-core --bins` from the repository root, or set SORREL_HUB_CORE_INTEGRATION_BIN.',
+      )));
       child.once('close', () => done(new Error('filesystem dataset already has a Hub writer or cannot be locked')));
       child.stdout.on('data', chunk => {
         text += chunk.toString('utf8');
