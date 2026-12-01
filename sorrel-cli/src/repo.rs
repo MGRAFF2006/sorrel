@@ -1973,12 +1973,40 @@ fn is_lane_id_syntax(selector: &str) -> bool {
     selector == DEFAULT_LANE_ID || valid_digest(selector)
 }
 
+/// A lane registry record lookup. `Absent` means the record path had no
+/// directory entry when it was first probed, and is the only outcome that lets
+/// an id-shaped selector fall back to name lookup.
+#[derive(Debug)]
+enum LaneRecord {
+    Absent,
+    Present(Value),
+}
+
 /// Reads a lane registry record, refusing anything that is not a regular file
 /// (a directory or FIFO would otherwise fail obscurely or block forever).
-/// Only a path with no directory entry at all keeps the `NotFound` kind; a
-/// dangling symbolic link is a present, damaged record.
-fn read_lane_record(path: &Path) -> io::Result<Value> {
-    let entry = fs::symlink_metadata(path)?;
+fn read_lane_record(path: &Path) -> io::Result<LaneRecord> {
+    lane_record_from_probe(path, fs::symlink_metadata(path))
+}
+
+/// Finishes reading a lane record given the result of its initial
+/// `symlink_metadata` probe. Only a `NotFound` probe yields
+/// [`LaneRecord::Absent`]. Once the entry has been seen, every later failure
+/// is an error, and a `NotFound` from following, opening, or reading it (the
+/// record vanished mid-read, or a symbolic link dangles) is reported with a
+/// different kind so no caller can mistake it for a missing record.
+fn lane_record_from_probe(path: &Path, probe: io::Result<fs::Metadata>) -> io::Result<LaneRecord> {
+    let entry = match probe {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LaneRecord::Absent),
+        Err(error) => return Err(error),
+    };
+    let present_but_unreadable = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::other(format!("record disappeared while being read: {error}"))
+        } else {
+            error
+        }
+    };
     let target = if entry.file_type().is_symlink() {
         fs::metadata(path).map_err(|error| {
             io::Error::new(
@@ -1995,8 +2023,10 @@ fn read_lane_record(path: &Path) -> io::Result<Value> {
             "not a regular file",
         ));
     }
-    let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::from)
+    let bytes = fs::read(path).map_err(present_but_unreadable)?;
+    serde_json::from_slice(&bytes)
+        .map(LaneRecord::Present)
+        .map_err(io::Error::from)
 }
 
 /// Resolves a user-supplied lane selector to a lane id.
@@ -2006,8 +2036,9 @@ fn read_lane_record(path: &Path) -> io::Result<Value> {
 /// selector resolves through its own record `<id>.json`, so other lanes'
 /// records never affect id-based commands. That record must be a regular file
 /// holding JSON whose `id` equals the selector; otherwise resolution fails
-/// naming the record. Only a missing record lets an id-shaped selector be
-/// tried as a lane name.
+/// naming the record. Only a record path with no directory entry when first
+/// probed lets an id-shaped selector be tried as a lane name; a record that is
+/// seen and then fails to read (even because it vanished) fails resolution.
 ///
 /// Every other selector is a lane name and never becomes a filename: it must
 /// be the name of exactly one registered lane. Name resolution reads every
@@ -2032,7 +2063,7 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
             )
         };
         match read_lane_record(&file) {
-            Ok(entry) => {
+            Ok(LaneRecord::Present(entry)) => {
                 return match entry.get("id").and_then(Value::as_str) {
                     Some(id) if id == selector => Ok(selector.to_owned()),
                     Some(id) if !id.is_empty() => {
@@ -2041,7 +2072,7 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
                     _ => Err(damaged("has no lane id".to_owned())),
                 };
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(LaneRecord::Absent) => {}
             Err(error) => return Err(damaged(format!("is unreadable ({error})"))),
         }
     }
@@ -2081,8 +2112,21 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
                 ),
             )
         };
-        let entry = read_lane_record(&file)
-            .map_err(|error| record_error(error.kind(), format!("is unreadable ({error})")))?;
+        let entry = match read_lane_record(&file) {
+            Ok(LaneRecord::Present(entry)) => entry,
+            Ok(LaneRecord::Absent) => {
+                return Err(record_error(
+                    io::ErrorKind::Other,
+                    "disappeared while the lane registry was being read".to_owned(),
+                ))
+            }
+            Err(error) => {
+                return Err(record_error(
+                    error.kind(),
+                    format!("is unreadable ({error})"),
+                ))
+            }
+        };
         if entry.get("name").and_then(Value::as_str) != Some(selector) {
             continue;
         }
@@ -2140,8 +2184,10 @@ pub fn lane_display_name(lane_id: &str) -> String {
         return lane_id.to_owned();
     }
     let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
-    read_lane_record(&path)
-        .ok()
+    let Ok(LaneRecord::Present(entry)) = read_lane_record(&path) else {
+        return lane_id.to_owned();
+    };
+    Some(entry)
         .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(lane_id))
         .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
         .filter(|name| !name.is_empty())
@@ -2835,5 +2881,28 @@ mod tests {
         assert_eq!(stamp.len(), 20);
         assert!(stamp.ends_with('Z'));
         assert_eq!(&stamp[4..5], "-");
+    }
+
+    #[test]
+    fn lane_record_seen_then_missing_is_an_error_not_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lane_main.json");
+        assert!(matches!(read_lane_record(&path), Ok(LaneRecord::Absent)));
+
+        // Simulate the race: the probe saw a regular file, then the record
+        // vanished before it was opened. That must not look like a miss.
+        fs::write(&path, br#"{"id":"lane_main","name":"main"}"#).unwrap();
+        let probe = fs::symlink_metadata(&path);
+        fs::remove_file(&path).unwrap();
+        let error = lane_record_from_probe(&path, probe).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+
+        // A dangling symbolic link is a present, damaged record.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.path().join("gone"), &path).unwrap();
+            let error = read_lane_record(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }
