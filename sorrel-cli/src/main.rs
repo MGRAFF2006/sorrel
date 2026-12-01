@@ -22,6 +22,7 @@ use sorrel_core::{
     ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind,
     Principal, SnapshotOptions, StackOptions, StatCache, Visibility,
 };
+use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
 use sorrel_cli::{cli_policy, hub, linediff, repo, sync, workspace, CommandOutput};
 
@@ -186,7 +187,7 @@ enum CheckpointCommand {
 
 #[derive(Debug, Args)]
 struct MergeArgs {
-    /// Lane id to merge into the active lane.
+    /// Lane name or id to merge into the active lane (from `sorrel lane list`).
     lane_id: Option<String>,
 
     /// Abort an in-progress conflicted merge and restore the pre-merge tree.
@@ -351,14 +352,14 @@ enum LaneCommand {
 
 #[derive(Debug, Args)]
 struct LaneCreateArgs {
-    /// Name for the new Lane.
-    #[arg(long, default_value = "agent/mock-lane")]
+    /// Name for the new Lane (for example `feature/login` or `agent/docs`).
+    #[arg(long)]
     name: String,
 }
 
 #[derive(Debug, Args)]
 struct LaneSwitchArgs {
-    /// Lane id to activate (from `sorrel lane list`).
+    /// Lane name or id to activate (from `sorrel lane list`).
     lane_id: String,
 }
 
@@ -376,7 +377,7 @@ struct LaneSubmitArgs {
     #[arg(long, default_value = "org_local")]
     organization_id: String,
 
-    /// Proposal title (defaults to "Submit <lane>").
+    /// Proposal title (defaults to "Submit <lane name>").
     #[arg(long)]
     title: Option<String>,
 
@@ -617,6 +618,14 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
 
 fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     let cli = Cli { json, command };
+    if let Some(root) = repo::enclosing_workspace_root()? {
+        let root = repo::display_path(&root);
+        return Err(io::Error::other(format!(
+            "this directory is inside the Sorrel workspace at {root}; run sorrel from {root} \
+             (commands do not yet find the workspace from a subdirectory, and a workspace \
+             initialized here would be recorded as ordinary files by the outer one)"
+        )));
+    }
     // Check before recovery, registry writes, or launching external commands.
     workspace::configure()?;
     let _ = repo::load_manifest()?;
@@ -688,6 +697,23 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                     command: GitCommand::Import(_)
                 }
         );
+    // Taking the lock creates `.sorrel/`, so a first import runs its own
+    // read-only checks before that: a refused first import leaves no metadata.
+    // When the lock file already exists, another command may hold it; taking
+    // the lock then creates nothing, so take it first to report a busy
+    // workspace and run the checks under it.
+    let first_git_import = match &command {
+        Commands::Git {
+            command: GitCommand::Import(args),
+        } if !repo::is_initialized() => Some(args),
+        _ => None,
+    };
+    let preflight_under_lock = root.join("write.lock").exists();
+    if let Some(args) = first_git_import {
+        if !preflight_under_lock {
+            preflight_first_git_import(args)?;
+        }
+    }
     let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
@@ -697,6 +723,11 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
+    if let Some(args) = first_git_import {
+        if preflight_under_lock {
+            preflight_first_git_import(args)?;
+        }
+    }
     match command {
         Commands::Workspace { command } => {
             let json = match command {
@@ -1886,12 +1917,14 @@ fn lane_list_output() -> io::Result<CommandOutput> {
     })
 }
 
-fn lane_switch_output(args: LaneSwitchArgs) -> io::Result<CommandOutput> {
+fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
         store,
     } = open_repo()?;
+    let selector = std::mem::take(&mut args.lane_id);
+    args.lane_id = repo::resolve_lane(&selector)?;
     workspace::check_head_lane(&args.lane_id)?;
     refuse_during_pending_merge("switching lanes")?;
     repo::ensure_heads_migrated()?;
@@ -1945,10 +1978,20 @@ fn lane_switch_output(args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         }),
         human: format!(
             "Switched to lane {} at {}",
-            args.lane_id,
+            lane_label(&selector, &args.lane_id),
             &target_snapshot_hex[..target_snapshot_hex.len().min(12)]
         ),
     })
+}
+
+/// Human label for a lane the user selected: the id alone when they typed it,
+/// otherwise the typed name followed by the resolved id.
+fn lane_label(selector: &str, lane_id: &str) -> String {
+    if selector == lane_id {
+        lane_id.to_owned()
+    } else {
+        format!("{selector} ({lane_id})")
+    }
 }
 
 fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
@@ -1989,7 +2032,7 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
 
     let title = args
         .title
-        .unwrap_or_else(|| format!("Submit {source_lane}"));
+        .unwrap_or_else(|| format!("Submit {}", repo::lane_display_name(&source_lane)));
     let result = hub::lane_submit_with_target_snapshot(
         &remote,
         &project_id,
@@ -2034,12 +2077,38 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
     })
 }
 
-fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
-    let git_path = if args.path.as_os_str().is_empty() {
+const GIT_WORKTREE_DIFFERS: &str = "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)";
+
+fn git_import_path(args: &GitImportArgs) -> PathBuf {
+    if args.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         args.path.clone()
-    };
+    }
+}
+
+/// Runs, without creating or writing anything, the checks that would refuse a
+/// first import: a pending merge (checked first, so its refusal wins), the
+/// Git repository and ref, entries the import cannot represent, and
+/// (colocated, without `--force`) uncommitted Git edits.
+/// `git_import_output` repeats them under the workspace lock; anything that
+/// fails after initialization keeps the new workspace.
+fn preflight_first_git_import(args: &GitImportArgs) -> io::Result<()> {
+    refuse_during_pending_merge("importing from Git")?;
+    let git_path = git_import_path(args);
+    let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
+    let mut options = GitImportOptions::new(&git_path, "git-import-preflight");
+    options.git_ref = args.git_ref.clone();
+    options.limit = args.limit;
+    to_io(validate_git_import(&options))?;
+    if colocated && !args.force && to_io(git_worktree_differs_from_ref(&options, Path::new(".")))? {
+        return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
+    }
+    Ok(())
+}
+
+fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
+    let git_path = git_import_path(&args);
 
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
     refuse_during_pending_merge("importing from Git")?;
@@ -2106,9 +2175,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         if !args.force
             && !to_io(snapshot_diff(&store, &imported.head_snapshot, &current.id))?.is_empty()
         {
-            return Err(io::Error::other(
-                "Git working tree differs from the imported ref; commit or back up your changes before importing (or explicitly pass --force)",
-            ));
+            return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
         current.id
     } else {
@@ -3881,7 +3948,7 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
+fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
@@ -3895,12 +3962,8 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
         ));
     }
 
-    if !repo::lane_exists(lane_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("lane `{lane_id}` does not exist"),
-        ));
-    }
+    let lane_id = repo::resolve_lane(selector)?;
+    let lane_id = lane_id.as_str();
 
     if lane_id == head.lane {
         return Err(io::Error::other(format!(
@@ -3967,8 +4030,9 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
                 "change": Value::Null,
             }),
             human: format!(
-                "Fast-forwarded to {} (merged {lane_id})",
-                &theirs_hex[..theirs_hex.len().min(12)]
+                "Fast-forwarded to {} (merged {})",
+                &theirs_hex[..theirs_hex.len().min(12)],
+                lane_label(selector, lane_id)
             ),
         });
     }
@@ -4055,7 +4119,10 @@ fn merge_lane_output(lane_id: &str) -> io::Result<CommandOutput> {
                 "diff": changes,
             },
         }),
-        human: format!("Merged {lane_id} ({change_id}; {total} path(s))"),
+        human: format!(
+            "Merged {} ({change_id}; {total} path(s))",
+            lane_label(selector, lane_id)
+        ),
     })
 }
 
@@ -5058,7 +5125,10 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
     ] {
         for path in changes[key].as_array().into_iter().flatten() {
             if let Some(path) = path.as_str() {
-                text.push_str(&format!("\n  {label} {}", quote_path_for_terminal(path)));
+                text.push_str(&format!(
+                    "\n  {label} {}",
+                    repo::quote_path_for_terminal(path)
+                ));
             }
         }
     }
@@ -5070,33 +5140,6 @@ fn status_changes_human(changes: &Value, merge_in_progress: bool) -> String {
         );
     }
     text
-}
-
-/// Render a path as exactly one unambiguous terminal row. Paths with line
-/// breaks, other control characters (including ESC), Unicode line separators,
-/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
-/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
-/// JSON output keeps the original path.
-fn quote_path_for_terminal(path: &str) -> String {
-    let needs_quoting =
-        |c: char| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}');
-    if !path.chars().any(needs_quoting) {
-        return path.to_string();
-    }
-    let mut quoted = String::from("\"");
-    for c in path.chars() {
-        match c {
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            '"' => quoted.push_str("\\\""),
-            '\\' => quoted.push_str("\\\\"),
-            c if needs_quoting(c) => quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
-            c => quoted.push(c),
-        }
-    }
-    quoted.push('"');
-    quoted
 }
 
 fn workspace_initialized() -> bool {

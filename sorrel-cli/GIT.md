@@ -219,6 +219,20 @@ git -C ./out.git log --oneline
 ## Notes
 
 - Symlinks and submodule gitlinks are rejected on import
+- When `.sorrel/` is not yet initialized, `git import` first checks, without
+  creating anything, that the path is a Git repository, the ref exists, the
+  selected history holds no entries the import cannot represent, and (in a
+  colocated checkout, without `--force`) the files match the imported ref. If
+  one of these fails, no `.sorrel/` is created, so fix the cause and run the
+  import again. A failure after the workspace is created (for example restore
+  refusing to overwrite an untracked file, or a file that cannot be written)
+  keeps the new workspace and any recovery state; resolve the reported problem
+  and import again. If restore stopped partway, before the import published a
+  Sorrel HEAD, the files it had written are untracked in that workspace: move
+  them aside, then run `git import --force`. If the failure came later (for
+  example a durability error while publishing HEAD), the files may already be
+  tracked, or become tracked when the next command recovers the interrupted
+  metadata commit; run `sorrel status` before moving anything.
 - Merge commits are imported/exported; Change base uses the first parent on import
 - Mapping under `.sorrel/git-map.json` links Git SHAs ↔ Sorrel snapshot ids
 - Export keeps one flat current mapping rather than embedding earlier map files.

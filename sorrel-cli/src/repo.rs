@@ -1177,6 +1177,134 @@ pub fn save_stat_cache(cache: &sorrel_core::StatCache) -> io::Result<()> {
     write_bytes_atomic(&stat_cache_path(), &bytes)
 }
 
+/// Returns the nearest ancestor workspace root when the current directory is
+/// not a workspace itself but lies inside another one. Commands resolve
+/// `.sorrel` relative to the current directory, so running there would act as
+/// if no workspace existed (and `init` would nest one the outer workspace then
+/// records as ordinary files).
+///
+/// A directory counts as a workspace only when `.sorrel/manifest.json` is a
+/// file, the same test as [`is_initialized`]; an empty `.sorrel` directory or a
+/// regular `.sorrel` file does not exempt it. A lookup that fails for any
+/// reason other than absence (for example a permission error) is reported
+/// with its path instead of being treated as "no workspace".
+///
+/// The current directory is checked by relative path first, the way commands
+/// open it, so a workspace root stays usable even when an ancestor cannot be
+/// searched or its path cannot be resolved. Only then is the absolute path
+/// resolved for the ancestor walk. If the current directory cannot be
+/// determined or resolved (an unsearchable ancestor, some network shares),
+/// the lookup fails closed with that error: walking an unresolved path could
+/// follow a symlink's lexical parents, miss the real enclosing workspace, and
+/// allow a nested `init`.
+pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
+    if has_workspace_manifest(Path::new(""))? {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot determine the current directory to look for an enclosing Sorrel workspace: {error}"),
+        )
+    })?;
+    let cwd = fs::canonicalize(&cwd).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot resolve the current directory {} to look for an enclosing Sorrel workspace: {error}",
+                display_path(&cwd)
+            ),
+        )
+    })?;
+    for dir in cwd.ancestors().skip(1) {
+        if has_workspace_manifest(dir)? {
+            return Ok(Some(dir.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+fn has_workspace_manifest(dir: &Path) -> io::Result<bool> {
+    let path = dir.join(SORREL_DIR).join(MANIFEST_FILE);
+    match fs::metadata(&path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(io::Error::new(
+            error.kind(),
+            format!(
+                "cannot check for a Sorrel workspace at {}: {error}",
+                display_path(&path)
+            ),
+        )),
+    }
+}
+
+/// Formats a path for messages users may paste into a shell. Windows
+/// canonical paths carry the extended-length prefix (`\\?\C:\...`), which
+/// PowerShell cannot `Set-Location` to; plain drive paths drop it. The result
+/// is escaped like `sorrel status` paths ([`quote_path_for_terminal`]) so a
+/// directory name cannot add lines or terminal controls to a message. Windows
+/// separators alone do not trigger quoting there.
+#[must_use]
+pub fn display_path(path: &Path) -> String {
+    let mut text = path.display().to_string();
+    if cfg!(windows) {
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                text = rest.to_owned();
+            }
+        }
+        if !text.chars().any(|c| c != '\\' && needs_terminal_quoting(c)) {
+            return text;
+        }
+    }
+    quote_path_for_terminal(&text)
+}
+
+fn needs_terminal_quoting(c: char) -> bool {
+    c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}')
+}
+
+/// Render a path as exactly one unambiguous terminal row. Paths with line
+/// breaks, other control characters (including ESC), Unicode line separators,
+/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
+/// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
+/// JSON output keeps the original path.
+#[must_use]
+pub fn quote_path_for_terminal(path: &str) -> String {
+    if !path.chars().any(needs_terminal_quoting) {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            c if needs_terminal_quoting(c) => {
+                quoted.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+            }
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// Returns true when a workspace manifest already exists.
 #[must_use]
 pub fn is_initialized() -> bool {
@@ -1976,6 +2104,233 @@ fn load_head_raw() -> io::Result<Option<Head>> {
     Ok(Some(Head { lane, snapshot }))
 }
 
+/// Whether `selector` has the syntax of a lane id the CLI writes: the default
+/// lane's `lane_main`, or a lane object id as 64 lowercase hex characters.
+fn is_lane_id_syntax(selector: &str) -> bool {
+    selector == DEFAULT_LANE_ID || valid_digest(selector)
+}
+
+/// A lane registry record lookup. `Absent` means the record path had no
+/// directory entry when it was first probed, and is the only outcome that lets
+/// an id-shaped selector fall back to name lookup.
+#[derive(Debug)]
+enum LaneRecord {
+    Absent,
+    Present(Value),
+}
+
+/// Reads a lane registry record, refusing anything that is not a regular file
+/// (a directory or FIFO would otherwise fail obscurely or block forever).
+fn read_lane_record(path: &Path) -> io::Result<LaneRecord> {
+    lane_record_from_probe(path, fs::symlink_metadata(path))
+}
+
+/// Finishes reading a lane record given the result of its initial
+/// `symlink_metadata` probe. Only a `NotFound` probe yields
+/// [`LaneRecord::Absent`]. Once the entry has been seen, every later failure
+/// is an error, and a `NotFound` from following, opening, or reading it (the
+/// record vanished mid-read, or a symbolic link dangles) is reported with a
+/// different kind so no caller can mistake it for a missing record.
+fn lane_record_from_probe(path: &Path, probe: io::Result<fs::Metadata>) -> io::Result<LaneRecord> {
+    let entry = match probe {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(LaneRecord::Absent),
+        Err(error) => return Err(error),
+    };
+    let present_but_unreadable = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            io::Error::other(format!("record disappeared while being read: {error}"))
+        } else {
+            error
+        }
+    };
+    let target = if entry.file_type().is_symlink() {
+        fs::metadata(path).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dangling or unreadable symbolic link: {error}"),
+            )
+        })?
+    } else {
+        entry
+    };
+    if !target.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let bytes = fs::read(path).map_err(present_but_unreadable)?;
+    serde_json::from_slice(&bytes)
+        .map(LaneRecord::Present)
+        .map_err(io::Error::from)
+}
+
+/// Resolves a user-supplied lane selector to a lane id.
+///
+/// A selector is a lane id only when it has the syntax the CLI writes ids in:
+/// exactly `lane_main`, or exactly 64 lowercase hex characters. Such a
+/// selector resolves through its own record `<id>.json`, so other lanes'
+/// records never affect id-based commands. That record must be a regular file
+/// holding JSON whose `id` equals the selector; otherwise resolution fails
+/// naming the record. Only a record path with no directory entry when first
+/// probed lets an id-shaped selector be tried as a lane name; a record that is
+/// seen and then fails to read (even because it vanished) fails resolution.
+///
+/// Every other selector is a lane name and never becomes a filename: it must
+/// be the name of exactly one registered lane. Name resolution reads every
+/// lane record. It fails, naming the lanes directory, when the directory
+/// cannot be listed completely, because a partial listing could hide a second
+/// lane with the same name. It fails, naming the record, when one cannot be
+/// read, or when a record with that name has no id, an id without lane id
+/// syntax, or an id other than its filename stem. Skipping or trusting such a record could
+/// resolve the name to the wrong lane: later lookups sanitize the id into a
+/// filename, so a hand-written `lane+main` would act on `lane_main`'s head.
+pub fn resolve_lane(selector: &str) -> io::Result<String> {
+    let dir = registry_dir(LANES_DIR);
+    if is_lane_id_syntax(selector) {
+        let file = dir.join(format!("{selector}.json"));
+        let damaged = |problem: String| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot resolve lane `{selector}`: lane record {} {problem}; restore its `\"id\": \"{selector}\"` field or remove the record",
+                    file.display()
+                ),
+            )
+        };
+        match read_lane_record(&file) {
+            Ok(LaneRecord::Present(entry)) => {
+                return match entry.get("id").and_then(Value::as_str) {
+                    Some(id) if id == selector => Ok(selector.to_owned()),
+                    Some(id) if !id.is_empty() => {
+                        Err(damaged(format!("stores a different lane id `{id}`")))
+                    }
+                    _ => Err(damaged("has no lane id".to_owned())),
+                };
+            }
+            Ok(LaneRecord::Absent) => {}
+            Err(error) => return Err(damaged(format!("is unreadable ({error})"))),
+        }
+    }
+    // Uniqueness is only meaningful over the complete registry, so every
+    // listing error fails the lookup instead of shrinking the candidate set.
+    let listing_error = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot resolve lane name `{selector}`: cannot list lane records in {} ({error}); pass the lane id instead",
+                dir.display()
+            ),
+        )
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    match fs::read_dir(&dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = entry.map_err(listing_error)?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    files.push(path);
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(listing_error(error)),
+    }
+    files.sort();
+    let mut named = Vec::new();
+    for file in files {
+        let record_error = |kind: io::ErrorKind, problem: String| {
+            io::Error::new(
+                kind,
+                format!(
+                    "cannot resolve lane name `{selector}`: lane record {} {problem}; pass the lane id instead",
+                    file.display()
+                ),
+            )
+        };
+        let entry = match read_lane_record(&file) {
+            Ok(LaneRecord::Present(entry)) => entry,
+            Ok(LaneRecord::Absent) => {
+                return Err(record_error(
+                    io::ErrorKind::Other,
+                    "disappeared while the lane registry was being read".to_owned(),
+                ))
+            }
+            Err(error) => {
+                return Err(record_error(
+                    error.kind(),
+                    format!("is unreadable ({error})"),
+                ))
+            }
+        };
+        if entry.get("name").and_then(Value::as_str) != Some(selector) {
+            continue;
+        }
+        let stem = file.file_stem().and_then(|stem| stem.to_str());
+        match entry.get("id").and_then(Value::as_str) {
+            Some(id) if !is_lane_id_syntax(id) && !id.is_empty() => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "stores lane id `{id}`, which is not a valid lane id (`{DEFAULT_LANE_ID}` or 64 lowercase hex characters)"
+                    ),
+                ));
+            }
+            Some(id) if !id.is_empty() && Some(id) == stem => named.push(id.to_owned()),
+            Some(id) if !id.is_empty() => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    format!("stores lane id `{id}`, which does not match its filename"),
+                ));
+            }
+            _ => {
+                return Err(record_error(
+                    io::ErrorKind::InvalidData,
+                    "has no lane id".to_owned(),
+                ))
+            }
+        }
+    }
+    match named.as_slice() {
+        [lane_id] => Ok(lane_id.clone()),
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "lane `{selector}` does not exist; run `sorrel lane list` to see lane names and ids"
+            ),
+        )),
+        ids => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "lane name `{selector}` is ambiguous; use one of these lane ids: {}",
+                ids.join(", ")
+            ),
+        )),
+    }
+}
+
+/// The registered name of a lane for human-facing text, falling back to its id
+/// unless the id is canonical (a legacy alpha `HEAD` may hold a noncanonical
+/// selector whose sanitized filename names another lane's record) and its
+/// registry record is a readable regular file (so a FIFO cannot block) holding
+/// JSON whose `id` equals `lane_id` and whose `name` is non-empty.
+#[must_use]
+pub fn lane_display_name(lane_id: &str) -> String {
+    if !is_lane_id_syntax(lane_id) {
+        return lane_id.to_owned();
+    }
+    let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
+    let Ok(LaneRecord::Present(entry)) = read_lane_record(&path) else {
+        return lane_id.to_owned();
+    };
+    Some(entry)
+        .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(lane_id))
+        .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| lane_id.to_owned())
+}
+
 /// Returns true when a lane registry entry exists for `lane_id`.
 #[must_use]
 pub fn lane_exists(lane_id: &str) -> bool {
@@ -2663,5 +3018,28 @@ mod tests {
         assert_eq!(stamp.len(), 20);
         assert!(stamp.ends_with('Z'));
         assert_eq!(&stamp[4..5], "-");
+    }
+
+    #[test]
+    fn lane_record_seen_then_missing_is_an_error_not_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("lane_main.json");
+        assert!(matches!(read_lane_record(&path), Ok(LaneRecord::Absent)));
+
+        // Simulate the race: the probe saw a regular file, then the record
+        // vanished before it was opened. That must not look like a miss.
+        fs::write(&path, br#"{"id":"lane_main","name":"main"}"#).unwrap();
+        let probe = fs::symlink_metadata(&path);
+        fs::remove_file(&path).unwrap();
+        let error = lane_record_from_probe(&path, probe).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::NotFound);
+
+        // A dangling symbolic link is a present, damaged record.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.path().join("gone"), &path).unwrap();
+            let error = read_lane_record(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }
