@@ -275,6 +275,26 @@ test('expiry is reported as expired_token even after an unrelated login swept th
   assert.equal((await hub.poll(second.device_code)).body.error, 'invalid_grant');
 });
 
+test('concurrent wrong-code approvals cannot exceed the failure limit', async t => {
+  const hub = await withHub(t);
+  // Every request passes the early check before any body arrives.
+  const requests = Array.from({ length: 20 }, () => {
+    const request = http.request({ host: '127.0.0.1', port: hub.port, method: 'POST', path: '/auth/cli/approve',
+      headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked', ...hub.browser('approver') } });
+    const status = new Promise((resolve, reject) => {
+      request.on('response', response => { response.resume(); resolve(response.statusCode); });
+      request.on('error', reject);
+    });
+    request.write('{');
+    return { request, status };
+  });
+  await delay(100);
+  for (const { request } of requests) request.end('"user_code":"BBBB-BBBB","decision":"approve"}');
+  const statuses = await Promise.all(requests.map(({ status }) => status));
+  assert.equal(statuses.filter(status => status === 404).length, 10);
+  assert.equal(statuses.filter(status => status === 429).length, 10);
+});
+
 test('a slow anonymous device-login body does not hold the Hub writer queue', async t => {
   const hub = await withHub(t);
   const pending = (await hub.call('/auth/cli/device', { body: {} })).body;
