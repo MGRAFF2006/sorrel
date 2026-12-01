@@ -230,8 +230,10 @@ secret backend are not part of this alpha.
 ## Build from source or run the development Hub
 
 Source builds and the development Hub require Git, Rust 1.92+ with
-`clippy` and `rustfmt`, and Node.js 22.11+. Docker or Podman is optional for the
-container preview.
+`clippy` and `rustfmt`, and Node.js 22.11+. The Hub UI test suite uses jsdom,
+which needs Node.js 22.22.2+ on the 22 line, 24.15.0+ on the 24 line, or 26+;
+use one of those to run `npm run check` or `npm run test:modules`. Docker or
+Podman is optional for the container preview.
 
 ```sh
 git clone https://github.com/MGRAFF2006/sorrel.git
@@ -432,6 +434,13 @@ compose `web` service is an optional local mirror; it does not replace Cloudflar
 
 ### Without Docker
 
+Run `npm run setup` from the repo root once first. Besides installing
+dependencies, it builds the `sorrel-core-policy` and `sorrel-core-integration`
+helpers into `target/debug` (or `$CARGO_TARGET_DIR/debug`). The Hub cannot start
+on its filesystem store without `sorrel-core-integration`, and private requests
+fail without `sorrel-core-policy`. Set `SORREL_HUB_CORE_INTEGRATION_BIN` and
+`SORREL_HUB_CORE_POLICY_BIN` to use binaries built elsewhere.
+
 ```sh
 # terminal 1 — API (explicit insecure local bootstrap for the demo)
 cd sorrel-hub
@@ -453,11 +462,15 @@ Useful Hub env vars:
   identities in development mode; Core grants are still required
 - `SORREL_HUB_BOOTSTRAP_GRANTS=1` — explicitly enable broad local demo grants
   (disabled by default)
-- `SORREL_HUB_AUTH` — `dev` (default), `workos`, or `oidc`; production login
-  and sealed WorkOS sessions are not complete in this alpha
+- `SORREL_HUB_AUTH` — `dev` (default), `workos`, or `oidc`. WorkOS browser
+  sign-in with sealed sessions exists in current source for the invite-only
+  pilot; the published alpha has bearer verification only
 - `SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1` — permit dev auth/bootstrap grants on
   a non-loopback bind for an isolated demo only
-- `HUB_API_URL` — hub-web upstream (default `http://localhost:3000`)
+- `HUB_API_URL` — hub-web upstream for `/api`. `npm run dev` (Vite) defaults
+  to `http://127.0.0.1:3000`; `npm start` (the static server) defaults to
+  `http://localhost:3000`. Set it explicitly if `localhost` does not resolve to
+  the address the Hub listens on.
 
 ### Optional Convex metadata profile
 
@@ -478,7 +491,10 @@ spike, not a production deployment recipe.
 
 ## Sync the CLI with a Hub
 
-With Hub listening on port 3000:
+With a demo Hub listening on port 3000 (the
+[local dashboard](#one-command-local-dashboard-recommended-for-testing),
+[Docker Compose](#with-docker-compose-from-repo-root),
+[Without Docker](#without-docker) or a [release server](#host-a-release-server)):
 
 ```sh
 cd /tmp/sorrel-demo   # an initialized workspace
@@ -492,14 +508,41 @@ sorrel remote add origin http://127.0.0.1:3000 --repo-id <repoId-from-source>
 sorrel pull origin   # downloads objects and restores the working tree
 ```
 
-For a Hub with browser sign-in, run `sorrel login <hub-url>` first;
+### Submit a lane for review
+
+`lane submit` uploads the active lane and the target lane tip, then opens a
+review proposal. Without `--project-id` it creates or reuses a Hub project named
+after the repository id.
+
+```sh
+cd /tmp/sorrel-demo &&
+LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id) &&
+sorrel lane switch "$LANE" &&
+echo "test plan" > tests.txt &&
+sorrel change create -m "Agent: add test plan" &&
+sorrel lane submit --title "Add test plan" &&
+sorrel lane switch lane_main
+```
+
+Open the Hub UI at <http://127.0.0.1:5180>, choose that project under
+**Projects**, and open the proposal from its **Work** board to compare the
+recorded before and after snapshots. Integrate the files locally with
+`sorrel merge "$LANE"`; Hub's “Mark as merged” only records the decision.
+Without `jq`, copy the lane id from `sorrel lane list`.
+
+### Hosted Hubs and authentication
+
+The published `v0.1.0-alpha.2` Hub verifies OIDC bearer tokens but has no
+browser sign-in, sealed sessions or CLI login; do not expose it to an untrusted
+network. Current source adds WorkOS browser sign-in and CLI device login for an
+operator-provisioned Hub. See [`SECURITY.md`](../SECURITY.md).
+
+For such a Hub, run `sorrel login <hub-url>` first;
 `sorrel auth status` shows where you are signed in, and `sorrel logout` removes
 the stored token and asks the Hub to revoke it. If the Hub is unreachable,
 logout still removes the local copy and reports `revoked: false`; revoke the
-token from your Hub profile page in that case.
-
-The alpha Hub verifies OIDC bearer tokens but has no browser sign-in or sealed
-sessions. Do not expose it to an untrusted network. See [`SECURITY.md`](../SECURITY.md).
+token from your Hub profile page in that case. `sorrel login` and `logout` are
+source-only; the alpha CLI uses `SORREL_HUB_TOKEN` for bearer tokens.
 
 ## Run the mobile Hub companion
 

@@ -2,7 +2,7 @@
 
 # Developing Sorrel
 
-Last updated: 2026-09-01
+Last updated: 2026-12-01
 
 This is the operational guide for human and AI contributors. It covers a fresh
 checkout, change ownership, focused validation, generated files, local service
@@ -14,7 +14,8 @@ Requirements:
 
 - Git
 - Rust 1.92+ with `clippy` and `rustfmt`
-- Node.js 22.11+ for the Hub's AuthKit SDK (current Node 22 LTS recommended)
+- Node.js 22.11+ for the Hub's AuthKit SDK (current Node 22 LTS recommended);
+  the Hub UI tests (jsdom) need 22.22.2+, 24.15.0+ or 26+
 - Docker or Podman only for container-runner/Compose work
 
 ```sh

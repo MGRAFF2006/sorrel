@@ -221,6 +221,7 @@ save unfinished edits, ignored files, or remote state. Details:
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
+| CLI device login (`sorrel login`, approved in the browser) | — | ✓ |
 | Desktop (Windows, macOS, Linux) and mobile Hub companions | — | ✓ build from source; not packaged or signed |
 
 **Not available yet:** a public hosted service or sign-up, hunk-level staging,
@@ -238,8 +239,8 @@ signed desktop installers.
 - Recovery covers recorded history. An interrupted file write or process crash
   during restore can leave a partial working tree.
 - The alpha Hub offers development auth for loopback demos and OIDC bearer-token
-  verification, but no browser sign-in or sealed sessions. Browser sign-in exists
-  only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any
+  verification, but no browser sign-in or sealed sessions. Browser sign-in and
+  `sorrel login` exist only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any
   Hub to an untrusted network.
 - Hub "Mark as merged" only records a decision; it does not merge files.
 - Git import does not detect arbitrary credentials in history. Audit before
@@ -285,8 +286,8 @@ One monorepo; Rust crates form a single Cargo workspace.
 
 ## Contributing
 
-Requirements: Rust 1.92+ with clippy and rustfmt, Node.js 22.11+, and Docker
-only for container work.
+Requirements: Rust 1.92+ with clippy and rustfmt, Node.js 22.11+ (22.22.2+,
+24.15.0+ or 26+ to run the Hub UI tests), and Docker only for container work.
 
 ```sh
 npm run setup         # install locked dependencies, prefetch Cargo
