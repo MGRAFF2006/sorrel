@@ -1,8 +1,8 @@
 //! HTTP sync transport client for sorrel-hub (see sorrel-protocol sync-transport spec).
 //!
-//! Development requests send `x-sorrel-acting-principal` as a JSON string. When
-//! `SORREL_HUB_TOKEN` is set, every request also carries the bearer token for a
-//! Hub configured with OIDC or WorkOS authentication.
+//! Development requests send `x-sorrel-acting-principal` as a JSON string.
+//! Authenticated requests carry a bearer token: `SORREL_HUB_TOKEN` when set,
+//! otherwise the credential `sorrel login` stored for exactly this Hub URL.
 
 use std::io;
 
@@ -55,41 +55,62 @@ pub struct PullResult {
 /// Low-level sync HTTP client bound to one remote repository.
 pub struct SyncClient {
     base_url: String,
-    repo_id: String,
+    /// The remote's logical repository id, encoded as one URL path segment.
+    repo_segment: String,
     agent: ureq::Agent,
     principal_header: String,
     bearer_token: Option<String>,
 }
 
 impl SyncClient {
-    /// Builds a client for `remote` using a fresh ureq agent.
-    #[must_use]
-    pub fn new(remote: &Remote) -> Self {
-        let token = hub_bearer_token();
+    /// Builds a client for `remote` using a fresh ureq agent and the bearer
+    /// token for that Hub (`SORREL_HUB_TOKEN`, else the stored login).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when stored credentials exist but cannot be used safely.
+    pub fn new(remote: &Remote) -> io::Result<Self> {
+        let (_, token) = hub_base_and_token(&remote.url)?;
         Self::with_auth(remote, DEFAULT_ACTING_PRINCIPAL, token.as_deref())
     }
 
     /// Builds a client with a custom acting-principal JSON header value.
-    #[must_use]
-    pub fn with_principal(remote: &Remote, principal_header: &str) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid remote URL or repository id.
+    pub fn with_principal(remote: &Remote, principal_header: &str) -> io::Result<Self> {
         Self::with_auth(remote, principal_header, None)
     }
 
     /// Builds a client with explicit development principal and bearer token.
-    #[must_use]
-    pub fn with_auth(remote: &Remote, principal_header: &str, bearer_token: Option<&str>) -> Self {
-        let base_url = remote.url.trim_end_matches('/').to_owned();
-        Self {
+    ///
+    /// Requests go to `<canonical Hub URL>/<repository id>/…`: the same
+    /// normalized URL used to look up stored credentials, and the repository
+    /// id encoded as exactly one path segment, so a token never leaves its Hub
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid remote URL or repository id.
+    pub fn with_auth(
+        remote: &Remote,
+        principal_header: &str,
+        bearer_token: Option<&str>,
+    ) -> io::Result<Self> {
+        let base_url = canonical_hub_base(&remote.url)?;
+        let repo_segment = repo_path_segment(&remote.repo_id)?;
+        Ok(Self {
             base_url,
-            repo_id: remote.repo_id.clone(),
+            repo_segment,
             agent: ureq::Agent::new(),
             principal_header: principal_header.to_owned(),
             bearer_token: bearer_token.map(str::to_owned),
-        }
+        })
     }
 
     fn url(&self, path: &str) -> String {
-        format!("{}/{}/{}", self.base_url, self.repo_id, path)
+        format!("{}/{}/{}", self.base_url, self.repo_segment, path)
     }
 
     fn get_json(&self, path: &str) -> io::Result<Value> {
@@ -180,7 +201,8 @@ impl SyncClient {
 
     /// `POST .../refs/{name}` — advance a remote ref to `snapshot` (`force` only false for now).
     ///
-    /// Slashes in `ref_name` (e.g. `lane/main`) are URL-encoded per the spec.
+    /// `ref_name` must follow the Hub ref grammar ([`validate_ref_name`]); it is
+    /// sent as one path segment, with slashes (e.g. `lane/main`) encoded.
     pub fn advance_ref(
         &self,
         ref_name: &str,
@@ -192,15 +214,118 @@ impl SyncClient {
             "force": force,
             "grantRefs": [],
         });
-        let encoded_name = ref_name.replace('/', "%2F");
-        self.post_json(&format!("refs/{encoded_name}"), &body)
+        validate_ref_name(ref_name)?;
+        self.post_json(&format!("refs/{}", encode_path_segment(ref_name)), &body)
     }
 }
 
-pub(crate) fn hub_bearer_token() -> Option<String> {
-    std::env::var(HUB_TOKEN_ENV)
+/// Canonical Hub base URL for a remote: the normalized URL that stored
+/// credentials are keyed by. Every Hub request is built from it.
+pub(crate) fn canonical_hub_base(remote_url: &str) -> io::Result<String> {
+    crate::credentials::normalize_hub_url(remote_url)
+        .map_err(|error| io::Error::new(error.kind(), format!("remote URL is not usable: {error}")))
+}
+
+/// Canonical Hub base URL and bearer token for a remote URL. The token is
+/// `SORREL_HUB_TOKEN` when set; otherwise the credential `sorrel login` stored
+/// for exactly this canonical URL. Build requests only from the returned base.
+pub(crate) fn hub_base_and_token(remote_url: &str) -> io::Result<(String, Option<String>)> {
+    let base = canonical_hub_base(remote_url)?;
+    if let Some(token) = std::env::var(HUB_TOKEN_ENV)
         .ok()
         .and_then(|token| normalize_hub_token(&token).map(str::to_owned))
+    {
+        return Ok((base, Some(token)));
+    }
+    let token = crate::credentials::lookup(&base)?.map(|credential| credential.token);
+    Ok((base, token))
+}
+
+/// Encode a remote's repository id as exactly one URL path segment.
+///
+/// Remotes store the logical id (`repo_…` or `sorrel://…`), or a spelling that
+/// is already percent-encoded for a URL path; both are decoded to the logical
+/// id and re-encoded, the way the Hub decodes its first path segment. Ids that
+/// cannot be a single segment (empty, `.`, `..`, control characters or broken
+/// encoding) are refused before any request carries a token.
+fn repo_path_segment(repo_id: &str) -> io::Result<String> {
+    let invalid = |reason: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("remote repository id {repo_id:?} is not valid: {reason}"),
+        )
+    };
+    let logical =
+        percent_decode(repo_id).ok_or_else(|| invalid("it is not valid percent-encoded UTF-8"))?;
+    if logical.is_empty() || logical == "." || logical == ".." {
+        return Err(invalid(
+            "it must name one repository (for example repo_abc123)",
+        ));
+    }
+    if logical.chars().any(char::is_control) {
+        return Err(invalid("it contains control characters"));
+    }
+    Ok(encode_path_segment(&logical))
+}
+
+/// Validate a ref name against the Hub grammar: `/`-separated segments that
+/// each start with a letter or digit and continue with letters, digits, `.`,
+/// `_` or `-`. Checked before any request, so a ref name cannot move a request
+/// (and its token) to another path.
+pub(crate) fn validate_ref_name(name: &str) -> io::Result<()> {
+    let valid_segment = |segment: &str| {
+        let mut bytes = segment.bytes();
+        bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    };
+    if name.split('/').all(valid_segment) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "ref name {name:?} is not valid; use `/`-separated parts that start with a letter or digit and contain only letters, digits, `.`, `_` and `-` (for example lane/main)"
+            ),
+        ))
+    }
+}
+
+/// Percent-encode everything except RFC 3986 unreserved characters, so the
+/// value is exactly one URL path segment.
+fn encode_path_segment(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Decode `%XX` escapes; `None` for a malformed escape or non-UTF-8 result.
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = bytes.get(index + 1..index + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            decoded.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 pub(crate) fn apply_hub_authorization(
@@ -233,9 +358,10 @@ pub fn push(
     local_snapshot_id: &ObjectId,
     principal_header: Option<&str>,
 ) -> io::Result<PushResult> {
+    validate_ref_name(ref_name)?;
     let client = match principal_header {
-        Some(header) => SyncClient::with_principal(remote, header),
-        None => SyncClient::new(remote),
+        Some(header) => SyncClient::with_principal(remote, header)?,
+        None => SyncClient::new(remote)?,
     };
 
     let refs = client.list_refs()?;
@@ -294,7 +420,7 @@ pub fn upload_snapshot_closure(
     remote: &Remote,
     snapshot_id: &ObjectId,
 ) -> io::Result<usize> {
-    let client = SyncClient::new(remote);
+    let client = SyncClient::new(remote)?;
     let object_ids = local_closure(store, snapshot_id)?;
     upload_object_ids(&client, store, &object_ids)
 }
@@ -325,8 +451,8 @@ pub fn fetch(
     principal_header: Option<&str>,
 ) -> io::Result<PullResult> {
     let client = match principal_header {
-        Some(header) => SyncClient::with_principal(remote, header),
-        None => SyncClient::new(remote),
+        Some(header) => SyncClient::with_principal(remote, header)?,
+        None => SyncClient::new(remote)?,
     };
 
     let refs = client.list_refs()?;
@@ -530,6 +656,12 @@ fn parse_missing_ids(value: &Value) -> io::Result<Vec<ObjectId>> {
 }
 
 fn http_error(error: ureq::Error) -> io::Error {
+    if let ureq::Error::Status(401, response) = &error {
+        return io::Error::other(format!(
+            "{}: Hub authentication required; run `sorrel login <hub-url>` or set {HUB_TOKEN_ENV}",
+            response.get_url()
+        ));
+    }
     crate::hub::http_error(error)
 }
 
@@ -791,7 +923,8 @@ mod tests {
             &remote,
             DEFAULT_ACTING_PRINCIPAL,
             Some("synthetic-test-token"),
-        );
+        )
+        .unwrap();
         let id = ObjectId::for_bytes(b"fixture");
         client.upload_objects(&[(&id, b"fixture")]).unwrap();
         client.advance_ref("HEAD", &id, false).unwrap();
@@ -873,7 +1006,8 @@ mod tests {
             url: format!("http://{address}"),
             repo_id: "repo_auth_test".to_owned(),
         };
-        let client = SyncClient::with_auth(&remote, DEFAULT_ACTING_PRINCIPAL, Some("test-token"));
+        let client =
+            SyncClient::with_auth(&remote, DEFAULT_ACTING_PRINCIPAL, Some("test-token")).unwrap();
         let refs = client.list_refs().expect("authenticated request succeeds");
         assert_eq!(refs["refs"], json!([]));
         server.join().expect("test server joins");
