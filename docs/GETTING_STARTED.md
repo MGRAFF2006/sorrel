@@ -101,11 +101,14 @@ SORREL_HUB_AUTH=dev \
 SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
-docker compose -f sorrel-server.compose.yml up -d
+docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
 ```
 
 This development-auth example pins both ports to `127.0.0.1`, so an inherited
-`SORREL_BIND_ADDRESS` cannot expose it. `SORREL_HUB_LOCAL_DEMO=1` is needed by
+`SORREL_BIND_ADDRESS` cannot expose it. The separate project name
+`sorrel-demo-hub` keeps it from reconfiguring or stopping another Sorrel stack
+on the same machine; pass the same `-p sorrel-demo-hub` to `docker compose down`
+when you are done. `SORREL_HUB_LOCAL_DEMO=1` is needed by
 Compose files from the current release pipeline; the `v0.1.0-alpha.2` file does
 not pass it through and works without it. It persists Hub state in the `hub-data` volume and explicitly
 provisions broad local demo grants. Use these flags only for an isolated demo.

@@ -91,9 +91,9 @@ sorrel change create -m "Add notes"
 
 # Give the agent its own lane (lane commands take the lane id)
 LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id)
-sorrel lane switch "$LANE"
-echo "agent edit" >> notes.txt
-sorrel diff
+sorrel lane switch "$LANE" &&
+echo "agent edit" >> notes.txt &&
+sorrel diff &&
 sorrel change create -m "Agent: extend notes"
 
 # Back on main, the agent's edit is not there until you merge it
@@ -102,7 +102,8 @@ sorrel merge "$LANE"
 sorrel log
 ```
 
-Without `jq`, copy the id from `sorrel lane list`.
+Without `jq`, set `LANE` to the id shown by `sorrel lane list`. The `&&` chain
+stops if the switch fails, so the edit is never recorded on the wrong lane.
 
 **3. Review in Sorrel Hub (optional, needs Docker)**
 
@@ -120,14 +121,18 @@ curl --proto '=https' --tlsv1.2 -fLO \
   https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml &&
 SORREL_VERSION=0.1.0-alpha.2 \
 SORREL_BIND_ADDRESS=127.0.0.1 \
+SORREL_HUB_PORT=3000 \
+SORREL_HUB_WEB_PORT=5180 \
 SORREL_HUB_AUTH=dev \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
 ```
 
-Continue only if that reports both containers healthy. If ports 3000 or 5180
-are already taken, stop here rather than pushing to whatever is listening.
+The ports are pinned so that values inherited from your shell cannot move the
+demo away from the addresses used below. Continue only if that reports both
+containers healthy. If ports 3000 or 5180 are already taken, startup fails;
+stop here rather than pushing to whatever is listening.
 
 ```sh
 # Back in sorrel-demo: push, then submit a lane as a review proposal
@@ -135,9 +140,9 @@ cd ../sorrel-demo
 sorrel remote add origin http://127.0.0.1:3000
 sorrel push origin
 LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id)
-sorrel lane switch "$LANE"
-echo "test plan" > tests.txt
-sorrel change create -m "Agent: add test plan"
+sorrel lane switch "$LANE" &&
+echo "test plan" > tests.txt &&
+sorrel change create -m "Agent: add test plan" &&
 sorrel lane submit --title "Add test plan"
 sorrel lane switch lane_main
 ```
