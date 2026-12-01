@@ -94,7 +94,12 @@ fresh mirror are never overwritten. Record, move or remove them, then export
 again. The export also stops if the Git index already has staged entries.
 Only missing files are written, with the exported bytes and no Git checkout
 filters; existing identical files and files outside the exported tree are left
-untouched.
+untouched. Exported paths that are unsafe as file names (such as `..` or an
+alias of `.git`), and Git symlinks or submodules, are refused. Files are written
+before the branch, HEAD and index change: if a write fails, for example because
+a file appeared at that path meanwhile, the destination stays without commits
+and the files already written stay in place. Fix the cause and export again to
+finish the checkout.
 
 ## Colocated sync
 

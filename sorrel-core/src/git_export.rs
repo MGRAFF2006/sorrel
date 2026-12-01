@@ -276,7 +276,7 @@ fn update_branch(
     let head_was_unborn = repo.head().is_err();
     // Plan the first checkout of a non-bare repository before moving any ref,
     // so a refused export leaves the destination repository unchanged.
-    let bootstrap_missing = match (head_was_unborn, repo.workdir()) {
+    let bootstrap = match (head_was_unborn, repo.workdir()) {
         (true, Some(workdir)) => {
             let entries = repo.index()?.len();
             if entries > 0 {
@@ -289,11 +289,15 @@ fn update_branch(
                     paths: plan.conflicts,
                 });
             }
-            Some(plan.missing)
+            Some((workdir, plan.missing))
         }
         _ => None,
     };
-    match repo.find_reference(&refname) {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_BOOTSTRAP_PLAN.take() {
+        hook();
+    }
+    let current = match repo.find_reference(&refname) {
         Ok(reference) => {
             let current = reference.peel_to_commit()?.id();
             if !force && current != oid && !repo.graph_descendant_of(oid, current)? {
@@ -303,25 +307,36 @@ fn update_branch(
                     exported: tip_sha.to_owned(),
                 });
             }
-            // Refuse a concurrent Git writer that moved the tip after validation.
+            Some(current)
+        }
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    // Write only the files that do not exist yet, with the exported bytes.
+    // Existing paths already hold those bytes; leaving them alone keeps
+    // checkout filters (for example autocrlf) and mode changes from rewriting
+    // them, and nothing outside the exported tree is touched. The files are
+    // written before the branch, HEAD and index change, so a write that fails
+    // part-way leaves an unborn repository: a retry finds the files written
+    // so far identical and creates the rest.
+    if let Some((workdir, missing)) = &bootstrap {
+        for file in missing {
+            write_missing_file(repo, workdir, file)?;
+        }
+    }
+    match current {
+        // Refuse a concurrent Git writer that moved the tip after validation.
+        Some(current) => {
             repo.reference_matching(&refname, oid, true, current, "sorrel git export")?;
         }
-        Err(error) if error.code() == git2::ErrorCode::NotFound => {
+        None => {
             repo.reference(&refname, oid, false, "sorrel git export")?;
         }
-        Err(error) => return Err(error.into()),
     }
     // Point HEAD at the branch when this is a fresh repo with no HEAD target yet.
     if head_was_unborn {
         repo.set_head(&refname)?;
-        // Write only the files that do not exist yet, with the exported bytes.
-        // Existing paths already hold those bytes; leaving them alone keeps
-        // checkout filters (for example autocrlf) and mode changes from
-        // rewriting them, and nothing outside the exported tree is touched.
-        if let Some(missing) = bootstrap_missing {
-            for file in &missing {
-                write_missing_file(repo, file)?;
-            }
+        if bootstrap.is_some() {
             // Align the index with the checked-out tree; otherwise a fresh
             // colocated repo is left with an empty index and the next `git
             // commit` would silently delete every exported file.
@@ -331,6 +346,14 @@ fn update_branch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once after the first checkout is planned, so tests can change the
+    /// working tree the way a concurrent writer would.
+    static AFTER_BOOTSTRAP_PLAN: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Working-tree paths for the first checkout of an exported commit.
@@ -344,19 +367,34 @@ struct CheckoutPlan {
 
 /// An exported file to create during the first checkout.
 struct MissingFile {
-    path: PathBuf,
+    /// `/`-separated path relative to the working tree. Every component was
+    /// checked with [`check_worktree_name`], so none contains a separator.
+    path: String,
     blob: git2::Oid,
     executable: bool,
 }
 
-/// Creates `file` with its exact blob bytes. `create_new` refuses anything
-/// that appeared at the path after planning instead of overwriting it.
-fn write_missing_file(repo: &git2::Repository, file: &MissingFile) -> GitExportResult<()> {
+/// Creates `file` under `workdir` with its exact blob bytes. Each parent
+/// directory is created one component at a time and must be a real
+/// directory, not a symlink, so the file cannot land outside the working
+/// tree even if a parent changed after planning (Git checks leading paths the
+/// same way). `create_new` refuses anything that appeared at the file's path
+/// instead of overwriting it.
+fn write_missing_file(
+    repo: &git2::Repository,
+    workdir: &Path,
+    file: &MissingFile,
+) -> GitExportResult<()> {
     let io_error = |error: io::Error| -> GitExportError {
-        git2::Error::from_str(&format!("{}: {error}", file.path.display())).into()
+        git2::Error::from_str(&format!("{}: {error}", file.path)).into()
     };
-    if let Some(parent) = file.path.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
+    let mut path = workdir.to_path_buf();
+    let mut components = file.path.split('/').peekable();
+    while let Some(name) = components.next() {
+        path.push(name);
+        if components.peek().is_some() {
+            ensure_real_directory(&path).map_err(io_error)?;
+        }
     }
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -367,14 +405,34 @@ fn write_missing_file(repo: &git2::Repository, file: &MissingFile) -> GitExportR
         options.mode(if file.executable { 0o777 } else { 0o666 });
     }
     let blob = repo.find_blob(file.blob)?;
-    let mut handle = options.open(&file.path).map_err(io_error)?;
+    let mut handle = options.open(&path).map_err(io_error)?;
     io::Write::write_all(&mut handle, blob.content()).map_err(io_error)
+}
+
+/// Creates `dir` if needed and requires it to be a directory, not a symlink.
+fn ensure_real_directory(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    if fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} is not a directory (or is a symlink)",
+            dir.display()
+        )))
+    }
 }
 
 /// Compares `tree` with the working tree under `dir`. A file with other
 /// bytes, or a directory, symlink or other entry where the tree has a file
 /// (or a non-directory where it has a directory), is a conflict. Absent files
-/// are recorded as missing; byte-identical files need no change.
+/// are recorded as missing; byte-identical files need no change. Entry names
+/// that are unsafe as working-tree file names, and entries other than
+/// regular files and directories, refuse the export before the working tree
+/// is read.
 fn plan_bootstrap_checkout(
     repo: &git2::Repository,
     tree: &git2::Tree<'_>,
@@ -387,29 +445,93 @@ fn plan_bootstrap_checkout(
             path: prefix.to_owned(),
             detail: "non-UTF-8 entry name".to_owned(),
         })?;
-        let path = dir.join(name);
         let display = format!("{prefix}{name}");
+        let unsupported = |detail: String| GitExportError::UnsupportedEntry {
+            path: display.clone(),
+            detail,
+        };
+        check_worktree_name(name, cfg!(windows)).map_err(unsupported)?;
+        let is_tree = match (entry.kind(), entry.filemode()) {
+            (Some(git2::ObjectType::Tree), _) => true,
+            (Some(git2::ObjectType::Blob), 0o100644 | 0o100755) => false,
+            (_, mode) => {
+                return Err(unsupported(format!(
+                    "cannot check out Git entry mode {mode:o}"
+                )))
+            }
+        };
+        let path = dir.join(name);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(git2::Error::from_str(&format!("{display}: {error}")).into()),
         };
-        match (entry.kind(), metadata) {
-            (Some(git2::ObjectType::Tree), metadata)
-                if metadata.as_ref().is_none_or(fs::Metadata::is_dir) =>
-            {
+        match (is_tree, metadata) {
+            (true, metadata) if metadata.as_ref().is_none_or(fs::Metadata::is_dir) => {
                 let subtree = repo.find_tree(entry.id())?;
                 plan_bootstrap_checkout(repo, &subtree, &path, &format!("{display}/"), plan)?;
             }
-            (Some(git2::ObjectType::Blob), None) => plan.missing.push(MissingFile {
-                path,
+            (false, None) => plan.missing.push(MissingFile {
+                path: display,
                 blob: entry.id(),
                 executable: entry.filemode() == 0o100755,
             }),
-            (Some(git2::ObjectType::Blob), Some(metadata))
+            (false, Some(metadata))
                 if metadata.is_file()
                     && git2::Oid::hash_file(git2::ObjectType::Blob, &path)? == entry.id() => {}
             _ => plan.conflicts.push(display),
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a Git tree entry name that is not a safe single file name inside
+/// the working tree, following the rules Git and libgit2 apply on checkout:
+/// no empty, `.` or `..` names, no separators or NUL, and no alias of `.git`
+/// on any platform (case-insensitive, NTFS short names, alternate streams,
+/// trailing dots or spaces, and HFS+ ignored characters). With
+/// `windows_rules`, backslashes, characters Windows reserves, trailing dots
+/// or spaces, and device names such as `CON` or `aux.txt` are rejected too.
+fn check_worktree_name(name: &str, windows_rules: bool) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("invalid file name {name:?}"));
+    }
+    if name.contains(['/', '\0']) {
+        return Err(format!("file name {name:?} contains a separator or NUL"));
+    }
+    // HFS+ ignores these code points when comparing names.
+    let folded: String = name
+        .chars()
+        .filter(|c| {
+            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .collect::<String>()
+        .to_lowercase();
+    let stream_base = folded.split(':').next().unwrap_or_default();
+    let trimmed = stream_base.trim_end_matches(['.', ' ']);
+    if trimmed == ".git" || trimmed == "git~1" {
+        return Err(format!(
+            "file name {name:?} would refer to the .git directory"
+        ));
+    }
+    if windows_rules {
+        if name.contains(|c: char| c < ' ' || "<>:\"\\|?*".contains(c)) {
+            return Err(format!(
+                "file name {name:?} contains a character Windows reserves"
+            ));
+        }
+        if name.ends_with(['.', ' ']) {
+            return Err(format!("file name {name:?} ends with a dot or space"));
+        }
+        let stem = folded.split('.').next().unwrap_or_default().trim_end();
+        let device = matches!(stem, "con" | "prn" | "aux" | "nul")
+            || ((stem.starts_with("com") || stem.starts_with("lpt"))
+                && stem.len() == 4
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if device {
+            return Err(format!(
+                "file name {name:?} is a reserved Windows device name"
+            ));
         }
     }
     Ok(())
@@ -799,14 +921,12 @@ mod tests {
     #[test]
     fn first_checkout_creates_missing_files_with_literal_names() {
         // Each name is exported alone, so it is the only file to create.
-        for name in [
-            "a\\b",
-            "star*",
-            "[x]",
-            "with space",
-            "-dash",
-            "nested/ä.txt",
-        ] {
+        let mut names = vec!["[x]", "with space", "-dash", "nested/ä.txt"];
+        // Windows cannot create these names.
+        if !cfg!(windows) {
+            names.extend(["a\\b", "star*"]);
+        }
+        for name in names {
             let store = InMemoryObjectStore::new();
             let tip = snapshot_of_files(&store, &[(name, b"content\n")]);
             let dest = TempDir::new().unwrap();
@@ -827,6 +947,173 @@ mod tests {
                 .collect();
             assert!(dirty.is_empty(), "{name}: working tree differs: {dirty:?}");
         }
+    }
+
+    /// Writes a tree object without libgit2's tree-builder name checks, as a
+    /// crafted or foreign Git commit can contain.
+    fn raw_tree(repo: &git2::Repository, entries: &[(&str, &str, git2::Oid)]) -> git2::Oid {
+        let mut bytes = Vec::new();
+        for (mode, name, oid) in entries {
+            bytes.extend_from_slice(format!("{mode} {name}\0").as_bytes());
+            bytes.extend_from_slice(oid.as_bytes());
+        }
+        repo.odb()
+            .unwrap()
+            .write(git2::ObjectType::Tree, &bytes)
+            .unwrap()
+    }
+
+    fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_name() == name {
+                found.push(path.clone());
+            }
+            if entry.file_type().unwrap().is_dir() {
+                found.extend(files_named(&path, name));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn first_checkout_refuses_entry_names_unsafe_for_the_worktree() {
+        for name in ["..", ".git", ".GIT", ".git.", "git~1", "a/b"] {
+            let outer = TempDir::new().unwrap();
+            let dest = outer.path().join("dest");
+            let repo = git2::Repository::init(&dest).unwrap();
+            // A mapped commit whose tree holds `<name>/escaped.txt`.
+            let blob = repo.blob(b"escaped\n").unwrap();
+            let inner = raw_tree(&repo, &[("100644", "escaped.txt", blob)]);
+            let root = raw_tree(&repo, &[("40000", name, inner)]);
+            let signature = git2::Signature::now("Crafted", "crafted@example.com").unwrap();
+            let commit = repo
+                .commit(
+                    None,
+                    &signature,
+                    &signature,
+                    "crafted",
+                    &repo.find_tree(root).unwrap(),
+                    &[],
+                )
+                .unwrap();
+            let store = InMemoryObjectStore::new();
+            let tip = snapshot_of_files(&store, &[("unused.txt", b"unused\n")]);
+            let mut options = GitExportOptions::new(&dest, tip);
+            options.snapshot_to_git.insert(tip, commit.to_string());
+
+            let error = git_export(&store, options).unwrap_err();
+
+            assert!(
+                files_named(outer.path(), "escaped.txt").is_empty(),
+                "{name}: nothing may be written"
+            );
+            assert!(
+                matches!(error, GitExportError::UnsupportedEntry { .. }),
+                "{name}: {error:?}"
+            );
+            assert!(repo.head().is_err(), "{name}: HEAD stays unborn");
+        }
+    }
+
+    #[test]
+    fn worktree_entry_names_follow_git_checkout_rules() {
+        for name in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\0b",
+            ".git",
+            ".Git",
+            ".git ",
+            "git~1",
+            ".git::$INDEX_ALLOCATION",
+        ] {
+            assert!(check_worktree_name(name, false).is_err(), "{name:?}");
+        }
+        for name in [
+            "a\\b",
+            "a:b",
+            "con",
+            "aux.txt",
+            "COM1",
+            "trailing.",
+            "trailing ",
+            "star*",
+        ] {
+            assert!(check_worktree_name(name, false).is_ok(), "{name:?}");
+            assert!(
+                check_worktree_name(name, true).is_err(),
+                "{name:?} on Windows"
+            );
+        }
+        for name in ["a.txt", ".gitignore", "git", "console", "com10", "nested ä"] {
+            assert!(check_worktree_name(name, true).is_ok(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn first_checkout_refused_late_leaves_the_destination_retryable() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("a.txt", b"a\n"), ("b.txt", b"b\n")]);
+        let dest = TempDir::new().unwrap();
+        let repo = git2::Repository::init(dest.path()).unwrap();
+        // `b.txt` appears after planning, while `a.txt` is still missing.
+        let late = dest.path().join("b.txt");
+        AFTER_BOOTSTRAP_PLAN.set(Some(Box::new(move || {
+            std::fs::write(late, b"local\n").unwrap();
+        })));
+
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).unwrap_err();
+
+        assert_eq!(
+            std::fs::read(dest.path().join("b.txt")).unwrap(),
+            b"local\n"
+        );
+        assert!(
+            repo.find_reference("refs/heads/main").is_err(),
+            "a refused checkout must not publish the branch"
+        );
+        assert!(repo.head().is_err(), "HEAD stays unborn");
+        assert_eq!(repo.index().unwrap().len(), 0);
+
+        // After the local file is moved away, a retry completes the checkout.
+        std::fs::remove_file(dest.path().join("b.txt")).unwrap();
+        git_export(&store, GitExportOptions::new(dest.path(), tip)).expect("retry");
+
+        assert_eq!(std::fs::read(dest.path().join("a.txt")).unwrap(), b"a\n");
+        assert_eq!(std::fs::read(dest.path().join("b.txt")).unwrap(), b"b\n");
+        let repo = git2::Repository::open(dest.path()).unwrap();
+        assert_eq!(repo.head().unwrap().shorthand().unwrap(), "main");
+        assert_eq!(repo.index().unwrap().len(), 2);
+        assert!(repo.statuses(None).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_checkout_does_not_follow_a_parent_symlinked_after_planning() {
+        let store = InMemoryObjectStore::new();
+        let tip = snapshot_of_files(&store, &[("dir/f.txt", b"f\n")]);
+        let outer = TempDir::new().unwrap();
+        let elsewhere = outer.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let dest = outer.path().join("dest");
+        let repo = git2::Repository::init(&dest).unwrap();
+        let link = dest.join("dir");
+        AFTER_BOOTSTRAP_PLAN.set(Some(Box::new(move || {
+            std::os::unix::fs::symlink(&elsewhere, link).unwrap();
+        })));
+
+        git_export(&store, GitExportOptions::new(&dest, tip)).unwrap_err();
+
+        assert!(
+            files_named(outer.path(), "f.txt").is_empty(),
+            "nothing is written through the symlink"
+        );
+        assert!(repo.head().is_err(), "HEAD stays unborn");
     }
 
     #[cfg(unix)]
