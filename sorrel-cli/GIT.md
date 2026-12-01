@@ -72,7 +72,7 @@ Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Branch to update (default `main`) |
+| `--branch <name>` | Branch to update (default: the branch checked out in the destination repository, else `main`) |
 | `--snapshot <id>` | Snapshot tip (default HEAD) |
 | `--force` | Allow a non-fast-forward update of the destination branch |
 | `--json` | Structured output |
@@ -128,7 +128,7 @@ Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Git branch to keep in sync (default `main`) |
+| `--branch <name>` | Git branch to keep in sync (default: the branch checked out in that repository, else `main`) |
 | `--force` | Restore the working tree even when it has uncommitted changes |
 | `--json` | Structured output (`status`: `up-to-date` / `pulled` / `pushed` / `diverged`) |
 

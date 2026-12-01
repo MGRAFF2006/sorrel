@@ -226,3 +226,42 @@ fn sync_refuses_dirty_worktree_on_pull() {
         "unexpected error: {stderr}"
     );
 }
+
+#[test]
+fn sync_and_export_default_to_the_checked_out_branch() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(synced["branch"], "master");
+
+    // The checked-out branch advanced; no unrelated `main` branch appeared,
+    // and Git sees the recorded file as committed rather than modified.
+    assert_eq!(
+        git_stdout(root, &["log", "-1", "--format=%s", "master"]).trim(),
+        "second"
+    );
+    assert_eq!(git_stdout(root, &["branch", "--list", "main"]).trim(), "");
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+
+    std::fs::write(root.join("a.txt"), b"three\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "third", "--json"]);
+    let exported = sorrel_json(root, &["git", "export", "--json"]);
+    assert_eq!(
+        git_stdout(root, &["log", "-1", "--format=%s", "master"]).trim(),
+        "third"
+    );
+    assert_eq!(git_stdout(root, &["branch", "--list", "main"]).trim(), "");
+    assert_eq!(exported["command"], "git export");
+}

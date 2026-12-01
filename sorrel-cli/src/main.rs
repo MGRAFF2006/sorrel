@@ -209,9 +209,10 @@ struct GitSyncArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Git branch to keep in sync.
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Git branch to keep in sync (default: the branch checked out in that
+    /// repository, otherwise `main`).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Restore the working tree even when it has uncommitted changes.
     #[arg(long)]
@@ -224,9 +225,10 @@ struct GitExportArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Branch to update (created if missing).
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Branch to update, created if missing (default: the branch checked out
+    /// in that repository, otherwise `main`).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Snapshot id to export (defaults to HEAD).
     #[arg(long)]
@@ -2167,7 +2169,7 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     }
 
     let mut options = GitExportOptions::new(&git_path, tip);
-    options.branch = args.branch;
+    options.branch = default_git_branch(&git_path, args.branch);
     options.snapshot_to_git = snapshot_to_git;
 
     let exported = to_io(git_export_with_force(&store, options, args.force))?;
@@ -2245,6 +2247,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
     } else {
         args.path.clone()
     };
+    let branch = default_git_branch(&git_path, args.branch);
 
     let RepoContext {
         store,
@@ -2255,20 +2258,18 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
     let head_id = head_snapshot_id(&head)?;
 
     let sha_map = load_git_sha_map()?;
-    let git_tip = git_branch_tip(&git_path, &args.branch);
+    let git_tip = git_branch_tip(&git_path, &branch);
 
     match (git_tip.as_deref(), head_id) {
         (None, None) => Err(io::Error::other(
             "nothing to sync: the Git branch does not exist and Sorrel HEAD is unborn",
         )),
         // Sorrel has history, the Git branch does not exist yet → bootstrap/push.
-        (None, Some(tip)) => {
-            git_sync_push(&store, &repo_id, &git_path, &args.branch, tip, &sha_map)
-        }
+        (None, Some(tip)) => git_sync_push(&store, &repo_id, &git_path, &branch, tip, &sha_map),
         // Git has history, Sorrel HEAD is unborn → pull everything.
         (Some(tip_sha), None) => {
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             git_sync_finish_pull(
                 &store,
                 &repo_id,
@@ -2280,7 +2281,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             Ok(git_sync_pulled_output(
                 &repo_id,
                 &git_path,
-                &args.branch,
+                &branch,
                 tip_sha,
                 &imported.head_snapshot.to_hex(),
                 &imported.commits,
@@ -2296,13 +2297,13 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                             "status": "up-to-date",
                             "repoId": repo_id,
                             "gitPath": git_path,
-                            "branch": args.branch,
+                            "branch": branch,
                             "headSnapshot": { "kind": "Snapshot", "id": head_snapshot.to_hex() },
                             "headGitSha": tip_sha,
                         }),
                         human: format!(
                             "Git mirror up to date (branch '{}' at {})",
-                            args.branch,
+                            branch,
                             &tip_sha[..12.min(tip_sha.len())]
                         ),
                     });
@@ -2313,7 +2314,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                         &store,
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         head_snapshot,
                         &sha_map,
                     );
@@ -2335,17 +2336,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                     return Ok(git_sync_pulled_output(
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         tip_sha,
                         &mapped.to_hex(),
                         &[],
                     ));
                 }
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &mapped)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &mapped)?;
                 return Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &mapped,
                     &lane_id,
@@ -2355,8 +2356,8 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             }
 
             // The Git tip is unmapped → Git gained new commits; import them.
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             let theirs = imported.head_snapshot;
             if to_io(is_descendant(&store, head_snapshot, theirs))?
                 || snapshot_is_empty_root(&store, &head_snapshot)?
@@ -2372,17 +2373,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                 Ok(git_sync_pulled_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     tip_sha,
                     &theirs.to_hex(),
                     &imported.commits,
                 ))
             } else {
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &theirs)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &theirs)?;
                 Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &theirs,
                     &lane_id,
@@ -2718,6 +2719,23 @@ fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
     } else {
         Some(sha)
     }
+}
+
+/// The branch Git export/sync uses when `--branch` is omitted: the branch
+/// checked out in the target repository (so a `master` checkout is not left
+/// behind while a new `main` advances), or `main` for a new or detached one.
+/// Only a repository rooted at `git_path` counts; a plain directory inside some
+/// other checkout must not inherit that checkout's branch.
+fn default_git_branch(git_path: &Path, explicit: Option<String>) -> String {
+    explicit
+        .or_else(|| {
+            let is_repository_root = git_path.join(".git").exists()
+                || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir());
+            is_repository_root
+                .then(|| git_checked_out_branch(git_path))
+                .flatten()
+        })
+        .unwrap_or_else(|| "main".to_owned())
 }
 
 /// Returns the branch checked out at `git_path`, if HEAD is a symbolic ref.
