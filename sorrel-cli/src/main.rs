@@ -2171,6 +2171,7 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     let mut options = GitExportOptions::new(&git_path, tip);
     options.branch = default_git_branch(&git_path, args.branch);
     options.snapshot_to_git = snapshot_to_git;
+    let checked_out_tip = git_guard_checked_out_index(&git_path, &options.branch)?;
 
     let exported = to_io(git_export_with_force(&store, options, args.force))?;
     let created = exported.commits.iter().filter(|c| c.created).count();
@@ -2202,6 +2203,9 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
         "gitToSnapshot": git_to_snapshot,
     });
     repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
+    if let Some(previous_tip) = checked_out_tip {
+        git_refresh_checked_out_index(&git_path, &previous_tip, &exported.head_git_sha)?;
+    }
 
     Ok(CommandOutput {
         json: json!({
@@ -2483,6 +2487,7 @@ fn git_sync_push(
     let mut options = GitExportOptions::new(git_path, tip);
     options.branch = branch.to_owned();
     options.snapshot_to_git = snapshot_to_git;
+    let checked_out_tip = git_guard_checked_out_index(git_path, branch)?;
     let exported = to_io(git_export(store, options))?;
 
     let mut merged = sha_map.clone();
@@ -2494,8 +2499,8 @@ fn git_sync_push(
     // Colocated checkouts keep the synced branch checked out; refresh the Git
     // index so `git status` stays clean after the ref moved (worktree already
     // matches the exported content).
-    if git_checked_out_branch(git_path).as_deref() == Some(branch) {
-        git_reset_index(git_path, &exported.head_git_sha);
+    if let Some(previous_tip) = checked_out_tip {
+        git_refresh_checked_out_index(git_path, &previous_tip, &exported.head_git_sha)?;
     }
 
     let created = exported.commits.iter().filter(|c| c.created).count();
@@ -2702,12 +2707,38 @@ fn write_git_sync_map(
     repo::write_json_atomic(&repo::git_map_path(), &value)
 }
 
+/// Environment variables that make `git` operate on a repository other than
+/// the one in its working directory (for example `GIT_DIR` exported by a Git
+/// hook or a wrapper script).
+const GIT_REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+];
+
+/// A `git` command for the repository at `git_path` itself, which is the one
+/// `git export` writes through libgit2, never one selected by the inherited
+/// environment.
+fn git_command(git_path: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.current_dir(git_path);
+    for name in GIT_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// Resolves the full SHA of `refs/heads/<branch>`, or `None` when the branch
 /// (or repository) does not exist.
 fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = git_command(git_path)
         .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .current_dir(git_path)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -2724,47 +2755,93 @@ fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
 /// The branch Git export/sync uses when `--branch` is omitted: the branch
 /// checked out in the target repository (so a `master` checkout is not left
 /// behind while a new `main` advances), or `main` for a new or detached one.
-/// Only a repository rooted at `git_path` counts; a plain directory inside some
-/// other checkout must not inherit that checkout's branch.
 fn default_git_branch(git_path: &Path, explicit: Option<String>) -> String {
     explicit
-        .or_else(|| {
-            let is_repository_root = git_path.join(".git").exists()
-                || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir());
-            is_repository_root
-                .then(|| git_checked_out_branch(git_path))
-                .flatten()
-        })
+        .or_else(|| git_checked_out_branch(git_path))
         .unwrap_or_else(|| "main".to_owned())
 }
 
-/// Returns the branch checked out at `git_path`, if HEAD is a symbolic ref.
+/// Returns the branch checked out in the repository rooted at `git_path`, if
+/// its HEAD is a symbolic ref to `refs/heads/...`. A plain directory inside
+/// some other checkout has no checked-out branch of its own.
 fn git_checked_out_branch(git_path: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(git_path)
+    let is_repository_root = git_path.join(".git").exists()
+        || (git_path.join("HEAD").is_file() && git_path.join("objects").is_dir());
+    if !is_repository_root {
+        return None;
+    }
+    // The full ref name: `--short` abbreviates to `heads/<name>` when a tag of
+    // the same name exists.
+    let output = git_command(git_path)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
+    let refname = String::from_utf8(output.stdout).ok()?;
+    refname
+        .trim_end_matches('\n')
+        .strip_prefix("refs/heads/")
+        .filter(|branch| !branch.is_empty())
+        .map(str::to_owned)
+}
+
+/// Guards moving `branch` when it is checked out in a non-bare repository at
+/// `git_path`: the index is refreshed to the new commit afterwards, so any
+/// staged change would otherwise be lost. Returns the current tip when the
+/// caller must refresh the index after the move (see
+/// [`git_refresh_checked_out_index`]); `None` when `branch` is not checked
+/// out there, or is still unborn (the export checks it out itself).
+fn git_guard_checked_out_index(git_path: &Path, branch: &str) -> io::Result<Option<String>> {
+    if !git_path.join(".git").exists()
+        || git_checked_out_branch(git_path).as_deref() != Some(branch)
+    {
+        return Ok(None);
+    }
+    let Some(tip) = git_branch_tip(git_path, branch) else {
+        return Ok(None);
+    };
+    let status = git_command(git_path)
+        .args(["diff", "--cached", "--quiet", &tip, "--"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(Some(tip)),
+        Some(1) => Err(io::Error::other(format!(
+            "the Git index in {} has staged changes on checked-out branch '{branch}'; \
+             commit or unstage them in Git first (`git reset` keeps the files), \
+             or pass --branch to update a different branch",
+            git_path.display()
+        ))),
+        _ => Err(io::Error::other(format!(
+            "could not inspect the Git index in {}",
+            git_path.display()
+        ))),
     }
 }
 
-/// Best-effort `git reset --mixed <sha>` to refresh a colocated index after the
-/// checked-out branch ref moved (the worktree already matches the new commit).
-fn git_reset_index(git_path: &Path, sha: &str) {
-    let _ = std::process::Command::new("git")
+/// `git reset --mixed <sha>` after the checked-out branch moved from
+/// `previous_tip`, so Git does not present the old tree as staged changes.
+/// The working tree is left untouched; the guard ensured nothing was staged.
+fn git_refresh_checked_out_index(git_path: &Path, previous_tip: &str, sha: &str) -> io::Result<()> {
+    if previous_tip == sha {
+        return Ok(());
+    }
+    let output = git_command(git_path)
         .args(["reset", "--quiet", "--mixed", sha])
-        .current_dir(git_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "updated the Git branch, but refreshing the Git index in {} failed ({}); \
+             run `git reset --mixed {sha}` there",
+            git_path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
 }
 
 fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {

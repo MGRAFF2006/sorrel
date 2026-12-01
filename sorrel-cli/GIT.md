@@ -85,6 +85,13 @@ destination does not authorize an overwrite. Failed ancestry checks leave the
 destination branch and Sorrel mapping unchanged; newly generated Git objects
 may remain unreachable in the destination object database.
 
+When the updated branch is checked out in a non-bare destination, export also
+resets that repository's Git index to the new commit (like `git reset
+--mixed`), leaving its working tree untouched, so Git does not present the
+previous tree as staged changes. Because that reset would drop anything staged
+in Git, export refuses to move a checked-out branch while its index has staged
+changes; commit or unstage them in Git first, or pass `--branch`.
+
 ## Colocated sync
 
 Once a mapping exists (created by `git import` or `git export`), `sorrel git
@@ -121,8 +128,9 @@ Notes:
   history, and a fresh (empty) Sorrel workspace adopts the Git history.
 - Pulling refuses to overwrite uncommitted working-tree changes unless
   `--force` is passed.
-- In a colocated checkout the Git index is refreshed after a push so
-  `git status` stays clean.
+- When the synced branch is checked out, the Git index is refreshed after a
+  push so `git status` stays clean. A push refuses to move a checked-out branch
+  while its Git index has staged changes, which that refresh would drop.
 
 Flags:
 

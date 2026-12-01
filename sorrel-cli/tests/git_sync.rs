@@ -264,4 +264,158 @@ fn sync_and_export_default_to_the_checked_out_branch() {
     );
     assert_eq!(git_stdout(root, &["branch", "--list", "main"]).trim(), "");
     assert_eq!(exported["command"], "git export");
+    // Moving the checked-out branch refreshes the Git index too: no staged
+    // reversal of the exported change is left for a plain `git commit`.
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
+}
+
+/// Runs `sorrel` expecting failure and returns its stderr.
+fn sorrel_failure(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::cargo_bin("sorrel")
+        .expect("sorrel binary")
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run sorrel");
+    assert!(
+        !output.status.success(),
+        "sorrel {args:?} unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn default_branch_ignores_a_tag_with_the_same_name() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(
+        root,
+        &["init", "--quiet", "--initial-branch", "topic/slash"],
+    );
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    git(root, &["tag", "topic/slash"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["branch"], "topic/slash");
+
+    std::fs::write(root.join("a.txt"), b"three\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "third", "--json"]);
+    let exported = sorrel_json(root, &["git", "export", "--json"]);
+    assert_eq!(exported["branch"], "topic/slash");
+
+    assert_eq!(
+        git_stdout(
+            root,
+            &["log", "-1", "--format=%s", "refs/heads/topic/slash"]
+        )
+        .trim(),
+        "third"
+    );
+    assert_eq!(
+        git_stdout(root, &["for-each-ref", "refs/heads/heads"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn default_branch_comes_from_the_destination_not_an_inherited_git_dir() {
+    let source_temp = TempDir::new().expect("source");
+    let source = source_temp.path();
+    let dest_temp = TempDir::new().expect("dest");
+    let dest = dest_temp.path();
+    let other_temp = TempDir::new().expect("other");
+    let other = other_temp.path();
+    git(dest, &["init", "--quiet", "--initial-branch", "trunk"]);
+    git(other, &["init", "--quiet", "--initial-branch", "elsewhere"]);
+
+    sorrel_json(source, &["init", "--json"]);
+    std::fs::write(source.join("a.txt"), b"one\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "first", "--json"]);
+
+    let run = |args: &[&str]| -> Value {
+        let output = Command::cargo_bin("sorrel")
+            .expect("sorrel binary")
+            .current_dir(source)
+            .env("GIT_DIR", other.join(".git"))
+            .args(args)
+            .output()
+            .expect("run sorrel");
+        assert!(
+            output.status.success(),
+            "sorrel {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).expect("json stdout")
+    };
+    let dest_arg = dest.to_str().unwrap();
+    let exported = run(&["git", "export", dest_arg, "--json"]);
+    assert_eq!(exported["branch"], "trunk");
+
+    std::fs::write(source.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(source, &["change", "create", "-m", "second", "--json"]);
+    let synced = run(&["git", "sync", dest_arg, "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(synced["branch"], "trunk");
+
+    assert_eq!(
+        git_stdout(dest, &["log", "-1", "--format=%s", "refs/heads/trunk"]).trim(),
+        "second"
+    );
+    assert_eq!(
+        git_stdout(dest, &["for-each-ref", "--format=%(refname)", "refs/heads"]).trim(),
+        "refs/heads/trunk"
+    );
+    assert_eq!(git_stdout(other, &["for-each-ref"]).trim(), "");
+}
+
+#[test]
+fn sync_and_export_refuse_to_move_a_checked_out_branch_over_staged_changes() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    git(root, &["init", "--quiet", "--initial-branch", "master"]);
+    std::fs::write(root.join("a.txt"), b"one\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    git(root, &["commit", "--quiet", "-m", "first"]);
+    sorrel_json(root, &["git", "import", "--json"]);
+
+    // Staged-only Git content that differs from both the old and the new tip.
+    std::fs::write(root.join("a.txt"), b"staged\n").unwrap();
+    git(root, &["add", "a.txt"]);
+    std::fs::write(root.join("a.txt"), b"two\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "second", "--json"]);
+    let before = git_stdout(root, &["rev-parse", "refs/heads/master"]);
+
+    for args in [
+        &["git", "sync", "--json"][..],
+        &["git", "export", "--json"][..],
+    ] {
+        let stderr = sorrel_failure(root, args);
+        assert!(
+            stderr.contains("staged changes"),
+            "unexpected error: {stderr}"
+        );
+        assert_eq!(
+            git_stdout(root, &["rev-parse", "refs/heads/master"]),
+            before
+        );
+        assert_eq!(git_stdout(root, &["show", ":a.txt"]), "staged\n");
+    }
+
+    // Once Git's staging is cleared, sync moves the branch and the index.
+    git(root, &["reset", "--quiet"]);
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(
+        git_stdout(root, &["status", "--porcelain", "--", "a.txt"]).trim(),
+        ""
+    );
 }
