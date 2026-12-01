@@ -803,7 +803,7 @@ fn operation_log_output() -> io::Result<CommandOutput> {
 }
 
 fn require_clean_recovery(context: &RepoContext) -> io::Result<ObjectId> {
-    if repo::merge_state_path().exists() {
+    if repo::merge_in_progress() {
         return Err(io::Error::other(
             "pending merge; continue or abort it before checkpoint/recovery commands",
         ));
@@ -914,6 +914,9 @@ fn init_output() -> io::Result<CommandOutput> {
             human: format!("Sorrel repository {repo_id} already initialized in .sorrel"),
         });
     }
+    // A leftover MERGE_STATE without a manifest belongs to an unknown merge;
+    // never publish a fresh HEAD underneath it.
+    refuse_during_pending_merge("initializing")?;
 
     fs::create_dir_all(repo::sorrel_dir().join(repo::SLICES_DIR))?;
     fs::create_dir_all(repo::registry_dir(repo::LANES_DIR))?;
@@ -1008,7 +1011,12 @@ fn status_output() -> io::Result<CommandOutput> {
     // `.sorrel/`) and diff it against HEAD.
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
     let merge_in_progress = repo::merge_in_progress();
-    let conflicts = if merge_in_progress {
+    // A damaged MERGE_STATE (directory, symlink) still blocks writers as a
+    // pending merge, but has no conflicts to count. Report it instead of
+    // failing, so status keeps describing the working tree.
+    let merge_state_error =
+        (merge_in_progress && !merge_state_is_regular_file()).then_some(MERGE_STATE_NOT_REGULAR);
+    let conflicts = if merge_in_progress && merge_state_error.is_none() {
         let merge_result = repo::load_merge_state()?
             .ok_or_else(|| io::Error::other("MERGE_STATE has no merge result id"))?;
         let merge_result_id = merge_result
@@ -1021,7 +1029,7 @@ fn status_output() -> io::Result<CommandOutput> {
         0
     };
 
-    let (worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
+    let (mut worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
         head_snapshot_id(head)
             .transpose()
             .map(|id| id.map(|id| (head, id)))
@@ -1066,7 +1074,10 @@ fn status_output() -> io::Result<CommandOutput> {
     } else {
         format!("Sorrel repository {repo_id} on lane {lane}: clean")
     };
-    if merge_in_progress {
+    if let Some(error) = merge_state_error {
+        worktree_json["mergeStateError"] = json!(error);
+        human.push_str(&format!("; {error}"));
+    } else if merge_in_progress {
         human.push_str(&format!(
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
@@ -1134,7 +1145,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
             Some(&mut stat_cache),
         )?
     } else {
-        if repo::merge_state_path().exists() {
+        if repo::merge_in_progress() {
             return Err(io::Error::other(
                 "cannot selectively record during a pending merge; use `sorrel merge --continue`",
             ));
@@ -2023,6 +2034,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
     };
 
     let colocated = fs::canonicalize(&git_path)? == fs::canonicalize(".")?;
+    refuse_during_pending_merge("importing from Git")?;
 
     let created_workspace = if !repo::is_initialized() {
         let _ = init_output()?;
@@ -2037,7 +2049,6 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         head,
         ..
     } = open_repo()?;
-    refuse_during_pending_merge("importing from Git")?;
 
     if !args.force {
         if repo::git_map_path().is_file() {
@@ -2180,6 +2191,9 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
         head,
         ..
     } = open_repo()?;
+    // A first export into this checkout's own Git repository writes working
+    // files, which would mix into a partial conflict resolution.
+    refuse_during_pending_merge("exporting to Git")?;
 
     let tip = if let Some(hex) = args.snapshot.as_deref() {
         to_io(parse_object_id_hex(hex))?
@@ -2833,6 +2847,7 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
             "no merge in progress (`.sorrel/MERGE_STATE` not found)",
         ));
     }
+    require_regular_merge_state()?;
 
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
@@ -2858,6 +2873,24 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     })
 }
 
+/// Refuses to act on a MERGE_STATE that is not a regular file: it blocks
+/// other commands as a pending merge, but cannot describe one.
+fn require_regular_merge_state() -> io::Result<()> {
+    if fs::symlink_metadata(repo::merge_state_path())?.is_file() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{MERGE_STATE_NOT_REGULAR}. The working tree was left unchanged"
+    )))
+}
+
+const MERGE_STATE_NOT_REGULAR: &str =
+    "`.sorrel/MERGE_STATE` is not a regular file; inspect and remove it manually";
+
+fn merge_state_is_regular_file() -> bool {
+    fs::symlink_metadata(repo::merge_state_path()).is_ok_and(|meta| meta.is_file())
+}
+
 fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
@@ -2865,6 +2898,9 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
         store,
     } = open_repo()?;
     repo::ensure_heads_migrated()?;
+    if repo::merge_in_progress() {
+        require_regular_merge_state()?;
+    }
 
     let state = repo::load_merge_state_record()?.ok_or_else(|| {
         io::Error::other("no merge in progress (`.sorrel/MERGE_STATE` not found)")
