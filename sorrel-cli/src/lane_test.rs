@@ -163,13 +163,13 @@ pub fn run(args: LaneTestArgs, directory: TempDir, parts: &[Tip]) -> io::Result<
 #[cfg(unix)]
 fn make_removable(directory: &Path) -> io::Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
+    // Not true for links, whose targets must stay as they are.
+    if !fs::symlink_metadata(directory)?.is_dir() {
+        return Ok(());
+    }
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        // Not true for links, whose targets must stay as they are.
-        if entry.file_type()?.is_dir() {
-            make_removable(&entry.path())?;
-        }
+        make_removable(&entry?.path())?;
     }
     Ok(())
 }
