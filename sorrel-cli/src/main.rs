@@ -662,7 +662,7 @@ struct RemoteAddArgs {
     /// Sync transport base URL.
     url: String,
 
-    /// Remote repository id (defaults to local manifest repoId).
+    /// Remote repository id (defaults to the `repoId` that `sorrel status --json` shows).
     #[arg(long)]
     repo_id: Option<String>,
 }

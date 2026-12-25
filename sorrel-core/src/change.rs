@@ -213,13 +213,13 @@ pub fn differ_only_in_modes(
     one: &ObjectId,
     other: &ObjectId,
 ) -> ChangeResult<bool> {
-    let files = crate::read_snapshot_files(store, one)?;
-    let others = crate::read_snapshot_files(store, other)?;
-    let changes = snapshot_diff(store, one, other)?.changes;
-    Ok(files == others
-        && changes
-            .iter()
-            .all(|change| files.contains_key(&change.path)))
+    let contents = |id| -> ChangeResult<Vec<_>> {
+        Ok(snapshot_entry_fingerprints(store, id)?
+            .into_iter()
+            .map(|(path, entry)| (path, entry.entry_type, entry.object))
+            .collect())
+    };
+    Ok(contents(one)? == contents(other)?)
 }
 
 /// Creates and stores a deterministic change object from two snapshots.

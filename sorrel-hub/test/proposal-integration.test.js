@@ -589,6 +589,10 @@ test('a default submission integrates its snapshot into the ref the CLI publishe
   const other = await f.call(`${endpoint}/integration`, {});
   assert.equal(other.status, 409);
   assert.match(other.error.message, /source ref lane_feature is not at the snapshot of this proposal/);
+  // Nor is a binding for it that an older Hub has prepared.
+  const stored = f.store.proposalBindings.get(path.basename(endpoint));
+  f.store.storeRecord('proposalBindings', { ...stored, binding: { ...stored.binding, inputs: { ...stored.binding.inputs, sourceSnapshot: f.ids.base } } });
+  assert.match((await review.integrate(endpoint, b)).error.message, /is not at the snapshot of this proposal/);
   removeRef(f, 'lane_feature');
 
   b = await review.ready(endpoint);

@@ -87,6 +87,12 @@ export function createProposalIntegration(store, options) {
       review: { proposal, workflows: (proposal.workflowRunIds ?? []).map(id => store.getWorkflowRun(id)),
         comments: store.listReviewComments({ proposalId: proposal.id }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) } };
   }
+  /** A submission is about one snapshot. Other proposals follow their ref. */
+  function checkSubmitted(proposal, { sourceRef, sourceSnapshot }) {
+    if (proposal.metadata?.submittedVia === LANE_SUBMIT && proposal.sourceSnapshot !== sourceSnapshot) {
+      throw blocked(`source ref ${sourceRef} is not at the snapshot of this proposal; submit the lane again, or publish that snapshot there`);
+    }
+  }
   function request(context, proposal, operation, extra = {}) {
     const inputs = proposalInputs(proposal);
     return { operation, root: path.join(store.sync.rootDir, encodePathSegment(inputs.repoId)), inputs,
@@ -168,6 +174,7 @@ export function createProposalIntegration(store, options) {
       if (completed) throw blocked('proposal already has a publication receipt');
       const binding = lookup('proposalBindings', proposalId)?.binding;
       if (!binding || binding.id !== body.bindingId || binding.inputs.targetSnapshot !== body.expectedTargetSnapshot) throw blocked('binding or expected target mismatch');
+      checkSubmitted(proposal, binding.inputs);
       const evaluation = request(context, proposal, 'integrate', evidence(binding));
       const evaluatedInputs = JSON.stringify(evaluation);
       const result = await coreIntegration(evaluation, context.datasetLease);
@@ -201,12 +208,7 @@ export function createProposalIntegration(store, options) {
       fields(body, []);
       if (!['open', 'approved'].includes(proposal.status)) throw blocked('open the proposal before preparing integration');
       const preparation = request(context, proposal, 'prepare', { nonce: randomUUID() });
-      const { sourceRef, sourceSnapshot } = preparation.inputs;
-      // Other proposals follow their ref. A submission is about one snapshot.
-      const isSubmission = proposal.metadata?.submittedVia === LANE_SUBMIT;
-      if (isSubmission && proposal.sourceSnapshot !== sourceSnapshot) {
-        throw blocked(`source ref ${sourceRef} is not at the snapshot of this proposal; submit the lane again, or publish that snapshot there`);
-      }
+      checkSubmitted(proposal, preparation.inputs);
       const result = await coreIntegration(preparation, context.datasetLease);
       write('proposalBindings', { id: proposalId, binding: result.binding });
       return sendJson(response, 201, { data: { state: result.binding.conflicts.length ? 'conflicted' : 'prepared', binding: publicBinding(result.binding) } });

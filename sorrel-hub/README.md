@@ -564,11 +564,12 @@ Proposal records may carry lane-submit fields: `syncRepoId`, `sourceLane`,
 
 - `POST /collaboration/lane-submit` — create (or reuse) an open proposal for a
   lane tip. Required: `projectId`, `title`, `sourceLane`, `sourceSnapshot`.
-  Optional: `syncRepoId`, `targetLane`, `targetSnapshot`, `exactTarget`,
+  Optional: `syncRepoId`, `targetLane`, `targetBranch`, `targetSnapshot`, `exactTarget`,
   `authorPrincipal`, Core refs.
   Idempotent for the same `projectId` + `syncRepoId` + `sourceLane` +
-  `sourceSnapshot` + `targetLane`, and with `exactTarget: true` also the same
-  `targetSnapshot`, while status is `open` or `draft` (`{ data, reused }`).
+  `sourceSnapshot` + `targetLane` + `targetBranch`, and with `exactTarget: true` also the same
+  `targetSnapshot`, while status is `open` or `draft` (`{ data, reused }`). Proposals
+  made in other ways are not reused, as they follow their source ref.
 - `GET /collaboration/proposal-summary?projectId=&syncRepoId=` — counts by
   status plus open/draft list.
 

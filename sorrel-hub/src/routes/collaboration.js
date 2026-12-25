@@ -80,9 +80,8 @@ async function laneSubmit(request, response, context) {
   const trimmed = (value) => (typeof value === 'string' ? value.trim() : value ?? undefined);
   const targetLane = trimmed(body.targetLane) ?? 'lane_main';
   const targetSnapshot = trimmed(body.targetSnapshot);
-  const defaultBranch = targetLane === 'lane_main' ? 'main' : targetLane;
-  const targetBranch = trimmed(body.targetBranch) ?? defaultBranch;
-  // Prefer reusing an open/draft proposal for the same lane tip and target.
+  const targetBranch = trimmed(body.targetBranch) ?? (targetLane === 'lane_main' ? 'main' : targetLane);
+  // Prefer reusing an open/draft submission of the same lane tip and target.
   const existing = store
     .listProposals({
       projectId: projectId.trim(),
@@ -94,7 +93,9 @@ async function laneSubmit(request, response, context) {
         proposal.syncRepoId === syncRepoId &&
         proposal.sourceSnapshot === sourceSnapshot.trim() &&
         proposal.targetLane === targetLane &&
-        (proposal.targetBranch ?? defaultBranch) === targetBranch &&
+        proposal.targetBranch === targetBranch &&
+        // Others follow their source ref instead of being about this snapshot.
+        proposal.metadata?.submittedVia === LANE_SUBMIT &&
         // Lanes of a stack ask for a review against exactly this state of the target.
         (body.exactTarget !== true ||
           proposal.targetSnapshot === targetSnapshot) &&

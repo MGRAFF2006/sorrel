@@ -264,11 +264,17 @@ test('lane-submit creates open proposal and reuses same tip', async () => {
     assert.equal((await submit({ targetBranch: ' release ' })).status, 200);
     assert.equal((await submit({}).then((r) => r.json())).data.targetBranch, 'main');
 
+    // A proposal that was made otherwise follows its source ref and is not reused.
+    const lane = { sourceLane: 'lane_ref' };
+    assert.equal((await postJson(`${baseUrl}/admin/proposals`, { ...payload, ...lane, targetBranch: 'main', status: 'open' })).status, 201);
+    assert.equal((await submit(lane)).status, 201);
+    assert.equal((await submit(lane)).status, 200);
+
     const summary = await fetch(
       `${baseUrl}/collaboration/proposal-summary?projectId=${project.id}`,
     ).then((r) => r.json());
-    assert.equal(summary.data.total, 5);
-    assert.equal(summary.data.byStatus.open, 5);
+    assert.equal(summary.data.total, 7);
+    assert.equal(summary.data.byStatus.open, 7);
   });
 });
 
