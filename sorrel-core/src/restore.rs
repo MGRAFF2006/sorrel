@@ -1,14 +1,17 @@
 //! Undoing a working-tree restore that did not finish.
 //!
-//! A restore replaces each file in one step, so an interrupted one leaves every
-//! path with either its old or its new content. Anything else was written by
-//! someone else and is kept.
+//! What stood at the affected paths is recorded first. A restore replaces each
+//! file in one step, so an interrupted one leaves every path with either its
+//! old or its new content. Anything else was written by someone else and is
+//! kept.
 
 use crate::snapshot::{
-    read_blob, read_snapshot, read_tree, replace_file, safe_target_path, EntryMode, EntryType,
-    SnapshotError, SnapshotResult,
+    blob_id, file_mode, parse_object_id, read_blob, read_snapshot, read_tree,
+    replace_file_with_mode, safe_target_path, EntryMode, EntryType, FileMode, SnapshotError,
+    SnapshotResult,
 };
 use crate::{ObjectId, ObjectStore};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -72,92 +75,259 @@ fn look(root: &Path, relative: &Path) -> SnapshotResult<Found> {
     Ok(found)
 }
 
-/// Puts the working tree at `root` back to snapshot `from` after a restore of
-/// `to`, followed by writing `extra` files (path → blob), stopped anywhere.
+/// What stood at a path before a restore changed it. Modes are Unix permission
+/// bits, 0 elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Original {
+    /// Nothing.
+    Missing,
+    /// A directory.
+    Directory {
+        /// Permission bits.
+        mode: u32,
+    },
+    /// A regular file.
+    File {
+        /// Permission bits.
+        mode: u32,
+        /// Object id of its content as a blob.
+        blob: String,
+        /// The content is not in the object store but in the `saved` directory,
+        /// in a file with that id as its name.
+        saved: bool,
+    },
+}
+
+/// Affected paths, relative to the restored directory.
+pub type Originals = BTreeMap<PathBuf, Original>;
+
+/// Records what stands at every path that restoring `to` over `from` and then
+/// writing `extra` files (path → blob) would change.
 ///
-/// Only paths with content that the restore wrote or removed are changed. The
-/// returned paths differ from both sides and were left alone. Can be repeated
-/// if it is itself interrupted. `scratch` is as for
-/// [`crate::restore_snapshot_replacing`].
-pub fn undo_restore(
+/// Unrecorded file contents are copied to `saved`, an existing private
+/// directory, rather than to the object store: they may be secret.
+pub fn record_originals(
     store: &impl ObjectStore,
     root: &Path,
     from: &ObjectId,
     to: &ObjectId,
     extra: &BTreeMap<PathBuf, ObjectId>,
-    scratch: &Path,
-) -> SnapshotResult<Vec<PathBuf>> {
+    saved: &Path,
+) -> SnapshotResult<Originals> {
     let old = read_entries(store, from)?;
     let new = read_entries(store, to)?;
-    let mut kept = BTreeSet::new();
-    let written = |path: &Path, content: &[u8]| -> SnapshotResult<bool> {
-        let ids = new.files.get(path).map(|(id, _)| id);
-        for id in ids.into_iter().chain(extra.get(path)) {
-            if read_blob(store, id)?.content == content {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
-
-    for path in new.files.keys().chain(extra.keys()) {
+    let mut originals = Originals::new();
+    for path in old
+        .directories
+        .iter()
+        .map(PathBuf::as_path)
+        .chain(directories_for(&new, extra))
+    {
+        let original = match look(root, path)? {
+            Found::Directory => Original::Directory {
+                mode: permission_bits(&root.join(path))?,
+            },
+            Found::Missing | Found::Blocked => Original::Missing,
+            // Replaced by a directory, and recorded with the files, or not
+            // touched at all.
+            Found::File(_) | Found::Other => continue,
+        };
+        originals.insert(path.to_owned(), original);
+    }
+    for path in old.files.keys().chain(new.files.keys()).chain(extra.keys()) {
         let target = safe_target_path(root, path)?;
-        if old.files.contains_key(path) {
+        let original = match look(root, path)? {
+            Found::Missing | Found::Blocked => Original::Missing,
+            Found::Directory => Original::Directory {
+                mode: permission_bits(&target)?,
+            },
+            Found::Other => return Err(SnapshotError::UnsupportedFileType { path: target }),
+            Found::File(content) => {
+                let id = blob_id(&content);
+                if !extra.contains_key(path)
+                    && new.files.get(path) == Some(&(id, file_mode(&target)?))
+                {
+                    continue;
+                }
+                let recorded = old.files.get(path).is_some_and(|(old, _)| *old == id);
+                if !recorded {
+                    save(&saved.join(id.to_hex()), &content)?;
+                }
+                Original::File {
+                    mode: permission_bits(&target)?,
+                    blob: id.to_hex(),
+                    saved: !recorded,
+                }
+            }
+        };
+        originals.insert(path.clone(), original);
+    }
+    Ok(originals)
+}
+
+/// Directories that exist once `new` and `extra` are written.
+fn directories_for<'a>(
+    new: &'a Entries,
+    extra: &'a BTreeMap<PathBuf, ObjectId>,
+) -> impl Iterator<Item = &'a Path> {
+    new.directories.iter().map(PathBuf::as_path).chain(
+        extra
+            .keys()
+            .flat_map(|path| path.ancestors().skip(1))
+            .filter(|path| !path.as_os_str().is_empty()),
+    )
+}
+
+#[cfg(unix)]
+fn permission_bits(path: &Path) -> SnapshotResult<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::symlink_metadata(path).map_err(|source| SnapshotError::io(path, source))?;
+    Ok(metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn permission_bits(_path: &Path) -> SnapshotResult<u32> {
+    Ok(0)
+}
+
+fn save(path: &Path, content: &[u8]) -> SnapshotResult<()> {
+    use io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(content))
+        .map_err(|source| SnapshotError::io(path, source))
+}
+
+/// Creates a directory nobody else can enter until it has its final mode.
+fn create_private_dir(path: &Path) -> SnapshotResult<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    #[cfg(not(unix))]
+    let builder = &mut builder;
+    builder
+        .create(path)
+        .map_err(|source| SnapshotError::io(path, source))
+}
+
+/// Puts back what `originals` recorded at `root`, after a restore of `to` and
+/// writing `extra` stopped anywhere.
+///
+/// Only paths with content that the restore wrote or removed are changed. The
+/// returned paths have other content and were left alone. Can be repeated if it
+/// is itself interrupted. `scratch` is as for
+/// [`crate::restore_snapshot_replacing`].
+pub fn undo_restore(
+    store: &impl ObjectStore,
+    root: &Path,
+    originals: &Originals,
+    to: &ObjectId,
+    extra: &BTreeMap<PathBuf, ObjectId>,
+    saved: &Path,
+    scratch: &Path,
+) -> SnapshotResult<Vec<PathBuf>> {
+    let new = read_entries(store, to)?;
+    let created: BTreeSet<&Path> = directories_for(&new, extra).collect();
+    let written = |path: &Path, content: &[u8]| {
+        let id = blob_id(content);
+        new.files.get(path).is_some_and(|(new, _)| *new == id) || extra.get(path) == Some(&id)
+    };
+    let mut kept = BTreeSet::new();
+
+    for (path, original) in originals {
+        if matches!(original, Original::File { .. }) {
             continue;
         }
+        let target = safe_target_path(root, path)?;
         match look(root, path)? {
             Found::Missing | Found::Blocked => {}
-            Found::File(content) if written(path, &content)? => {
+            Found::Directory if *original != Original::Missing || created.contains(&**path) => {}
+            Found::File(content) if written(path, &content) => {
                 fs::remove_file(&target).map_err(|source| SnapshotError::io(&target, source))?;
             }
-            // The old snapshot may have a directory here.
-            Found::Directory if old.directories.contains(path) => {}
-            _ => {
+            Found::File(_) | Found::Directory | Found::Other => {
                 kept.insert(path.clone());
             }
         }
     }
     // Deepest first. A directory that still holds something stays.
-    let mut added: BTreeSet<&Path> = new.directories.iter().map(PathBuf::as_path).collect();
-    added.extend(extra.keys().flat_map(|path| path.ancestors().skip(1)));
-    for path in added.into_iter().rev() {
-        if path.as_os_str().is_empty() || old.directories.contains(path) {
-            continue;
-        }
-        if matches!(look(root, path)?, Found::Directory) {
+    for path in created.iter().rev() {
+        let added = originals
+            .get(*path)
+            .is_some_and(|original| !matches!(original, Original::Directory { .. }));
+        if added && matches!(look(root, path)?, Found::Directory) {
             let _ = fs::remove_dir(root.join(path));
         }
     }
 
-    for path in &old.directories {
-        match look(root, path)? {
-            Found::Directory => {}
-            Found::Missing => {
-                let target = safe_target_path(root, path)?;
-                fs::create_dir(&target).map_err(|source| SnapshotError::io(&target, source))?;
-            }
-            Found::File(_) | Found::Blocked | Found::Other => {
-                kept.insert(path.clone());
+    for (path, original) in originals {
+        if let Original::Directory { .. } = original {
+            match look(root, path)? {
+                Found::Directory => {}
+                Found::Missing => create_private_dir(&safe_target_path(root, path)?)?,
+                Found::File(_) | Found::Blocked | Found::Other => {
+                    kept.insert(path.clone());
+                }
             }
         }
     }
-    for (path, (id, mode)) in &old.files {
-        let content = read_blob(store, id)?.content;
+    for (path, original) in originals {
+        let Original::File {
+            mode,
+            blob,
+            saved: is_saved,
+        } = original
+        else {
+            continue;
+        };
+        let id: ObjectId = parse_object_id(blob)?;
         let restore = match look(root, path)? {
-            // A restore never leaves a path missing that both sides have.
+            // A restore never leaves a path missing that it writes over.
             Found::Missing => !new.files.contains_key(path),
-            Found::File(current) => current == content || written(path, &current)?,
+            Found::File(current) => blob_id(&current) == id || written(path, &current),
             Found::Directory | Found::Blocked | Found::Other => false,
         };
-        if restore {
-            replace_file(
-                &safe_target_path(root, path)?,
-                &content,
-                Some(*mode),
-                scratch,
-            )?;
-        } else {
+        if !restore {
             kept.insert(path.clone());
+            continue;
+        }
+        let content = if *is_saved {
+            let copy = saved.join(id.to_hex());
+            let content = fs::read(&copy).map_err(|source| SnapshotError::io(&copy, source))?;
+            if blob_id(&content) != id {
+                return Err(SnapshotError::InvalidBlob(id));
+            }
+            content
+        } else {
+            read_blob(store, &id)?.content
+        };
+        let target = safe_target_path(root, path)?;
+        replace_file_with_mode(&target, &content, FileMode::Exact(*mode), scratch)?;
+    }
+    // Last, because the mode may forbid creating what belongs inside.
+    #[cfg(unix)]
+    for (path, original) in originals.iter().rev() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Original::Directory { mode } = original {
+            // A restore leaves directories that it needs alone.
+            if !created.contains(&**path)
+                && matches!(look(root, path)?, Found::Directory)
+                && permission_bits(&root.join(path))? != *mode
+            {
+                fs::set_permissions(root.join(path), fs::Permissions::from_mode(*mode))
+                    .map_err(|source| SnapshotError::io(root.join(path), source))?;
+            }
         }
     }
     Ok(kept.into_iter().collect())
@@ -166,10 +336,7 @@ pub fn undo_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        materialize_snapshot, restore_snapshot_replacing, write_blob, InMemoryObjectStore,
-        SnapshotOptions,
-    };
+    use crate::{materialize_snapshot, write_blob, InMemoryObjectStore, SnapshotOptions};
     use tempfile::TempDir;
 
     fn put(root: &Path, files: &[(&str, &str)]) {
@@ -232,12 +399,19 @@ mod tests {
         )]);
 
         for steps in 0..64_u32 {
+            let saved = TempDir::new().unwrap();
             let done = |step: u32| steps & (1 << step) != 0;
             let tree = TempDir::new().unwrap();
             let scratch = TempDir::new().unwrap();
             let root = tree.path();
             put(root, OLD);
             fs::create_dir(root.join("empty")).unwrap();
+            // Unrecorded work in files that are replaced or removed.
+            put(root, &[("changed", "dirty"), ("removed/file", "dirty")]);
+            let before = listing(root);
+            let originals =
+                record_originals(&store, root, &from, &to, &extra, saved.path()).unwrap();
+            assert_eq!(fs::read_dir(saved.path()).unwrap().count(), 1);
             if done(0) {
                 put(root, &[("changed", "new")]);
             }
@@ -260,9 +434,18 @@ mod tests {
                 fs::remove_dir(root.join("empty")).unwrap();
             }
 
-            let kept = undo_restore(&store, root, &from, &to, &extra, scratch.path()).unwrap();
+            let kept = undo_restore(
+                &store,
+                root,
+                &originals,
+                &to,
+                &extra,
+                saved.path(),
+                scratch.path(),
+            )
+            .unwrap();
             assert_eq!(kept, Vec::<PathBuf>::new(), "{steps:b}");
-            assert_eq!(listing(root), listing(old.path()), "{steps:b}");
+            assert_eq!(listing(root), before, "{steps:b}");
         }
     }
 
@@ -275,7 +458,10 @@ mod tests {
         let (from, to) = (snapshot(&store, old.path()), snapshot(&store, new.path()));
         let scratch = TempDir::new().unwrap();
         let root = old.path();
-        restore_snapshot_replacing(&store, &to, new.path(), scratch.path()).unwrap();
+        let extra = BTreeMap::new();
+        let saved = scratch.path();
+        let originals = record_originals(&store, root, &from, &to, &extra, saved).unwrap();
+        assert!(!originals.contains_key(Path::new("same")));
 
         put(root, &[("changed", "ne"), ("untracked", "mine")]);
         put(
@@ -285,10 +471,11 @@ mod tests {
         fs::remove_file(root.join("same")).unwrap();
         fs::remove_file(root.join("removed/file")).unwrap();
         let kept =
-            undo_restore(&store, root, &from, &to, &BTreeMap::new(), scratch.path()).unwrap();
+            undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path()).unwrap();
 
         let kept: Vec<_> = kept.iter().map(|path| path.to_str().unwrap()).collect();
-        assert_eq!(kept, ["added/deep/file", "changed", "same"]);
+        // `same` was not the restore's to change, so its removal is not reported.
+        assert_eq!(kept, ["added/deep/file", "changed"]);
         let after = listing(root);
         for (path, content) in [
             ("changed", "ne"),
@@ -304,33 +491,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn restores_modes_and_does_not_follow_links() {
+    fn restores_exact_modes_and_does_not_follow_links() {
         use std::os::unix::fs::PermissionsExt;
         let store = InMemoryObjectStore::new();
         let (old, new) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        put(old.path(), &[("run", "tool"), ("dir/file", "old")]);
+        let root = old.path();
+        put(
+            root,
+            &[("run", "tool"), ("dir/file", "old"), ("private/key", "old")],
+        );
         put(new.path(), &[("run", "tool"), ("dir/file", "new")]);
-        fs::set_permissions(old.path().join("run"), fs::Permissions::from_mode(0o755)).unwrap();
-        let (from, to) = (snapshot(&store, old.path()), snapshot(&store, new.path()));
+        let set = |path: &str, mode| {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &str| fs::metadata(root.join(path)).unwrap().permissions().mode() & 0o777;
+        set("run", 0o711);
+        set("private/key", 0o400);
+        set("private", 0o500);
+        let (from, to) = (snapshot(&store, root), snapshot(&store, new.path()));
+        let (extra, scratch) = (BTreeMap::new(), TempDir::new().unwrap());
+        let saved = scratch.path();
+        let originals = record_originals(&store, root, &from, &to, &extra, saved).unwrap();
+
         let outside = TempDir::new().unwrap();
         put(outside.path(), &[("file", "new")]);
-        fs::set_permissions(old.path().join("run"), fs::Permissions::from_mode(0o644)).unwrap();
-        fs::remove_dir_all(old.path().join("dir")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), old.path().join("dir")).unwrap();
+        set("run", 0o644);
+        set("private", 0o700);
+        fs::remove_dir_all(root.join("private")).unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("dir")).unwrap();
+        let kept =
+            undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path()).unwrap();
 
-        let scratch = TempDir::new().unwrap();
-        let kept = undo_restore(
-            &store,
-            old.path(),
-            &from,
-            &to,
-            &BTreeMap::new(),
-            scratch.path(),
-        )
-        .unwrap();
         assert_eq!(kept, [PathBuf::from("dir"), PathBuf::from("dir/file")]);
         assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"new");
-        let mode = fs::metadata(old.path().join("run")).unwrap().permissions();
-        assert_eq!(mode.mode() & 0o777, 0o755);
+        let modes = ["run", "private", "private/key"].map(mode);
+        assert_eq!(modes, [0o711, 0o500, 0o400]);
+        set("private", 0o700);
     }
 }

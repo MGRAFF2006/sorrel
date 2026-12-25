@@ -760,6 +760,11 @@ fn file_mtime(metadata: &fs::Metadata, path: &Path) -> SnapshotResult<(u64, u32)
     Ok((duration.as_secs(), duration.subsec_nanos()))
 }
 
+/// The id [`write_blob`] would give this content.
+pub(crate) fn blob_id(content: &[u8]) -> ObjectId {
+    ObjectId::for_bytes(&blob_bytes(content))
+}
+
 fn blob_bytes(content: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(BLOB_PREFIX.len() + content.len());
     bytes.extend_from_slice(BLOB_PREFIX);
@@ -1004,7 +1009,11 @@ fn restore_tree(
                     Some(scratch) => {
                         replace_file(&output_path, &blob.content, Some(entry.mode), scratch)?;
                     }
-                    None => write_restored_file(&output_path, &blob.content, entry.mode)?,
+                    None => write_restored_file(
+                        &output_path,
+                        &blob.content,
+                        FileMode::Recorded(entry.mode),
+                    )?,
                 }
             }
             EntryType::Directory => {
@@ -1094,7 +1103,7 @@ fn parse_protocol_path(path: &str) -> SnapshotResult<PathBuf> {
     Ok(path)
 }
 
-fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
+pub(crate) fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
     value
         .parse()
         .map_err(|source| SnapshotError::InvalidObjectId {
@@ -1104,7 +1113,7 @@ fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
 }
 
 #[cfg(unix)]
-fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
+pub(crate) fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
     use std::os::unix::fs::PermissionsExt;
 
     let metadata = fs::metadata(path).map_err(|source| SnapshotError::io(path, source))?;
@@ -1116,22 +1125,37 @@ fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
 }
 
 #[cfg(not(unix))]
-fn file_mode(_path: &Path) -> SnapshotResult<EntryMode> {
+pub(crate) fn file_mode(_path: &Path) -> SnapshotResult<EntryMode> {
     Ok(EntryMode::Normal)
 }
 
-/// Writes restored content in place and applies the snapshot's executable bit.
+/// Which permissions a written file gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileMode {
+    /// Those it has, or those a new file gets.
+    Keep,
+    /// Its read and write permissions, with the execution a snapshot records.
+    Recorded(EntryMode),
+    /// Exactly these Unix permission bits.
+    Exact(u32),
+}
+
+/// Writes restored content in place and applies `mode`.
 ///
 /// Snapshots record executability, not read/write access. Existing files keep
 /// their read/write permissions (so private files stay private throughout the
 /// write) and new files keep the permissions the process umask gives them.
-fn write_restored_file(path: &Path, content: &[u8], mode: EntryMode) -> SnapshotResult<()> {
+fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotResult<()> {
     use std::io::Write;
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if matches!(mode, FileMode::Exact(_)) {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(path)
         .map_err(|source| SnapshotError::io(path, source))?;
     file.write_all(content)
@@ -1149,6 +1173,16 @@ pub fn replace_file(
     mode: Option<EntryMode>,
     scratch: &Path,
 ) -> SnapshotResult<()> {
+    let mode = mode.map_or(FileMode::Keep, FileMode::Recorded);
+    replace_file_with_mode(path, content, mode, scratch)
+}
+
+pub(crate) fn replace_file_with_mode(
+    path: &Path,
+    content: &[u8],
+    mode: FileMode,
+    scratch: &Path,
+) -> SnapshotResult<()> {
     let existing = match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => Some(metadata),
         Ok(_) => {
@@ -1159,16 +1193,16 @@ pub fn replace_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(SnapshotError::io(path, error)),
     };
-    let mode = match (mode, &existing) {
-        (Some(mode), _) => mode,
-        (None, Some(_)) => file_mode(path)?,
-        (None, None) => EntryMode::Normal,
-    };
     if let Some(metadata) = &existing {
         if metadata.len() == content.len() as u64
             && fs::read(path).map_err(|source| SnapshotError::io(path, source))? == content
         {
-            if file_mode(path)? == mode {
+            let keeps = match mode {
+                FileMode::Keep => true,
+                FileMode::Recorded(mode) => file_mode(path)? == mode,
+                FileMode::Exact(_) => false,
+            };
+            if keeps {
                 return Ok(());
             }
             let file = fs::File::open(path).map_err(|source| SnapshotError::io(path, source))?;
@@ -1190,8 +1224,13 @@ pub fn replace_file(
             .open(&temporary)?;
         // Before the content, so a private file is never readable by others.
         #[cfg(unix)]
-        if let Some(metadata) = &existing {
-            file.set_permissions(metadata.permissions())?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let FileMode::Exact(bits) = mode {
+                file.set_permissions(fs::Permissions::from_mode(bits))?;
+            } else if let Some(metadata) = &existing {
+                file.set_permissions(metadata.permissions())?;
+            }
         }
         file.write_all(content)?;
         Ok(file)
@@ -1213,28 +1252,35 @@ pub fn replace_file(
     }
 }
 
+/// Sets the permissions of an open file unless it already has them.
 #[cfg(unix)]
-fn set_file_mode(file: &fs::File, path: &Path, mode: EntryMode) -> SnapshotResult<()> {
+fn set_file_mode(file: &fs::File, path: &Path, mode: FileMode) -> SnapshotResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let current = file
         .metadata()
         .map_err(|source| SnapshotError::io(path, source))?
         .permissions()
-        .mode();
+        .mode()
+        & 0o7777;
     let read_write = current & 0o666;
-    // Executable snapshots grant execute to each class that can read the file.
-    let execute = match mode {
-        EntryMode::Executable => (read_write & 0o444) >> 2,
-        EntryMode::Normal | EntryMode::Directory => 0,
-    };
     // Dropping the remaining bits also clears set-id and sticky bits.
-    file.set_permissions(fs::Permissions::from_mode(read_write | execute))
+    let wanted = match mode {
+        FileMode::Keep => current & 0o777,
+        FileMode::Exact(bits) => bits & 0o777,
+        // Executable snapshots grant execute to each class that can read the file.
+        FileMode::Recorded(EntryMode::Executable) => read_write | ((read_write & 0o444) >> 2),
+        FileMode::Recorded(_) => read_write,
+    };
+    if wanted == current {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(wanted))
         .map_err(|source| SnapshotError::io(path, source))
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_file: &fs::File, _path: &Path, _mode: EntryMode) -> SnapshotResult<()> {
+fn set_file_mode(_file: &fs::File, _path: &Path, _mode: FileMode) -> SnapshotResult<()> {
     Ok(())
 }
 
