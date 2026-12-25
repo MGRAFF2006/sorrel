@@ -458,6 +458,14 @@ export async function runPilotWorkflow() {
       assert.equal((await cli(cwd, ['pull', 'origin'], actor)).snapshot.id, plain.candidateSnapshot);
       assert.equal(await readFile(path.join(cwd, 'feature.txt'), 'utf8'), 'feature\n');
     }
+    // The next change can come from the checkout that only pulled.
+    await cli(plainCheckout, ['lane', 'switch', (await cli(plainCheckout, ['lane', 'create', '--name', 'next'])).object.id]);
+    await writeFile(path.join(plainCheckout, 'next.txt'), 'next\n');
+    const next = (await cli(plainCheckout, ['change', 'create', '-m', 'next'])).object.resultingSnapshot.id;
+    const second = (await cli(plainCheckout, ['lane', 'submit', '--project-id', 'project_gamma'])).proposal;
+    const prepared = expect(await call(`/admin/proposals/${second.id}/integration`, {}), 201).data.binding;
+    assert.equal(prepared.inputs.sourceSnapshot, next);
+    assert.ok(prepared.candidateSnapshot);
     log('push, lane submit, review, integration and pull work with the default refs and lanes of the CLI');
     log('LOCAL protocol/OIDC proof passed; live identity, public edge and hosted workflow require separate evidence');
   } finally {

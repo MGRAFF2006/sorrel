@@ -25,6 +25,8 @@ const DEFAULT_LANE = 'lane_main';
 const DEFAULT_LANE_REFS = ['HEAD', 'main', DEFAULT_LANE];
 // Generation of a source that is a submitted snapshot rather than a ref.
 const SUBMITTED = 'submitted';
+// Marks proposals that `sorrel lane submit` made.
+export const LANE_SUBMIT = 'collaboration.lane-submit';
 
 export function createProposalIntegration(store, options) {
   const requiredChecks = options.requiredChecks ?? resolveRequiredChecks(options.env);
@@ -198,7 +200,14 @@ export function createProposalIntegration(store, options) {
     if (subResource === 'integration') {
       fields(body, []);
       if (!['open', 'approved'].includes(proposal.status)) throw blocked('open the proposal before preparing integration');
-      const result = await coreIntegration(request(context, proposal, 'prepare', { nonce: randomUUID() }), context.datasetLease);
+      const preparation = request(context, proposal, 'prepare', { nonce: randomUUID() });
+      const { sourceRef, sourceSnapshot } = preparation.inputs;
+      // Other proposals follow their ref. A submission is about one snapshot.
+      const isSubmission = proposal.metadata?.submittedVia === LANE_SUBMIT;
+      if (isSubmission && proposal.sourceSnapshot !== sourceSnapshot) {
+        throw blocked(`source ref ${sourceRef} is not at the snapshot of this proposal; submit the lane again, or publish that snapshot there`);
+      }
+      const result = await coreIntegration(preparation, context.datasetLease);
       write('proposalBindings', { id: proposalId, binding: result.binding });
       return sendJson(response, 201, { data: { state: result.binding.conflicts.length ? 'conflicted' : 'prepared', binding: publicBinding(result.binding) } });
     }

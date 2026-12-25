@@ -241,6 +241,9 @@ fn default_pull_stays_on_published_snapshot_until_merged_work_is_pushed() {
     assert_eq!(pull(), published["snapshot"]);
     assert_eq!(readme(), "main\n");
 
+    // Work in a checkout belongs to the repository it was pulled from.
+    assert_eq!(run(reader.path(), &["status"])["repoId"], repo_id.as_str());
+
     let feature = run(author.path(), &["lane", "create", "--name", "feature"]);
     let lane = feature["object"]["id"].as_str().unwrap();
     run(author.path(), &["lane", "switch", lane]);

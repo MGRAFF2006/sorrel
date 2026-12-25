@@ -245,7 +245,7 @@ struct Report {
 /// snapshot of the slice, where it can be reviewed and merged like any other. The
 /// files of the workspace stay as they are.
 pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
-    let Some(manifest) = repo::load_manifest()? else {
+    if repo::load_manifest()?.is_none() {
         return Err(io::Error::other(
             "workspace is not initialized; run `sorrel init`",
         ));
@@ -326,7 +326,8 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     let store =
         FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
     let base = parse_object_id_hex(&report.snapshot).map_err(io::Error::other)?;
-    let mut options = SnapshotOptions::new(manifest["repoId"].as_str().unwrap_or("unknown"));
+    let recorded = sorrel_core::read_snapshot(&store, &base).map_err(io::Error::other)?;
+    let mut options = SnapshotOptions::new(recorded.repo);
     options.created_at = repo::now_rfc3339();
     options.message = Some(args.message.clone());
     options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base)];

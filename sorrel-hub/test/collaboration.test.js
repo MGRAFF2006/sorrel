@@ -259,11 +259,16 @@ test('lane-submit creates open proposal and reuses same tip', async () => {
     assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32) })).status, 200);
     assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32), exactTarget: true })).status, 201);
 
+    // And so is another branch to integrate into.
+    assert.equal((await submit({ targetBranch: 'release' })).status, 201);
+    assert.equal((await submit({ targetBranch: ' release ' })).status, 200);
+    assert.equal((await submit({}).then((r) => r.json())).data.targetBranch, 'main');
+
     const summary = await fetch(
       `${baseUrl}/collaboration/proposal-summary?projectId=${project.id}`,
     ).then((r) => r.json());
-    assert.equal(summary.data.total, 4);
-    assert.equal(summary.data.byStatus.open, 4);
+    assert.equal(summary.data.total, 5);
+    assert.equal(summary.data.byStatus.open, 5);
   });
 });
 

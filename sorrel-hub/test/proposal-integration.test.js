@@ -584,6 +584,11 @@ test('a default submission integrates its snapshot into the ref the CLI publishe
   assert.ok((await f.call(`${endpoint}/integration`)).data.blockers.includes('superseded_source'));
   assert.equal((await review.integrate(endpoint, b)).status, 409);
   assert.equal(f.sync.getRef('repo_test', 'HEAD'), f.ids.base);
+  // One with other work is not what was submitted.
+  f.sync.setRef('repo_test', 'lane_feature', f.ids.base);
+  const other = await f.call(`${endpoint}/integration`, {});
+  assert.equal(other.status, 409);
+  assert.match(other.error.message, /source ref lane_feature is not at the snapshot of this proposal/);
   removeRef(f, 'lane_feature');
 
   b = await review.ready(endpoint);
