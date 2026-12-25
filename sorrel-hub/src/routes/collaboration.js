@@ -8,7 +8,7 @@
 import { HttpError, readJsonBody, sendJson, sendMethodNotAllowed } from '../http.js';
 import { StoreNotFoundError } from '../store.js';
 import { assertCoreAccess, assertCollectionRead, assertCollectionWrite, filterCollection, projectScope } from '../policy-guard.js';
-import { LANE_SUBMIT } from '../proposal-integration.js';
+import { LANE_SUBMIT, isSubmission } from '../models.js';
 import { createProposal } from '../proposal-mutations.js';
 
 /**
@@ -95,7 +95,7 @@ async function laneSubmit(request, response, context) {
         proposal.targetLane === targetLane &&
         proposal.targetBranch === targetBranch &&
         // Others follow their source ref instead of being about this snapshot.
-        proposal.metadata?.submittedVia === LANE_SUBMIT &&
+        isSubmission(proposal) &&
         // Lanes of a stack ask for a review against exactly this state of the target.
         (body.exactTarget !== true ||
           proposal.targetSnapshot === targetSnapshot) &&

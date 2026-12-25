@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 
+/** Marks proposals that `sorrel lane submit` made. Each is about one snapshot. */
+export const LANE_SUBMIT = 'collaboration.lane-submit';
+export const isSubmission = proposal => proposal.metadata?.submittedVia === LANE_SUBMIT;
+
 export const PROJECT_STATUSES = ['active', 'archived'];
 export const PROPOSAL_STATUSES = ['draft', 'open', 'approved', 'rejected', 'merged', 'closed'];
 /** Allowed proposal status transitions (from → to[]). */
@@ -434,6 +438,13 @@ export function updateProposal(proposal, attributes) {
 
   for (const field of ['authorPrincipal', 'authorRef']) {
     if (attributes[field] !== undefined && JSON.stringify(attributes[field]) !== JSON.stringify(proposal[field])) throw new ModelValidationError('proposal author cannot change');
+  }
+  const submittedVia = attributes.metadata?.submittedVia;
+  if (submittedVia !== undefined && submittedVia !== proposal.metadata?.submittedVia) {
+    throw new ModelValidationError('metadata.submittedVia is server-owned');
+  }
+  if (isSubmission(proposal) && attributes.sourceSnapshot !== undefined && attributes.sourceSnapshot !== proposal.sourceSnapshot) {
+    throw new ModelValidationError('a submission is about one snapshot; submit the lane again');
   }
   const next = { ...proposal, reviewRevision: (proposal.reviewRevision ?? 0) + 1, updatedAt: nowIso() };
 

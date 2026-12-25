@@ -3,6 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { coreIntegration } from './core-integration.js';
 import { FsRepoSyncStore, encodePathSegment } from './fs-sync-store.js';
 import { HttpError, readJsonBody, sendJson } from './http.js';
+import { isSubmission } from './models.js';
 import { mirrorProposal } from './proposal-mutations.js';
 import { browseSnapshotChanges } from './sync-browser.js';
 import { assertCollectionRead, assertCoreAccess, assertProposalReferences } from './policy-guard.js';
@@ -25,8 +26,6 @@ const DEFAULT_LANE = 'lane_main';
 const DEFAULT_LANE_REFS = ['HEAD', 'main', DEFAULT_LANE];
 // Generation of a source that is a submitted snapshot rather than a ref.
 const SUBMITTED = 'submitted';
-// Marks proposals that `sorrel lane submit` made.
-export const LANE_SUBMIT = 'collaboration.lane-submit';
 
 export function createProposalIntegration(store, options) {
   const requiredChecks = options.requiredChecks ?? resolveRequiredChecks(options.env);
@@ -88,8 +87,10 @@ export function createProposalIntegration(store, options) {
         comments: store.listReviewComments({ proposalId: proposal.id }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) } };
   }
   /** A submission is about one snapshot. Other proposals follow their ref. */
-  function checkSubmitted(proposal, { sourceRef, sourceSnapshot }) {
-    if (proposal.metadata?.submittedVia === LANE_SUBMIT && proposal.sourceSnapshot !== sourceSnapshot) {
+  const isAboutOther = (proposal, inputs) => isSubmission(proposal) && proposal.sourceSnapshot !== inputs.sourceSnapshot;
+  function checkSubmitted(proposal, inputs) {
+    const { sourceRef } = inputs;
+    if (isAboutOther(proposal, inputs)) {
       throw blocked(`source ref ${sourceRef} is not at the snapshot of this proposal; submit the lane again, or publish that snapshot there`);
     }
   }
@@ -156,6 +157,10 @@ export function createProposalIntegration(store, options) {
       if (!binding) return sendJson(response, 200, { data: { state: 'unprepared', requiredChecksConfigured: Boolean(requiredChecks[proposal.syncRepoId]?.checks?.length) } });
       await authorizeBinding(context, binding);
       const readiness = await coreIntegration(request(context, proposal, 'readiness', evidence(binding)), context.datasetLease);
+      if (isAboutOther(proposal, binding.inputs)) {
+        readiness.ready = false;
+        readiness.blockers = [...new Set([...readiness.blockers, 'superseded_source'])];
+      }
       return sendJson(response, 200, { data: { state: binding.conflicts.length ? 'conflicted' : readiness.ready ? 'ready' : 'blocked', binding: publicBinding(binding), ...readiness } });
     }
     if (requestMessage.method !== 'POST') throw new HttpError(405, 'integration subresource requires GET or POST', 'method_not_allowed');
@@ -215,6 +220,7 @@ export function createProposalIntegration(store, options) {
     }
     const binding = lookup('proposalBindings', proposalId)?.binding;
     if (!binding || binding.id !== body.bindingId) throw blocked('explicit current bindingId is required');
+    checkSubmitted(proposal, binding.inputs);
     if (subResource === 'approvals') {
       fields(body, ['bindingId', 'candidateSnapshot']);
       if (body.candidateSnapshot !== binding.candidateSnapshot) throw blocked('approval candidate mismatch');

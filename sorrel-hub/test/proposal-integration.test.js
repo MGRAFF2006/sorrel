@@ -590,9 +590,20 @@ test('a default submission integrates its snapshot into the ref the CLI publishe
   assert.equal(other.status, 409);
   assert.match(other.error.message, /source ref lane_feature is not at the snapshot of this proposal/);
   // Nor is a binding for it that an older Hub has prepared.
-  const stored = f.store.proposalBindings.get(path.basename(endpoint));
-  f.store.storeRecord('proposalBindings', { ...stored, binding: { ...stored.binding, inputs: { ...stored.binding.inputs, sourceSnapshot: f.ids.base } } });
+  const submission = f.store.getProposal(path.basename(endpoint));
+  f.store.storeRecord('proposals', { ...submission, metadata: {} });
+  b = (await f.call(`${endpoint}/integration`, {})).data.binding;
+  assert.equal(b.inputs.sourceSnapshot, f.ids.base);
+  f.store.storeRecord('proposals', submission);
   assert.match((await review.integrate(endpoint, b)).error.message, /is not at the snapshot of this proposal/);
+  const outdated = (await f.call(`${endpoint}/integration`)).data;
+  assert.equal(outdated.state, 'blocked');
+  assert.ok(outdated.blockers.includes('superseded_source'));
+  assert.equal((await f.call(`${endpoint}/approvals`, { bindingId: b.id, candidateSnapshot: b.candidateSnapshot }, 'reviewer')).status, 409);
+  // The proposal cannot be turned into one about other work.
+  for (const change of [{ sourceSnapshot: f.ids.base }, { metadata: { submittedVia: null } }, { metadata: { submittedVia: 'other' } }]) {
+    assert.equal((await f.call(endpoint, change, 'author', 'PATCH')).status, 400);
+  }
   removeRef(f, 'lane_feature');
 
   b = await review.ready(endpoint);
