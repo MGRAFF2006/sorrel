@@ -15,6 +15,8 @@ use serde_json::{json, Value};
 use sorrel_core::{
     restore_snapshot_to_directory, validate_copied_snapshot_secrets, FileObjectStore,
 };
+#[cfg(unix)]
+use std::path::Path;
 use std::{env, io};
 use tempfile::TempDir;
 
@@ -140,13 +142,36 @@ pub fn run(args: LaneTestArgs, directory: TempDir, parts: &[Tip]) -> io::Result<
             output
         }
     };
-    if let Err(error) = directory.close() {
-        eprintln!("note: cannot remove the combined files: {error}");
-    }
+    let left = directory.path().to_owned();
+    #[cfg(unix)]
+    let _ = make_removable(&left);
+    let removed = directory.close();
     output.json["command"] = json!("lane test");
     output.json["combined"] = described(parts);
     output.human = format!("{}\nCombined: {}", output.human, names(parts));
+    if let Err(error) = removed {
+        output.json["leftDirectory"] = json!(left.to_string_lossy());
+        output.human += &format!(
+            "\nCannot remove the combined files in {}: {error}",
+            repo::display_path(&left)
+        );
+    }
     Ok(output)
+}
+
+/// Jobs can leave directories that nobody may write, such as caches of modules.
+#[cfg(unix)]
+fn make_removable(directory: &Path) -> io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        // Not true for links, whose targets must stay as they are.
+        if entry.file_type()?.is_dir() {
+            make_removable(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn described(parts: &[Tip]) -> Value {

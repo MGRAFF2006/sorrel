@@ -360,6 +360,38 @@ fn nobody_else_can_read_the_combined_files() {
 
 #[cfg(unix)]
 #[test]
+fn read_only_directories_of_a_job_are_removed_but_not_what_they_link_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = repository();
+    let root = dir.path();
+    let linked = TempDir::new().unwrap();
+    fs::write(linked.path().join("kept"), "x").unwrap();
+    let mode = |mode| fs::set_permissions(linked.path(), fs::Permissions::from_mode(mode));
+    mode(0o555).unwrap();
+    let job = format!(
+        "jobs:\n  lock:\n    command: mkdir -p d/e && touch d/e/f && ln -s {} d/link && chmod 555 d/e d .\n",
+        linked.path().display()
+    );
+    lane(root, "x", &[("sorrel.workflow.yml", Some(&job))]);
+    let temporary = TempDir::new().unwrap();
+    let output = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .env("TMPDIR", temporary.path())
+        .args(["lane", "test", "lock", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json.get("leftDirectory"), None);
+    assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 0);
+    assert!(linked.path().join("kept").exists());
+    let after = fs::metadata(linked.path()).unwrap().permissions().mode();
+    assert_eq!(after & 0o777, 0o555);
+    mode(0o755).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn combined_files_never_lie_in_a_workspace() {
     let dir = incompatible();
     let root = dir.path();

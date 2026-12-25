@@ -393,7 +393,8 @@ temporary directory outside of the workspace, runs the job `check` of the
 `sorrel.workflow.yml` found there and removes the directory again. Nothing is merged,
 recorded or changed in the workspace. The exit code is that of the job, or 1 with
 the status `conflict` if the lanes do not merge. `combined` in the JSON names the
-lanes and their snapshots.
+lanes and their snapshots. If the directory cannot be removed, `leftDirectory` says
+where it is.
 
 The directory has only recorded files: the job has to install what it needs, such as
 `node_modules`. The policy of the workspace applies, and jobs that declare

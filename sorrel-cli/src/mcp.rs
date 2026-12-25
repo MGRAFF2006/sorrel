@@ -181,7 +181,7 @@ const TOOLS: &[Tool] = &[
             argument(
                 "lanes",
                 "--lane",
-                Kind::Texts,
+                Kind::Selection,
                 "Names or ids of lanes; all with open work by default.",
             ),
             argument(
@@ -521,9 +521,7 @@ impl Tool {
             }
         }
         if selects && !selected {
-            return Err(
-                "nothing is selected; to record everything, leave the lists out".to_owned(),
-            );
+            return Err("nothing is selected; to take everything, leave the lists out".to_owned());
         }
         if !operands.is_empty() {
             line.push("--".to_owned());
@@ -833,6 +831,11 @@ mod tests {
             (
                 "change_create",
                 json!({"message": "x", "paths": [], "hunks": []}),
+                "nothing is selected",
+            ),
+            (
+                "lane_test",
+                json!({"job": "x", "lanes": []}),
                 "nothing is selected",
             ),
         ] {
