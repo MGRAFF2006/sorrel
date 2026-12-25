@@ -88,7 +88,7 @@ server.listen(port, host, () => {
       : `sync store at ${dataDir}, metadata store at ${metadataDir}`;
   const grantCount = Object.keys(trustedGrantsById).length;
   console.log(
-    `sorrel-hub listening on http://${host}:${boundPort} (${persistence}; ${grantCount} trusted grant(s); auth=${authAdapter.mode}; convex=${convexMirror.enabled ? 'on' : 'off'})`,
+    `sorrel-hub listening on http://${host.includes(':') ? `[${host}]` : host}:${boundPort} (${persistence}; ${grantCount} trusted grant(s); auth=${authAdapter.mode}; convex=${convexMirror.enabled ? 'on' : 'off'})`,
   );
 });
 

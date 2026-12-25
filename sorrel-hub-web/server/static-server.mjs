@@ -26,7 +26,7 @@ const server = createHubWebServer({ root, hubApiUrl,
 server.listen(port, host, () => {
   const address = server.address();
   const boundPort = typeof address === 'object' && address ? address.port : port;
-  console.log(`sorrel-hub-web listening on http://${host}:${boundPort}`);
+  console.log(`sorrel-hub-web listening on http://${host.includes(':') ? `[${host}]` : host}:${boundPort}`);
   console.log(`proxying /api/* -> ${hubApiUrl}`);
 });
 
