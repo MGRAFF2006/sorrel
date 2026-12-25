@@ -1556,18 +1556,13 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         }
         let mut snapshot = base_id;
         if !paths.is_empty() {
-            snapshot = to_io(
-                sorrel_core::materialize_workspace_snapshot_paths_with_registry(
-                    &store,
-                    Path::new("."),
-                    &base_id,
-                    paths,
-                    Some(&mut stat_cache),
-                    options.clone(),
-                    Some(&repo::registry_dir(repo::SECRETS_DIR)),
-                ),
-            )?
-            .id;
+            // Together with hunks, all is checked before anything is stored.
+            snapshot = match &hunks {
+                Some((preview, _)) => {
+                    record_paths(preview, &base_id, paths, &mut stat_cache, options.clone())?
+                }
+                None => record_paths(&store, &base_id, paths, &mut stat_cache, options.clone())?,
+            };
         }
         if let Some((preview, hunks)) = hunks {
             // Exactly what was compared: the files may have changed since.
@@ -1658,6 +1653,27 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         }),
         human: format!("Created change {change_id} ({total} path(s))"),
     })
+}
+
+fn record_paths(
+    store: &impl ObjectStore,
+    base: &ObjectId,
+    paths: &[PathBuf],
+    stat_cache: &mut StatCache,
+    options: SnapshotOptions,
+) -> io::Result<ObjectId> {
+    let snapshot = to_io(
+        sorrel_core::materialize_workspace_snapshot_paths_with_registry(
+            store,
+            Path::new("."),
+            base,
+            paths,
+            Some(stat_cache),
+            options,
+            Some(&repo::registry_dir(repo::SECRETS_DIR)),
+        ),
+    )?;
+    Ok(snapshot.id)
 }
 
 /// Loaded repository context shared by read-only commands.
@@ -2794,8 +2810,9 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         .transpose()?
         .unwrap_or(true);
     let previous = if empty_workspace && colocated {
+        let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
         let current = to_io(materialize_workspace_snapshot_with_registry(
-            &store,
+            &preview,
             ".",
             Some(&imported.head_snapshot),
             None,
@@ -2803,10 +2820,17 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
             Some(&repo::registry_dir(repo::SECRETS_DIR)),
         ))?;
         if !args.force
-            && !to_io(snapshot_diff(&store, &imported.head_snapshot, &current.id))?.is_empty()
+            && !to_io(snapshot_diff(
+                &preview,
+                &imported.head_snapshot,
+                &current.id,
+            ))?
+            .is_empty()
         {
             return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
+        to_io(sorrel_core::copy_snapshot(&preview, &store, &current.id))?;
+        preview.close()?;
         current.id
     } else {
         head_snapshot_id(&head)?.unwrap_or(imported.empty_base_snapshot)
@@ -3249,11 +3273,28 @@ fn git_sync_finish_pull(
         "git sync",
         None,
     )?;
-    let current = materialize_worktree(store, repo_id, None, &[], None)?;
-    let matches_target = to_io(snapshot_diff(store, &target, &current))?.is_empty();
+    let preview = StatusPreview::new(store, &repo::sorrel_dir().join("tmp"))?;
+    let current = materialize_worktree(&preview, repo_id, None, &[], None)?;
+    let is_target = |current| -> io::Result<bool> {
+        Ok(to_io(snapshot_diff(&preview, &target, current))?.is_empty())
+    };
+    let mut matches_target = is_target(&current)?;
+    if !matches_target {
+        // What is tracked, and modes where the filesystem has none, depend on
+        // the snapshot the files are compared with.
+        let at_target = to_io(materialize_workspace_snapshot_with_registry(
+            &preview,
+            ".",
+            Some(&target),
+            None,
+            SnapshotOptions::new(repo_id),
+            Some(&repo::registry_dir(repo::SECRETS_DIR)),
+        ))?;
+        matches_target = is_target(&at_target.id)?;
+    }
     if !matches_target {
         let clean = match baseline {
-            Some(base) => to_io(snapshot_diff(store, &base, &current))?.is_empty(),
+            Some(base) => to_io(snapshot_diff(&preview, &base, &current))?.is_empty(),
             None => false,
         };
         if !clean && !force {
@@ -3261,8 +3302,11 @@ fn git_sync_finish_pull(
                 "working tree has uncommitted changes; commit or discard them, or pass --force",
             ));
         }
+        to_io(sorrel_core::copy_snapshot(&preview, store, &current))?;
+        preview.close()?;
         return restore::switch(store, "git sync", &current, &target, prepared);
     }
+    preview.close()?;
     repo::publish_prepared(prepared)
 }
 
@@ -4333,8 +4377,10 @@ fn worktree_is_dirty(
     repo_id: &str,
     base_snapshot: &ObjectId,
 ) -> io::Result<bool> {
-    let current = materialize_worktree(store, repo_id, None, &[], None)?;
-    let diff = to_io(snapshot_diff(store, base_snapshot, &current))?;
+    let preview = StatusPreview::new(store, &repo::sorrel_dir().join("tmp"))?;
+    let current = materialize_worktree(&preview, repo_id, None, &[], None)?;
+    let diff = to_io(snapshot_diff(&preview, base_snapshot, &current))?;
+    preview.close()?;
     Ok(!diff.is_empty())
 }
 

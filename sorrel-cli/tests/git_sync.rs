@@ -78,6 +78,24 @@ fn sync_pulls_new_git_commits_and_fast_forwards() {
     assert_eq!(again["status"], "up-to-date");
 }
 
+/// What counts as the same depends on the snapshot the files are compared with:
+/// an ignored file belongs to it only where it is tracked.
+#[test]
+fn sync_recognizes_a_checkout_that_already_has_the_new_commit() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    colocated_workspace(root);
+    std::fs::write(root.join(".gitignore"), b"*.log\n").unwrap();
+    std::fs::write(root.join("kept.log"), b"kept\n").unwrap();
+    git(root, &["add", "-f", ".gitignore", "kept.log"]);
+    git(root, &["commit", "-m", "git side"]);
+
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    assert_eq!(synced["status"], "pulled");
+    let status = sorrel_json(root, &["status", "--json"]);
+    assert_eq!(status["worktree"]["dirty"], false);
+}
+
 #[test]
 fn sync_pushes_new_snapshots_to_git() {
     let temp = TempDir::new().expect("temp");

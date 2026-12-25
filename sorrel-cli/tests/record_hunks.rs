@@ -300,6 +300,13 @@ fn a_secret_of_the_recorded_configuration_is_not_recorded_without_it() {
     let id = sorrel_core::ObjectId::for_bytes(b"sorrel.blob.v0\nTOKEN=REAL_SECRET\n");
     let is_stored = || sorrel_core::ObjectStore::has(&store, &id).unwrap();
 
+    // Refused because of the changes, which are only looked at.
+    let lane = json(root, &["lane", "create", "--name", "other"]);
+    error(
+        root,
+        &["lane", "switch", lane["object"]["id"].as_str().unwrap()],
+    );
+    assert!(!is_stored());
     json(root, &["change", "create", "-m", "x", "--path", "src"]);
     assert!(!is_stored());
     let left: Vec<_> = hunks(root).into_iter().map(|hunk| hunk.0).collect();
@@ -336,16 +343,18 @@ fn a_part_of_the_configuration_is_checked_with_the_files_it_names() {
 
     let path = id_of(root, "sorrel.secrets.yml", ".env.dev.example");
     let secret = id_of(root, ".env.dev.example", "REAL_SECRET");
-    let message = error(
-        root,
-        &[
-            "change", "create", "-m", "x", "--hunk", &path, "--hunk", &secret,
-        ],
-    );
-    assert!(
-        message.contains(".env.dev.example is a secret"),
-        "{message}"
-    );
+    for (selector, value) in [("--hunk", secret.as_str()), ("--path", ".env.dev.example")] {
+        let message = error(
+            root,
+            &[
+                "change", "create", "-m", "x", "--hunk", &path, selector, value,
+            ],
+        );
+        assert!(
+            message.contains(".env.dev.example is a secret"),
+            "{message}"
+        );
+    }
     let store = sorrel_core::FileObjectStore::new(root.join(".sorrel")).unwrap();
     let id = sorrel_core::ObjectId::for_bytes(b"sorrel.blob.v0\nTOKEN=REAL_SECRET\n");
     assert!(!sorrel_core::ObjectStore::has(&store, &id).unwrap());
