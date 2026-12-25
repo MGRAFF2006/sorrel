@@ -472,6 +472,8 @@ struct Restore {
     /// Directories it needs.
     needed: BTreeSet<PathBuf>,
     removed: BTreeSet<PathBuf>,
+    /// Directories it does not have. Those with other files in them stay.
+    unneeded: BTreeSet<PathBuf>,
     replaced_directories: Vec<PathBuf>,
 }
 
@@ -584,8 +586,14 @@ impl Restore {
             }
         }
 
+        let unneeded = current_paths
+            .iter()
+            .filter(|path| !current_files.contains_key(*path) && !target_paths.contains(*path))
+            .cloned()
+            .collect();
         Ok(Self {
             target: *target,
+            unneeded,
             needed: target_paths
                 .into_iter()
                 .filter(|path| !target_files.contains_key(path))
@@ -609,6 +617,26 @@ impl Restore {
             }
             remove_empty_parent_dirs(path, &self.needed)?;
         }
+        // What is in a directory comes after it.
+        for path in self.unneeded.iter().rev() {
+            if !is_real_directory(path) {
+                continue;
+            }
+            match fs::remove_dir(path) {
+                Err(error)
+                    if !matches!(
+                        error.kind(),
+                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("cannot remove {}: {error}", repo::display_path(path)),
+                    ));
+                }
+                _ => {}
+            }
+        }
         for path in &self.replaced_directories {
             remove_empty_directory_tree(path)?;
         }
@@ -619,6 +647,13 @@ impl Restore {
             &scratch()?,
         ))
     }
+}
+
+/// Whether there is a directory at `path` that no symlink leads to.
+fn is_real_directory(path: &Path) -> bool {
+    path.ancestors()
+        .filter(|path| !path.as_os_str().is_empty())
+        .all(|path| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()))
 }
 
 fn validate_directory_replacement(

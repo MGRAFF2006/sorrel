@@ -126,9 +126,11 @@ fn merge_snapshots_inner(
     options: &MergeOptions,
     include_worktree: bool,
 ) -> Result<(MergeResult, Option<ObjectId>), MergeError> {
-    let base_files = collect_file_entries(store, base)?;
-    let our_files = collect_file_entries(store, ours)?;
-    let their_files = collect_file_entries(store, theirs)?;
+    let (base_files, base_directories) = collect_entries(store, base)?;
+    let (our_files, our_directories) = collect_entries(store, ours)?;
+    let (their_files, their_directories) = collect_entries(store, theirs)?;
+    let empty_directories =
+        merge_empty_directories(&base_directories, &our_directories, &their_directories);
 
     let our_diff = snapshot_diff(store, base, ours)?;
     let their_diff = snapshot_diff(store, base, theirs)?;
@@ -171,7 +173,7 @@ fn merge_snapshots_inner(
     }
 
     let working_snapshot = if conflicts.is_empty() || include_worktree {
-        let root_tree = write_merged_tree(store, &merged)?;
+        let root_tree = write_merged_tree(store, &merged, &empty_directories)?;
         let mut snapshot_options = SnapshotOptions::new(options.repo.clone());
         snapshot_options.parents = vec![
             ObjectRef::new(ObjectKind::Snapshot, *ours),
@@ -425,25 +427,59 @@ fn merge_file_contents(
 }
 
 /// Flattens a snapshot into `path -> file entry`, walking all trees.
-fn collect_file_entries(
+/// Directories of a snapshot, and whether each is empty.
+type Directories = BTreeMap<PathBuf, bool>;
+
+fn collect_entries(
     store: &impl ObjectStore,
     snapshot_id: &ObjectId,
-) -> Result<BTreeMap<PathBuf, FileEntry>, MergeError> {
+) -> Result<(BTreeMap<PathBuf, FileEntry>, Directories), MergeError> {
     let snapshot = read_snapshot(store, snapshot_id)?;
     let mut files = BTreeMap::new();
-    collect_tree_file_entries(store, snapshot.root_tree.id, &mut files)?;
-    Ok(files)
+    let mut directories = BTreeMap::new();
+    collect_tree_entries(
+        store,
+        snapshot.root_tree.id,
+        Path::new(""),
+        &mut files,
+        &mut directories,
+    )?;
+    Ok((files, directories))
 }
 
-fn collect_tree_file_entries(
+/// Directories to keep although the merge may have no file for them: those that
+/// one side has empty, unless a side removed them or both lost all files.
+fn merge_empty_directories(
+    base: &Directories,
+    ours: &Directories,
+    theirs: &Directories,
+) -> BTreeSet<PathBuf> {
+    ours.iter()
+        .chain(theirs)
+        .filter(|(path, empty)| {
+            let sides = [ours, theirs].map(|side| side.contains_key(*path));
+            **empty && (sides == [true, true] || !base.contains_key(*path))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+fn collect_tree_entries(
     store: &impl ObjectStore,
     tree_id: ObjectId,
+    path: &Path,
     files: &mut BTreeMap<PathBuf, FileEntry>,
+    directories: &mut Directories,
 ) -> Result<(), MergeError> {
     let tree = read_tree(store, &tree_id)?;
+    if !path.as_os_str().is_empty() {
+        directories.insert(path.to_path_buf(), tree.entries.is_empty());
+    }
     for entry in tree.entries {
         match entry.entry_type {
-            EntryType::Directory => collect_tree_file_entries(store, entry.object.id, files)?,
+            EntryType::Directory => {
+                collect_tree_entries(store, entry.object.id, &entry.path, files, directories)?;
+            }
             EntryType::File => {
                 files.insert(
                     entry.path,
@@ -466,9 +502,11 @@ enum Node {
 }
 
 /// Rebuilds nested tree objects from a flat merged file map and writes them.
+/// Empty directories give way to files.
 fn write_merged_tree(
     store: &impl ObjectStore,
     files: &BTreeMap<PathBuf, FileEntry>,
+    empty_directories: &BTreeSet<PathBuf>,
 ) -> Result<Tree, MergeError> {
     for path in files.keys() {
         for ancestor in path.ancestors().skip(1) {
@@ -480,31 +518,35 @@ fn write_merged_tree(
         }
     }
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
-    for (path, entry) in files {
-        let components: Vec<String> = path
-            .components()
+    let components = |path: &Path| -> Vec<String> {
+        path.components()
             .filter_map(|component| match component {
                 std::path::Component::Normal(name) => name.to_str().map(str::to_owned),
                 _ => None,
             })
-            .collect();
-        insert_node(&mut root, &components, entry.clone());
+            .collect()
+    };
+    for (path, entry) in files {
+        insert_node(&mut root, &components(path), Node::File(entry.clone()));
+    }
+    for path in empty_directories {
+        insert_node(&mut root, &components(path), Node::Dir(BTreeMap::new()));
     }
     Ok(write_node_tree(store, &root, Path::new(""))?)
 }
 
-fn insert_node(dir: &mut BTreeMap<String, Node>, components: &[String], entry: FileEntry) {
+fn insert_node(dir: &mut BTreeMap<String, Node>, components: &[String], node: Node) {
     match components {
         [] => {}
         [name] => {
-            dir.insert(name.clone(), Node::File(entry));
+            dir.entry(name.clone()).or_insert(node);
         }
         [name, rest @ ..] => {
             let child = dir
                 .entry(name.clone())
                 .or_insert_with(|| Node::Dir(BTreeMap::new()));
             if let Node::Dir(child_dir) = child {
-                insert_node(child_dir, rest, entry);
+                insert_node(child_dir, rest, node);
             }
         }
     }

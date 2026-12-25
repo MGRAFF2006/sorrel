@@ -127,11 +127,13 @@ impl Doctor {
         }
         match repo::list_registry_entries(repo::LANES_DIR) {
             Ok(lanes) => {
+                let mut heads = lane_heads(common);
                 for lane in lanes {
                     let Some(id) = lane["id"].as_str() else {
                         self.metadata_problem("lanes", "a lane record has no id");
                         continue;
                     };
+                    heads.retain(|lane| lane != id);
                     let what = format!("lane {}", repo::lane_display_name(id));
                     if repo::valid_digest(id) {
                         self.root(id, what.clone());
@@ -141,6 +143,9 @@ impl Doctor {
                         Ok(None) => self.metadata_problem(&what, "has no head"),
                         Err(error) => self.metadata_problem(&what, error),
                     }
+                }
+                for id in heads {
+                    self.metadata_problem(&format!("lane {id}"), "has a head, but no record");
                 }
             }
             Err(error) => self.metadata_problem("lanes", error),
@@ -241,6 +246,16 @@ impl Doctor {
         }
         found
     }
+}
+
+/// Lanes that have a head. Whether that can be read is found out elsewhere.
+fn lane_heads(common: &Path) -> Vec<String> {
+    let entries = fs::read_dir(common.join(repo::HEADS_DIR));
+    let names = entries.into_iter().flatten().flatten();
+    names
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| repo::is_lane_id_syntax(name))
+        .collect()
 }
 
 fn read_json(path: &Path) -> io::Result<Value> {

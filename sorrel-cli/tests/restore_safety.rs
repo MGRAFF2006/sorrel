@@ -102,7 +102,7 @@ fn empty_target_directory_cannot_replace_an_ignored_file() {
     fs::remove_file(root.join("data/a.txt")).unwrap();
     sorrel(root, &["change", "create", "-m", "empty directory"]);
     sorrel(root, &["lane", "switch", "lane_main"]);
-    fs::remove_dir(root.join("data")).unwrap();
+    assert!(!root.join("data").exists());
     fs::write(root.join("data"), "valuable\n").unwrap();
     let head = fs::read(root.join(".sorrel/HEAD")).unwrap();
     Command::cargo_bin("sorrel")
