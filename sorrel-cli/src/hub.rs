@@ -102,7 +102,7 @@ pub fn lane_submit_with_target_snapshot(
     let (base, token) = hub_base_and_token(&remote.url)?;
     let body = json!({
         "projectId": project_id,
-        "syncRepoId": remote.repo_id,
+        "syncRepoId": crate::sync::logical_repo_id(&remote.repo_id)?,
         "title": title,
         "sourceLane": source_lane,
         "targetLane": target_lane,

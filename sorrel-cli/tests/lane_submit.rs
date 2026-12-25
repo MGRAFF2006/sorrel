@@ -496,6 +496,18 @@ fn proposal_shows_review_state_and_work_that_is_not_submitted() {
     assert!(human.contains("README.md:1"), "{human}");
     assert!(human.contains("Why? Closed"), "{human}");
     assert!(human.contains("not what was submitted"), "{human}");
+    // Another spelling of the same id.
+    let encoded = run(&["status"])["repoId"]
+        .as_str()
+        .unwrap()
+        .replace('_', "%5F");
+    run(&["remote", "add", "encoded", hub.url(), "--repo-id", &encoded]);
+    let submitted = run(&["lane", "submit", "--remote", "encoded"]);
+    let listed = run(&["proposal", "list", "--remote", "encoded"]);
+    let listed = listed["proposals"].as_array().unwrap();
+    assert!(listed
+        .iter()
+        .any(|proposal| proposal["id"] == submitted["proposal"]["id"]));
     // Not the proposals of all repositories.
     sorrel(path, true)
         .args(["remote", "add", "nowhere", hub.url(), "--repo-id", ""])

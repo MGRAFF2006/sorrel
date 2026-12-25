@@ -438,7 +438,7 @@ mod tests {
     /// part, and the pieces are what redacting everything at once gives.
     #[test]
     fn pieces_are_redacted_like_the_whole() {
-        let secret = "-----BEGIN\nabc\nabd\n-----END";
+        let secret = "-----BEGIN\nabc\nabd\n-----END-----";
         let context = RedactionContext {
             metadata: RedactionMetadata::default(),
             terms: vec!["plainsecret".to_owned()],
@@ -480,6 +480,21 @@ mod tests {
                 let rest = shown.split_once("\nx").unwrap().1;
                 assert_eq!(rest == redactor.metadata.mask, end >= 4, "{shown}");
             }
+        }
+        // A complete one stays whole, though it ends like it begins.
+        for (text, shown) in [
+            (secret.to_owned(), "<redacted>".to_owned()),
+            (
+                format!("{secret}BE"),
+                format!("<redacted>{}", redactor.metadata.mask),
+            ),
+        ] {
+            let mut stream = Stream::new(OutputStream::Stdout);
+            let mut pieces = Pieces::default();
+            stream.push(text.as_bytes(), &redactor, &mut pieces);
+            stream.hide_unfinished(&redactor);
+            stream.finish(&redactor, &mut pieces);
+            assert_eq!(pieces.0.concat(), shown);
         }
         // What cannot be part of a secret does not wait for the end.
         let mut stream = Stream::new(OutputStream::Stdout);
