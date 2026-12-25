@@ -16,7 +16,7 @@ import { PROPOSAL_STATUS_TRANSITIONS } from './models.js';
  *     secrets: boolean,
  *     objectStorage: 'fs' | 'memory',
  *   },
- *   auth: { mode: 'dev' | 'workos' | 'oidc', session: 'cookie' | 'bearer' | 'none', browserLogin: boolean, cliLogin: 'device' | 'none', cliTokenTtlDays?: number },
+ *   auth: { mode: 'dev' | 'workos' | 'oidc' | 'invite', session: 'cookie' | 'bearer' | 'none', browserLogin: boolean, cliLogin: 'device' | 'none', cliTokenTtlDays?: number },
  *   convex: { enabled: boolean },
  *   deploy: 'saas' | 'selfhost' | 'dev',
  * }} HubCapabilities
@@ -24,7 +24,7 @@ import { PROPOSAL_STATUS_TRANSITIONS } from './models.js';
 
 /**
  * @param {{
- *   authMode?: 'dev' | 'workos' | 'oidc',
+ *   authMode?: 'dev' | 'workos' | 'oidc' | 'invite',
  *   env?: NodeJS.ProcessEnv,
  *   objectStorage?: 'fs' | 'memory',
  *   convexEnabled?: boolean,
@@ -33,7 +33,7 @@ import { PROPOSAL_STATUS_TRANSITIONS } from './models.js';
  */
 export function resolveCapabilities(options = {}) {
   const env = options.env ?? process.env;
-  const authMode = options.authMode ?? /** @type {'dev'|'workos'|'oidc'} */ (
+  const authMode = options.authMode ?? /** @type {'dev'|'workos'|'oidc'|'invite'} */ (
     (env.SORREL_HUB_AUTH ?? 'dev').toLowerCase()
   );
 
@@ -48,7 +48,7 @@ export function resolveCapabilities(options = {}) {
   let deploy = /** @type {'saas'|'selfhost'|'dev'} */ ('dev');
   if (env.SORREL_HUB_DEPLOY === 'saas' || env.SORREL_HUB_DEPLOY === 'selfhost') {
     deploy = env.SORREL_HUB_DEPLOY;
-  } else if (authMode === 'workos') {
+  } else if (authMode === 'workos' || authMode === 'invite') {
     deploy = 'saas';
   } else if (authMode === 'oidc') {
     deploy = 'selfhost';
@@ -64,7 +64,7 @@ export function resolveCapabilities(options = {}) {
       objectStorage,
     },
     auth: {
-      mode: authMode === 'workos' || authMode === 'oidc' ? authMode : 'dev',
+      mode: ['workos', 'oidc', 'invite'].includes(authMode) ? authMode : 'dev',
       session: options.browserLogin === true ? 'cookie' : authMode === 'dev' ? 'none' : 'bearer',
       browserLogin: options.browserLogin === true,
       // `sorrel login` device flow; needs browser sign-in for approval.

@@ -101,7 +101,7 @@ const validPrincipal = principal => principal && typeof principal === 'object'
   && typeof principal.type === 'string' && principal.type !== ''
   && typeof principal.id === 'string' && principal.id !== '';
 
-function status(record, now) {
+function lifetime(record, now) {
   if (record.revokedAt) return 'revoked';
   // A missing or unparsable expiry must never read as "not yet expired".
   const expiresAt = typeof record.expiresAt === 'string' ? Date.parse(record.expiresAt) : NaN;
@@ -109,21 +109,29 @@ function status(record, now) {
   return 'active';
 }
 
-/** Owner-facing view: everything except the secret hash. */
-function publicView(record, now) {
-  const { secretHash: _secretHash, ...view } = record;
-  return { ...view, status: status(record, now) };
-}
-
 /**
  * @param {import('../store.js').InMemoryStore} store
- * @param {{ env?: NodeJS.ProcessEnv, now?: () => number, audit?: typeof auditLog }} [options]
+ * @param {{ env?: NodeJS.ProcessEnv, now?: () => number, audit?: typeof auditLog, accepts?: (record: object) => boolean }} [options]
+ *   `accepts` says whether the sign-in that approved a token still counts.
  */
 export function createCliTokens(store, options = {}) {
   const ttlMs = resolveCliTokenTtlMs(options.env ?? process.env);
   const now = options.now ?? Date.now;
   const audit = options.audit ?? auditLog;
+  const accepts = options.accepts ?? (() => true);
   const records = () => store.cliCredentials;
+
+  /** `unusable`: not revoked, but the sign-in that approved it does not count here. */
+  function status(record, at) {
+    const own = lifetime(record, at);
+    return own === 'active' && !accepts(record) ? 'unusable' : own;
+  }
+
+  /** Owner-facing view: everything except how the Hub checks the token. */
+  function publicView(record, at) {
+    const { secretHash: _secretHash, generation: _generation, ...view } = record;
+    return { ...view, status: status(record, at) };
+  }
 
   function find(id) {
     return records().get(id) ?? null;
@@ -136,7 +144,7 @@ export function createCliTokens(store, options = {}) {
      * Issue a token for a principal taken from a verified session. Returns the
      * plaintext token exactly once together with its public record.
      */
-    issue({ principal, authMode, idpSubject, label, requestId } = {}) {
+    issue({ principal, authMode, idpSubject, generation, label, requestId } = {}) {
       if (!validPrincipal(principal)) throw new TypeError('a verified principal is required to issue a CLI token');
       const at = now();
       const active = [...records().values()].filter(record => samePrincipal(record.principal, principal) && status(record, at) === 'active');
@@ -152,6 +160,7 @@ export function createCliTokens(store, options = {}) {
         principal: { type: principal.type, id: principal.id },
         authMode: typeof authMode === 'string' ? authMode : null,
         idpSubject: typeof idpSubject === 'string' ? idpSubject : null,
+        ...(typeof generation === 'string' ? { generation } : {}),
         label: normalizeCliTokenLabel(label),
         scopes: [...CLI_TOKEN_SCOPES],
         createdAt: new Date(at).toISOString(),
@@ -159,6 +168,7 @@ export function createCliTokens(store, options = {}) {
         lastUsedAt: null,
         revokedAt: null,
       };
+      if (!accepts(record)) throw new HttpError(403, 'the sign-in that approved this login has ended', 'authentication_required');
       store.storeRecord('cliCredentials', record);
       audit('cli_token.issued', { tokenId: id, principal: principalRef(record.principal), label: record.label, expiresAt: record.expiresAt,
         ...(typeof requestId === 'string' ? { requestId } : {}) });
@@ -238,12 +248,12 @@ export function createCliTokens(store, options = {}) {
       return publicView(revoked, at);
     },
 
-    /** Revoke every active token owned by `principal`; returns the count. */
+    /** Revoke every token of `principal` that has not ended, also unusable ones; returns the count. */
     revokeAll(principal) {
       const at = now();
       let count = 0;
       for (const record of [...records().values()]) {
-        if (samePrincipal(record.principal, principal) && status(record, at) === 'active') {
+        if (samePrincipal(record.principal, principal) && lifetime(record, at) === 'active') {
           this.revoke(principal, record.id, 'owner_all');
           count += 1;
         }

@@ -12,10 +12,10 @@ const skip = compose.status !== 0 && !process.env.CI && 'Install Docker Compose 
 const requiredChecks = JSON.stringify({ repo_fixture: { version: 1, checks: [{ id: 'tests', reporter: { type: 'user', id: 'workos:fixture' } }] } });
 const cases = ['preview', 'hosted TLS', 'hosted tunnel'].flatMap(mode => [
   { mode, checks: requiredChecks }, { mode, checks: undefined },
-]);
+]).concat({ mode: 'hosted tunnel', auth: 'invite' });
 
-for (const { mode, checks } of cases) {
-  test(`${mode} preserves ${checks ? 'configured' : 'unset'} required checks and API/web bindings with SORREL_BIND_ADDRESS=0.0.0.0`, { skip }, t => {
+for (const { mode, checks, auth } of cases) {
+  test(`${mode}${auth ? ` with sign-in by ${auth}` : ''} preserves ${checks ? 'configured' : 'unset'} required checks and API/web bindings with SORREL_BIND_ADDRESS=0.0.0.0`, { skip }, t => {
     assert.equal(compose.status, 0, 'CI requires Docker Compose 2.24.4+; missing or unsupported Compose must fail');
     const hosted = mode !== 'preview';
     const tunnel = mode === 'hosted tunnel';
@@ -34,8 +34,8 @@ for (const { mode, checks } of cases) {
         SORREL_VERSION: 'test', SORREL_BIND_ADDRESS: '0.0.0.0',
         SORREL_HUB_PORT: '13000', SORREL_HUB_WEB_PORT: '15180',
         SORREL_HUB_HOST: 'hub.example.com', SORREL_HUB_PUBLIC_URL: 'https://hub.example.com',
-        WORKOS_API_KEY: 'test-placeholder', WORKOS_CLIENT_ID: 'test-placeholder',
-        WORKOS_COOKIE_PASSWORD: 'test-placeholder-at-least-32-characters',
+        ...(auth ? { SORREL_HUB_AUTH: auth } : { WORKOS_API_KEY: 'test-placeholder', WORKOS_CLIENT_ID: 'test-placeholder',
+          WORKOS_COOKIE_PASSWORD: 'test-placeholder-at-least-32-characters' }),
         SORREL_TUNNEL_NETWORK: 'test-tunnel', SORREL_HUB_DATA_PATH: '/tmp/test-hub-data',
       },
     });
@@ -49,7 +49,8 @@ for (const { mode, checks } of cases) {
       assert.equal(services[name].ports[0].published, published);
     }
     if (!hosted) return;
-    assert.equal(services.hub.environment.SORREL_HUB_AUTH, 'workos');
+    assert.equal(services.hub.environment.SORREL_HUB_AUTH, auth ?? 'workos');
+    assert.equal(services.hub.environment.SORREL_HUB_PEOPLE_FILE, '/app/config/people.json');
     assert.equal(services.hub.environment.SORREL_HUB_LOCAL_DEMO, '0');
     assert.equal(services.hub.environment.SORREL_HUB_BOOTSTRAP_GRANTS, '0');
     assert.equal(services.hub.environment.SORREL_HUB_ALLOW_INSECURE_DEV_AUTH, '0');

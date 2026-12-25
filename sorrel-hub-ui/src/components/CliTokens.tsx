@@ -7,7 +7,7 @@ import { Icon } from './Icon.tsx';
 export type CliToken = {
   id: string;
   label: string;
-  status: 'active' | 'expired' | 'revoked';
+  status: 'active' | 'unusable' | 'expired' | 'revoked';
   createdAt: string;
   expiresAt: string;
   lastUsedAt: string | null;
@@ -33,7 +33,7 @@ export function CliTokensPanel() {
                     <p class="muted">Created {day(token.createdAt)} · expires {day(token.expiresAt)} · last used {day(token.lastUsedAt)}</p>
                   </div>
                   <StatusPill value={token.status} />
-                  <Show when={token.status === 'active'}>
+                  <Show when={token.status === 'active' || token.status === 'unusable'}>
                     <button type="button" class="btn-small danger" disabled={revoke.pending()} aria-label={`Revoke ${token.label}`}
                       onClick={() => void revoke.run(async () => {
                         await apiDelete(`/auth/cli/tokens/${encodeURIComponent(token.id)}`);

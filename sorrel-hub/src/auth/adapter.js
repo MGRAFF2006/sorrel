@@ -25,12 +25,12 @@ export function workOsIssuers(clientId, issuer) {
  * @typedef {{
  *   principal: Principal,
  *   sessionId: string,
- *   authMode: 'dev' | 'workos' | 'oidc',
+ *   authMode: 'dev' | 'workos' | 'oidc' | 'invite',
  *   idpSubject?: string,
  *   expiresAt?: number,
  * }} HubSession
  * @typedef {{
- *   mode: 'dev' | 'workos' | 'oidc',
+ *   mode: 'dev' | 'workos' | 'oidc' | 'invite',
  *   resolveSession: (request: import('node:http').IncomingMessage) => Promise<HubSession | null>,
  *   mapPrincipal: (identity: { subject: string, email?: string, orgId?: string }) => Principal,
  * }} AuthAdapter
@@ -191,7 +191,7 @@ export function createOidcAdapter(options = {}) {
 /**
  * Select AuthAdapter from environment.
  *
- *   SORREL_HUB_AUTH=dev|workos|oidc  (default: dev)
+ *   SORREL_HUB_AUTH=dev|workos|oidc|invite  (default: dev)
  *
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {AuthAdapter}
@@ -206,6 +206,11 @@ export function createAuthAdapterFromEnv(env = process.env) {
       audience: env.WORKOS_AUDIENCE || undefined,
     });
   }
+  // People sign in with a link in the browser (invite-browser.js); a bearer token
+  // that is not a Hub CLI token is nobody.
+  if (mode === 'invite') {
+    return { mode, resolveSession: async () => null, mapPrincipal: ({ subject }) => ({ type: 'user', id: `invite:${subject}` }) };
+  }
   if (mode === 'oidc') {
     return createOidcAdapter({
       issuer: env.SORREL_OIDC_ISSUER,
@@ -213,6 +218,7 @@ export function createAuthAdapterFromEnv(env = process.env) {
       jwksUri: env.SORREL_OIDC_JWKS_URI || undefined,
     });
   }
+  if (mode !== 'dev' && mode !== '') throw new Error('SORREL_HUB_AUTH must be dev, workos, oidc or invite');
   return createDevActingPrincipalAdapter();
 }
 

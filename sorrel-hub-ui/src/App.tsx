@@ -1,5 +1,5 @@
 import { A, Route, Router, useParams, type RouteSectionProps } from '@solidjs/router';
-import { createEffect, createMemo, createResource, For, onCleanup, onMount, Show, type ParentProps } from 'solid-js';
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, type ParentProps } from 'solid-js';
 import {
   apiGet,
   apiPost,
@@ -21,6 +21,7 @@ import type { Project, Proposal } from './domain.ts';
 import { initials } from './domain.ts';
 import type { Platform } from './platform.ts';
 import { DEV_IDENTITY_PRESETS, setActingPrincipal, setSessionPrincipal, useEffectivePrincipal } from './session.ts';
+import { InviteView, takeInviteToken } from './views/InviteView.tsx';
 import { InboxView } from './views/InboxView.tsx';
 import { CliActivateView } from './views/CliActivateView.tsx';
 import { OrganizationsView } from './views/OrganizationsView.tsx';
@@ -188,6 +189,14 @@ function loginReturnTo(): string {
 }
 
 export function HubApp(props: HubAppOptions) {
+  const [inviteToken, setInviteToken] = createSignal(takeInviteToken());
+  // Another link opened in this tab changes only the part after `#`.
+  const openInvite = () => {
+    const token = takeInviteToken();
+    if (token) setInviteToken(token);
+  };
+  window.addEventListener('hashchange', openInvite);
+  onCleanup(() => window.removeEventListener('hashchange', openInvite));
   const [capabilities, { refetch: refetchCapabilities }] = createResource(fetchCapabilities);
   const [hubSession, { refetch: refetchSession }] = createResource(fetchSession);
   const apiOk = useApiConnection();
@@ -227,6 +236,9 @@ export function HubApp(props: HubAppOptions) {
         <button type="button" onClick={() => { void refetchCapabilities(); void refetchSession(); }}>Retry connection</button>
       </section></main>
     }>
+    <Show when={inviteToken() === null || capabilities()?.auth.mode !== 'invite'} fallback={
+      <Show when={{ token: inviteToken()! }} keyed>{invite => <InviteView token={invite.token} signedIn={authorized()} />}</Show>
+    }>
     <Show when={authorized()} fallback={
       <main class="auth-stage"><section class="auth-panel">
         <img src="/favicon.svg" alt="" /><h1>Sign in to Sorrel Hub</h1>
@@ -239,7 +251,11 @@ export function HubApp(props: HubAppOptions) {
         <Show when={capabilities()?.auth.browserLogin && props.platform.kind === 'web'} fallback={
           <p>Browser sign-in is not configured for this connection. Contact your Hub operator.</p>
         }>
-          <a class="button primary" href={`${getApiBaseUrl()}/auth/login${loginReturnTo()}`}>Sign in</a>
+          <Show when={capabilities()?.auth.mode === 'invite'} fallback={
+            <a class="button primary" href={`${getApiBaseUrl()}/auth/login${loginReturnTo()}`}>Sign in</a>
+          }>
+            <p>Open your personal invitation link in this browser, then reload this page. Each link works once; ask your Hub operator for a new one.</p>
+          </Show>
         </Show>
         <p class="muted">Access is by invitation. Signing in gives you access only to projects your team has shared with you.</p>
       </section></main>
@@ -273,6 +289,7 @@ export function HubApp(props: HubAppOptions) {
         </Route>
       </Route>
     </Router>
+    </Show>
     </Show>
     </Show>
     </Show>

@@ -41,6 +41,8 @@ export class InMemoryStore {
     this.policies = new Map();
     // Hub-issued CLI credentials (hashed secrets only); see auth/cli-tokens.js.
     this.cliCredentials = new Map();
+    // Invited browsers, and with them the links that were used; see auth/invite-browser.js.
+    this.browserSessions = new Map();
     this.sync = options.sync ?? createRepoSyncStore();
   }
 

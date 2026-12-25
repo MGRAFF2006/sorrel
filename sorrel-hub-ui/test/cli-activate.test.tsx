@@ -95,6 +95,15 @@ test('profile lists CLI tokens and revokes an active one', async () => {
   expect(calls.some(call => call.method === 'DELETE' && call.url === '/api/auth/cli/tokens/abc123')).toBe(true);
 });
 
+test('a token that does not work with this sign-in can still be revoked', async () => {
+  installHub({ signedIn: true, tokens: [
+    { id: 'abc123', label: 'old terminal', status: 'unusable', createdAt: '2026-11-24T10:00:00.000Z', expiresAt: '2026-12-24T10:00:00.000Z', lastUsedAt: null },
+  ] });
+  window.history.pushState({}, '', '/profile');
+  render(() => <HubApp platform={createWebPlatform()} />);
+  expect(await screen.findByRole('button', { name: 'Revoke old terminal' })).toBeInTheDocument();
+});
+
 test('the code field always shows the code that would be sent', async () => {
   const calls = installHub({ signedIn: true });
   window.history.pushState({}, '', '/cli/activate?code=BCDF-GHJK');

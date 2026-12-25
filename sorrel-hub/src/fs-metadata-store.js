@@ -19,7 +19,10 @@ const COLLECTIONS = [
   'workflowRuns',
   'policies',
   'cliCredentials',
+  'browserSessions',
 ];
+// Losing one of these silently would allow something: a merge, or a used link.
+const STRICT_COLLECTIONS = [...INTEGRATION_COLLECTIONS, 'browserSessions'];
 
 /**
  * Filesystem-backed product metadata store.
@@ -92,7 +95,7 @@ export class FsMetadataStore extends InMemoryStore {
         if (error && error.code === 'ENOENT') {
           continue;
         }
-        if (INTEGRATION_COLLECTIONS.includes(collection)) throw new Error('integration evidence collection is unreadable');
+        if (STRICT_COLLECTIONS.includes(collection)) throw new Error(`${collection} is unreadable`);
         console.warn(`fs-metadata-store: skipping unreadable collection ${collection}: ${error.message}`);
         continue;
       }
@@ -105,7 +108,7 @@ export class FsMetadataStore extends InMemoryStore {
         const filePath = path.join(dir, file);
         const record = readRecordFile(filePath);
         if (!record) {
-          if (INTEGRATION_COLLECTIONS.includes(collection)) throw new Error('integration evidence is corrupt; operator repair required');
+          if (STRICT_COLLECTIONS.includes(collection)) throw new Error(`a record of ${collection} is corrupt; operator repair required`);
           continue;
         }
 

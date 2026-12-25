@@ -17,7 +17,8 @@ marketing site.
   `SORREL_HUB_METADATA_DIR` or relative to `SORREL_HUB_DATA_DIR`); the
   in-memory store (`src/store.js`) remains the API surface and the
   `createApp()` / test default. AuthAdapter supports `dev` (acting-principal
-  header), `workos`, and `oidc` (Bearer JWT + JWKS verification). `GET /session`
+  header), `workos`, `oidc` (Bearer JWT + JWKS verification) and `invite`
+  (personal links, `src/auth/invite-browser.js`). `GET /session`
   exposes the resolved Hub session.
 - Sync objects/refs persist via the filesystem sync store
   (`src/fs-sync-store.js`, default `./data/sync`, override with

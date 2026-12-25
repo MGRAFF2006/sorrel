@@ -120,9 +120,9 @@
           <p>
             <code>GET /capabilities</code> describes optional server features and
             <code>GET /session</code> returns the current AuthAdapter identity. Development,
-            WorkOS, and OIDC/JWKS adapters exist, and unsafe development auth or bootstrap
-            grants cannot bind beyond loopback without an explicit override. WorkOS sealed
-            sessions, login UI, and production identity provisioning are not complete.
+            WorkOS, OIDC/JWKS and invitation-link sign-in exist, and unsafe development auth or
+            bootstrap grants cannot bind beyond loopback without an explicit override. Hosted
+            sign-in is for invited people only; there is no self-service sign-up.
           </p>
           <p>
             The filesystem remains authoritative for VCS objects. An optional Convex schema

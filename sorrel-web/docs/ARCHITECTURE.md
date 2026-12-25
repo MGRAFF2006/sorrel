@@ -19,6 +19,13 @@ require the configured HTTPS origin; bearer auth remains available to CLI/mobile
 Login and Core authorization are separate: the invite-only pilot provisions
 exact native grants as an operator action. No browser metadata creates grants.
 
+`SORREL_HUB_AUTH=invite` replaces the identity provider by personal links. The
+operator's people file is the only authority on who may sign in; the Hub reads it
+on every use and never writes it. The Hub keeps one session record per used link,
+under the id of the link, so one write both starts the session and uses up the
+link. Sessions and CLI tokens carry a random generation of their person, which
+"sign out everywhere" and "disable" replace.
+
 Pending login transactions use bounded memory in one API instance. A restart
 requires retrying an unfinished login; multiple instances need shared transaction
 storage and coordinated metadata. Native WorkOS sessions survive a Hub restart
@@ -326,8 +333,8 @@ itself. The canonical conformance manifest is vendored into Core, CLI, Hub,
 Runners, and Vault; checksum and behavior tests keep implementations aligned.
 
 Hub development auth accepts an acting-principal header only on loopback or
-under an explicit insecure-demo override. OIDC bearer verification and the WorkOS
-browser flow described above are the other modes; live provider and deployment
+under an explicit insecure-demo override. OIDC bearer verification, the WorkOS
+browser flow and sign-in by invitation described above are the other modes; live provider and deployment
 validation remain launch gates.
 
 Secret values are not Sorrel objects. Protocol, CLI, Vault, Runners, Hub, and UI

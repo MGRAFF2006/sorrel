@@ -43,7 +43,7 @@ export function evaluateBindSafety(options) {
       ok: false,
       message:
         `Refusing to bind auth=dev on non-loopback host "${options.host}". ` +
-        `Use SORREL_HUB_AUTH=workos|oidc, bind HOST=127.0.0.1, or set ` +
+        `Use SORREL_HUB_AUTH=workos|oidc|invite, bind HOST=127.0.0.1, or set ` +
         `SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 for an isolated demo only.`,
     };
   }

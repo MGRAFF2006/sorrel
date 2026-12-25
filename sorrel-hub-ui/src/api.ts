@@ -13,7 +13,7 @@ export type HubCapabilities = {
     objectStorage: 'fs' | 'memory';
   };
   auth: {
-    mode: 'dev' | 'workos' | 'oidc';
+    mode: 'dev' | 'workos' | 'oidc' | 'invite';
     /** Present when sessions are established (never WorkOS on hot path). */
     session?: 'cookie' | 'bearer' | 'none';
     browserLogin?: boolean;
@@ -31,14 +31,14 @@ export type HubCapabilities = {
 
 export type HubSessionInfo = {
   auth: {
-    mode: 'dev' | 'workos' | 'oidc';
+    mode: 'dev' | 'workos' | 'oidc' | 'invite';
     session: 'cookie' | 'bearer' | 'none';
     browserLogin?: boolean;
     cliLogin?: 'device' | 'none';
   };
   session: {
     sessionId: string;
-    authMode: 'dev' | 'workos' | 'oidc';
+    authMode: 'dev' | 'workos' | 'oidc' | 'invite';
     principal: Principal;
     idpSubject: string | null;
     expiresAt: number | null;
@@ -80,6 +80,13 @@ function currentPrincipal(): Principal {
   return LOCAL_PRINCIPAL;
 }
 
+/** A request the Hub answered with an error. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 export async function apiRequest(method: string, path: string, body?: unknown) {
   const headers: Record<string, string> = { accept: 'application/json' };
   const init: RequestInit = { method, headers, credentials: 'same-origin' };
@@ -110,7 +117,7 @@ export async function apiRequest(method: string, path: string, body?: unknown) {
     const message =
       (payload as { error?: { message?: string } })?.error?.message ??
       `request failed (${response.status})`;
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
   if (path === '/session') setAuthenticationRequired(false);
   return payload;

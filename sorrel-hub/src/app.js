@@ -5,6 +5,7 @@ import { createProposalIntegration } from './proposal-integration.js';
 import { createAuthAdapterFromEnv } from './auth/adapter.js';
 import { createCliDeviceFlow } from './auth/cli-device.js';
 import { createCliTokens, isCliTokenBearer } from './auth/cli-tokens.js';
+import { createInviteBrowserAuth } from './auth/invite-browser.js';
 import { createWorkOsBrowserAuth } from './auth/workos-browser.js';
 import { resolveCapabilities } from './capabilities.js';
 import { createConvexMirror } from './convex-mirror.js';
@@ -36,8 +37,11 @@ export function createApp(options = {}) {
   const trustedGrantsById = options.trustedGrantsById ?? {};
   const trustedPoliciesById = options.trustedPoliciesById ?? {};
   const authAdapter = options.authAdapter ?? createAuthAdapterFromEnv(options.env);
-  const browserAuth = options.browserAuth === undefined ? createWorkOsBrowserAuth(options.env) : options.browserAuth;
-  const cliTokens = options.cliTokens ?? createCliTokens(store, { env: options.env });
+  const browserAuth = options.browserAuth === undefined
+    ? createInviteBrowserAuth(options.env ?? process.env, store) ?? createWorkOsBrowserAuth(options.env) : options.browserAuth;
+  const cliTokens = options.cliTokens ?? createCliTokens(store, { env: options.env,
+    // Tokens approved by invited people count only in that mode, and only they count in it.
+    accepts: record => browserAuth?.acceptsCliToken ? browserAuth.acceptsCliToken(record) : record.authMode !== 'invite' });
   // Device login needs browser sign-in: approval uses the verified cookie session.
   const deviceFlow = options.deviceFlow ?? (browserAuth ? createCliDeviceFlow({ cliTokens, browserAuth }) : null);
   const localDemo = authAdapter.mode === 'dev' && (options.env ?? process.env).SORREL_HUB_LOCAL_DEMO === '1';
@@ -163,10 +167,11 @@ export function createApp(options = {}) {
           });
         }
 
-        // Sessions are resolved before waiting in the writer queue; a CLI token
+        // Sessions are resolved before waiting in the writer queue; one that was
         // revoked or expired meanwhile must not run the queued work.
         const assertSessionLive = () => {
-          if (session?.credential?.kind === 'cli' && !cliTokens.isActive(session.credential.id)) {
+          if (session?.credential?.kind === 'cli' ? !cliTokens.isActive(session.credential.id)
+            : session && browserAuth?.isSessionLive?.(session) === false) {
             throw new HttpError(401, 'a verified Hub session is required', 'authentication_required');
           }
         };

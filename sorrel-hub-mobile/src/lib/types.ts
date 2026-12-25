@@ -16,7 +16,7 @@ export type HubCapabilities = {
     objectStorage: 'fs' | 'memory';
   };
   auth: {
-    mode: 'dev' | 'workos' | 'oidc';
+    mode: 'dev' | 'workos' | 'oidc' | 'invite';
     session: 'cookie' | 'bearer' | 'none';
   };
   convex: { enabled: boolean; url?: string };
@@ -27,7 +27,7 @@ export type HubSession = {
   auth: HubCapabilities['auth'];
   session: {
     sessionId: string;
-    authMode: 'dev' | 'workos' | 'oidc';
+    authMode: 'dev' | 'workos' | 'oidc' | 'invite';
     principal: Principal;
     idpSubject: string | null;
     expiresAt: number | null;

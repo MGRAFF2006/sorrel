@@ -63,6 +63,9 @@ const trustedGrantsById = resolveTrustedGrants();
 const trustedPoliciesById = resolveTrustedPolicies();
 const authAdapter = createAuthAdapterFromEnv();
 assertHostedConfiguration(process.env, trustedGrantsById);
+if (authAdapter.mode === 'invite' && syncStoreKind === 'memory') {
+  throw new Error('Sign-in by invitation needs persistent storage: a restart would make used links work again');
+}
 const bootstrapGrantsEnabled =
   process.env.SORREL_HUB_BOOTSTRAP_GRANTS === '1' ||
   process.env.SORREL_HUB_BOOTSTRAP_GRANTS === 'true';

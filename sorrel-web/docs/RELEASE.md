@@ -74,19 +74,23 @@ SORREL_VERSION=0.1.0-alpha.4 \
 
 ### Hosted pilot launch gate
 
-Before external invitations, test the current source-built stack with real
-WorkOS application configuration and the intended HTTPS hostname:
+Before external invitations, test the current source-built stack at the intended
+HTTPS hostname with the sign-in it will use:
 
-- Login/callback uses the exact registered URI. Expiry refreshes a session;
-  logout clears local credentials and completes identity-provider sign-out;
-  expired or revoked credentials fail closed. Test an IdP outage and retry.
+- With invitations: a link signs in one browser once; used, replaced and expired
+  links are refused; signing out ends that browser's session; the operator's
+  `sign-out` and `disable` end all browsers, terminals and open links at once.
+- With WorkOS: login/callback uses the exact registered URI. Expiry refreshes a
+  session; logout clears local credentials and completes identity-provider
+  sign-out; expired or revoked credentials fail closed. Test an IdP outage and
+  retry. Preserve the cookie password in the operator's secret manager.
 - Two invited teams can see only their exact projects, repository bytes, refs,
   counters, proposals and comments. A forged acting-principal header cannot
   substitute for a hosted identity. Test scoped CLI upload through `/api`.
 - A new invitee finds the provisioned project without policy-file editing.
   Verify the empty-access state and `sorrel login` from a terminal.
 - Restart API/web and confirm metadata, objects, refs and valid cookie sessions
-  persist. Preserve the cookie password in the operator's secret manager.
+  persist.
 - With Hub stopped, back up the entire `hub-data` volume, operator grants and
   configuration to a private location. Restore into a separate disposable
   volume and verify project/ref visibility and a CLI pull before deleting the
