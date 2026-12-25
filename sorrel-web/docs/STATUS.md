@@ -93,7 +93,8 @@ itself; Core grants decide access.
 
 **Parallel work.** Also after `v0.1.0-alpha.4`, `sorrel lane conflicts` shows which
 lanes with open work will not merge cleanly, and in which files, without changing
-anything. See [the CLI guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#lanes-that-will-conflict).
+anything. `sorrel lane test` runs a workflow job on their combined work in a temporary
+directory. See [the CLI guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#combining-lanes-before-a-review).
 
 ### Hosted pilot
 

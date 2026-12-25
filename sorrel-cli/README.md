@@ -361,7 +361,7 @@ side and does not integrate them in order: integrate the lowest first.
 `stack create`, `stack list` and `stack show` work on named points in history and
 have nothing to do with stacked lanes.
 
-## Lanes that will conflict
+## Combining lanes before a review
 
 ```sh
 sorrel lane conflicts
@@ -381,7 +381,24 @@ none and `pairs` lists them.
 
 It compares what is recorded, so edits that an agent has not recorded yet do not
 show up. Three lanes that merge in pairs can still conflict together, and lanes that
-merge cleanly can still break each other's code. Test the result as usual.
+merge cleanly can still break each other's code. To find out:
+
+```sh
+sorrel lane test check                              # all lanes with open work
+sorrel lane test check --lane parser --lane renderer
+```
+
+This merges the lanes one after the other into `lane_main`, writes the result to a
+temporary directory outside of the workspace, runs the job `check` of the
+`sorrel.workflow.yml` found there and removes the directory again. Nothing is merged,
+recorded or changed in the workspace. The exit code is that of the job, or 1 with
+the status `conflict` if the lanes do not merge. `combined` in the JSON names the
+lanes and their snapshots.
+
+The directory has only recorded files: the job has to install what it needs, such as
+`node_modules`. The policy of the workspace applies, and jobs that need secrets are
+refused, because the code has not been reviewed yet. This is no sandbox; the job runs
+with your rights, like `workflow run`. Its output is shown but not kept as a run.
 
 ## A slice as context
 
@@ -432,7 +449,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | --- | --- |
 | `status`, `diff`, `log` | the same |
 | `change_create` | `change create`, also for selected paths and hunks |
-| `lane_list`, `lane_conflicts`, `lane_create`, `lane_switch` | `lane …` |
+| `lane_list`, `lane_conflicts`, `lane_test`, `lane_create`, `lane_switch` | `lane …` |
 | `merge`, `merge_continue`, `merge_abort` | `merge` |
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |

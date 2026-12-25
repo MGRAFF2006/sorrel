@@ -127,6 +127,11 @@ impl Lanes {
         self.lanes.get_key_value(repo::DEFAULT_LANE_ID).map(tip)
     }
 
+    pub fn tip(&self, id: &str) -> io::Result<Tip> {
+        let lane = self.get(id)?;
+        Ok(tip((&id.to_owned(), lane)))
+    }
+
     fn get(&self, id: &str) -> io::Result<&Lane> {
         self.lanes.get(id).ok_or_else(|| {
             io::Error::new(

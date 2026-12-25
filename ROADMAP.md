@@ -36,12 +36,9 @@ path.
 
 Combine parallel work locally, before a pull request or proposal exists:
 
-1. Test the combined result of chosen lanes in a directory of its own, with a
-   workflow job, and say which lanes and snapshots it was made of. Lanes and
-   working files stay as they are.
-2. When the combination fails but each lane passes alone, find the smallest set of
-   lanes that fails together.
-3. Include work that is not recorded yet in the warning of `sorrel lane conflicts`,
+1. When lanes fail together in `sorrel lane test` but each passes alone, find the
+   smallest set that fails together.
+2. Include work that is not recorded yet in the warning of `sorrel lane conflicts`,
    if agents turn out to record too late for it.
 
 Nothing here merges, resolves or records on its own; each step is a command and an

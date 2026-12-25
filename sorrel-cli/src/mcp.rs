@@ -171,6 +171,28 @@ const TOOLS: &[Tool] = &[
         arguments: &[],
     },
     Tool {
+        name: "lane_test",
+        command: &["lane", "test"],
+        effect: Effect::Outside,
+        description: "Run a workflow job on the combined work of lanes in a temporary directory, to \
+                      see whether they work together. Merges nothing.",
+        arguments: &[
+            argument("job", "", Kind::Operand, "Name of the job."),
+            argument(
+                "lanes",
+                "--lane",
+                Kind::Texts,
+                "Names or ids of lanes; all with open work by default.",
+            ),
+            argument(
+                "workflow",
+                "--workflow",
+                Kind::Text,
+                "Name of the workflow, if the file has several.",
+            ),
+        ],
+    },
+    Tool {
         name: "lane_create",
         command: &["lane", "create"],
         effect: Effect::Changes,
@@ -727,7 +749,7 @@ impl Server {
                 .stdin(Stdio::null())
                 .output()
         };
-        let output = if tool.name == "workflow_run" {
+        let output = if ["workflow_run", "lane_test"].contains(&tool.name) {
             run()
         } else {
             let _turn = lock(&self.workspace);

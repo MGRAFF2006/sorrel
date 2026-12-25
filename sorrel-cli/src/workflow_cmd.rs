@@ -61,6 +61,47 @@ pub fn workflow_validate_output(args: WorkflowFileArgs) -> CommandOutput {
     }
 }
 
+/// Why the rules of this workspace do not let the job run on the files in
+/// `directory`, which has no rules of its own. What cannot be read is left for
+/// `workflow_run_output` to report.
+pub fn refusal_elsewhere(directory: &Path, args: &WorkflowRunJobArgs) -> Option<CommandOutput> {
+    let file = Some(directory.join(DEFAULT_WORKFLOW_FILE));
+    let workflow = load_workflow(&file, args.workflow.as_deref()).ok()?;
+    let bundle = workflow.job_bundle(&args.job_name).ok()?;
+    if !bundle.secret_refs.is_empty() {
+        let message = "jobs that need secrets do not run on combined lanes";
+        return Some(CommandOutput {
+            json: json!({
+                "mocked": false,
+                "status": "failed",
+                "workflow": workflow_summary_json(&workflow),
+                "bundle": bundle_json(&bundle),
+                "error": { "kind": "secrets_unavailable", "message": message },
+            }),
+            human: format!("Job {} was not run: {message}", bundle.job_name),
+        });
+    }
+    let context = match workflow_execution_context(Some(&bundle)) {
+        Ok(context) => context,
+        Err(error) => return Some(policy_load_failed(&error)),
+    };
+    let principal =
+        PrincipalId::parse(CLI_AGENT_PRINCIPAL).expect("CLI agent principal is well-formed");
+    let evaluator = CorePermissionEvaluator {
+        context: &context,
+        principal,
+    };
+    let denial = evaluator.authorize(&bundle).err()?;
+    Some(policy_denial_output(&workflow, &bundle, &denial))
+}
+
+fn policy_load_failed(error: &BridgeError) -> CommandOutput {
+    CommandOutput {
+        json: json!({"command": "workflow run", "mocked": false, "status": "failed", "error": {"kind": "policy_load_failed", "message": error.to_string()}}),
+        human: format!("Cannot load workflow policy: {error}"),
+    }
+}
+
 pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
     // Before the job is read: the files it comes from are part of what is tested.
     let before = look_at_files();
@@ -84,12 +125,7 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
         PrincipalId::parse(CLI_AGENT_PRINCIPAL).expect("CLI agent principal is well-formed");
     let context = match workflow_execution_context(Some(&bundle)) {
         Ok(context) => context,
-        Err(error) => {
-            return CommandOutput {
-                json: json!({"command": "workflow run", "mocked": false, "status": "failed", "error": {"kind": "policy_load_failed", "message": error.to_string()}}),
-                human: format!("Cannot load workflow policy: {error}"),
-            }
-        }
+        Err(error) => return policy_load_failed(&error),
     };
     let evaluator = CorePermissionEvaluator {
         context: &context,

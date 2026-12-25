@@ -12,7 +12,7 @@ use sorrel_core::{
     merge_base, merge_snapshots, read_conflict, FileObjectStore, MergeError, MergeOptions,
     ObjectId, ObjectStore, Principal,
 };
-use std::io;
+use std::{fmt, io};
 
 /// Merges every pair of lanes with open work, and each of them with `lane_main`.
 /// The results are thrown away: no lane, file or stored object changes.
@@ -29,15 +29,11 @@ pub fn output() -> io::Result<CommandOutput> {
     let mut lines = Vec::new();
     for (index, one) in others.iter().enumerate() {
         for other in &others[index + 1..] {
-            let found = conflicts_between(&preview, &one.head, &other.head)?;
-            if found.is_empty() {
+            let Err(found) = merge(&preview, &one.head, &other.head)? else {
                 continue;
-            }
+            };
             lines.push(format!("{} and {}:", one.name, other.name));
-            lines.extend(found.iter().map(|conflict| match conflict {
-                Conflict::Path(path, kind) => format!("  {path}  ({kind})"),
-                Conflict::Unrelated => "  no common history".to_owned(),
-            }));
+            lines.extend(found.iter().map(ToString::to_string));
             conflicts.push(json!({
                 "lanes": [describe(one), describe(other)],
                 "conflicts": found.iter().map(Conflict::json).collect::<Vec<_>>(),
@@ -72,7 +68,7 @@ pub struct Tip {
     pub head: ObjectId,
 }
 
-fn describe(tip: &Tip) -> Value {
+pub fn describe(tip: &Tip) -> Value {
     json!({
         "id": tip.id,
         "name": tip.name,
@@ -80,13 +76,13 @@ fn describe(tip: &Tip) -> Value {
     })
 }
 
-enum Conflict {
+pub enum Conflict {
     Path(String, &'static str),
     Unrelated,
 }
 
 impl Conflict {
-    fn json(&self) -> Value {
+    pub fn json(&self) -> Value {
         match self {
             Self::Path(path, kind) => json!({ "path": path, "type": kind }),
             Self::Unrelated => json!({ "path": null, "type": "unrelated_histories" }),
@@ -94,31 +90,48 @@ impl Conflict {
     }
 }
 
-fn conflicts_between(
+impl fmt::Display for Conflict {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path, kind) => write!(formatter, "  {path}  ({kind})"),
+            Self::Unrelated => write!(formatter, "  no common history"),
+        }
+    }
+}
+
+/// The snapshot with the work of both, or what they conflict in.
+pub fn merge(
     store: &impl ObjectStore,
     one: &ObjectId,
     other: &ObjectId,
-) -> io::Result<Vec<Conflict>> {
+) -> io::Result<Result<ObjectId, Vec<Conflict>>> {
     let Some(base) = merge_base(store, *one, *other).map_err(io::Error::other)? else {
-        return Ok(vec![Conflict::Unrelated]);
+        return Ok(Err(vec![Conflict::Unrelated]));
     };
     // One has all work of the other.
-    if base == *one || base == *other {
-        return Ok(Vec::new());
+    if base == *one {
+        return Ok(Ok(*other));
+    }
+    if base == *other {
+        return Ok(Ok(*one));
     }
     let options = MergeOptions::new(Principal::system(), "preview", "preview");
     let merged = match merge_snapshots(store, &base, one, other, &options) {
         Ok(merged) => merged,
         Err(MergeError::PathCollision { path }) => {
-            return Ok(vec![Conflict::Path(display_path(&path), "file_directory")])
+            let conflict = Conflict::Path(display_path(&path), "file_directory");
+            return Ok(Err(vec![conflict]));
         }
         Err(error) => return Err(io::Error::other(error)),
     };
+    if let Some(snapshot) = merged.merged_snapshot {
+        return Ok(Ok(snapshot));
+    }
     let mut found = Vec::new();
     for id in &merged.conflicts {
         let conflict = read_conflict(store, id).map_err(io::Error::other)?;
         let kind = conflict.conflict_type.as_protocol();
         found.push(Conflict::Path(display_path(&conflict.path), kind));
     }
-    Ok(found)
+    Ok(Err(found))
 }

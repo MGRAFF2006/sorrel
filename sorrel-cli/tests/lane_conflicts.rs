@@ -1,4 +1,4 @@
-//! The early warning about lanes that will not merge cleanly.
+//! Whether lanes merge cleanly and work together, before anybody merges them.
 
 use std::{fs, path::Path, process::Command};
 
@@ -160,4 +160,85 @@ fn a_lane_does_not_conflict_with_the_one_it_builds_on() {
         pairs(root),
         json!([[["above", "below"], [["a.txt", "content"]]]])
     );
+}
+
+/// `lane test`, with its exit code.
+fn test_lanes(root: &Path, args: &[&str]) -> (i32, Value) {
+    let output = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .args([&["lane", "test"], args, &["--json"]].concat())
+        .output()
+        .unwrap();
+    let json = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    (output.status.code().unwrap(), json)
+}
+
+/// Lanes that merge cleanly and pass alone, but not together.
+fn incompatible() -> TempDir {
+    let dir = repository();
+    let root = dir.path();
+    let jobs = "jobs:\n  test:\n    command: test ! -f x.txt || test ! -f y.txt\n  \
+                both:\n    command: cat x.txt y.txt && pwd && touch left\n  \
+                secret:\n    command: echo ran\n    secrets: [secret_demo]\n";
+    change(root, "jobs", &[("sorrel.workflow.yml", Some(jobs))]);
+    lane(root, "x", &[("x.txt", Some("from x\n"))]);
+    lane(root, "y", &[("y.txt", Some("from y\n"))]);
+    dir
+}
+
+#[test]
+fn lanes_are_tested_together_without_changing_anything() {
+    let dir = incompatible();
+    let root = dir.path();
+    // Not recorded, so not tested.
+    fs::write(root.join("x.txt"), "unfinished\n").unwrap();
+    let before = everything(root);
+
+    assert_eq!(test_lanes(root, &["test", "--lane", "x"]).0, 0);
+    assert_eq!(test_lanes(root, &["test", "--lane", "y"]).0, 0);
+    let (code, failed) = test_lanes(root, &["test"]);
+    assert_eq!((code, &failed["status"]), (1, &json!("failed")));
+
+    let (code, both) = test_lanes(root, &["both", "--lane", "y", "--lane", "x", "--lane", "y"]);
+    assert_eq!((code, &both["status"]), (0, &json!("completed")));
+    let lanes = both["combined"].as_array().unwrap().iter().skip(1);
+    let names: Vec<_> = lanes.map(|lane| lane["name"].clone()).collect();
+    assert_eq!(names, ["y", "x"]);
+    let printed = both["job"]["stdout"].as_str().unwrap();
+    let place = printed.strip_prefix("from x\nfrom y\n").unwrap().trim();
+    assert!(!Path::new(place).exists(), "{place} is removed");
+    assert_eq!(everything(root), before);
+}
+
+#[test]
+fn lanes_that_conflict_are_not_tested() {
+    let dir = incompatible();
+    let root = dir.path();
+    lane(root, "z", &[("x.txt", Some("from z\n"))]);
+    let (code, output) = test_lanes(root, &["both"]);
+    assert_eq!((code, &output["status"]), (1, &json!("conflict")));
+    assert_eq!(output["lane"]["name"], "z");
+    assert_eq!(output["conflicts"][0]["path"], "x.txt");
+    assert!(output.get("job").is_none());
+}
+
+#[test]
+fn combined_lanes_get_no_secrets_and_no_way_around_the_policy() {
+    let dir = incompatible();
+    let root = dir.path();
+    let (code, output) = test_lanes(root, &["secret"]);
+    assert_eq!(
+        (code, &output["error"]["kind"]),
+        (1, &json!("secrets_unavailable"))
+    );
+    let output = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .env("SORREL_WORKFLOW_POLICY", "restrictive")
+        .args(["lane", "test", "test"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(printed.contains("Policy denied"), "{printed}");
 }
