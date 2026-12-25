@@ -298,7 +298,8 @@ fn a_finished_switch_only_drops_its_record() {
     );
 }
 
-#[cfg(unix)]
+// Elsewhere files are written in place, which the directory does not prevent.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_switch_that_cannot_write_a_file_changes_nothing() {
     use std::os::unix::fs::PermissionsExt;

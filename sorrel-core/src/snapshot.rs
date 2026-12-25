@@ -1209,6 +1209,10 @@ fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotR
     let mut file = options
         .open(path)
         .map_err(|source| SnapshotError::io(path, source))?;
+    if matches!(mode, FileMode::Exact(_)) {
+        // An existing file may be open to more people than the content is for.
+        set_file_mode(&file, path, mode)?;
+    }
     file.write_all(content)
         .map_err(|source| SnapshotError::io(path, source))?;
     set_file_mode(&file, path, mode)

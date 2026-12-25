@@ -338,11 +338,10 @@ pub fn undo_restore(
         let id: ObjectId = parse_object_id(blob)?;
         let found = look(root, path)?;
         // A restore keeps who may read and write a file. If that is different
-        // now, someone changed it since.
+        // now, someone changed it since, or created another file with the same
+        // content. Neither may open the original to more people.
         let mode = match &found {
-            Found::File(_) => {
-                permission_bits(&safe_target_path(root, path)?)? & !0o111 | mode & 0o111
-            }
+            Found::File(_) => mode & (permission_bits(&safe_target_path(root, path)?)? | 0o111),
             _ if *shared => mode & 0o700,
             _ => *mode,
         };
@@ -615,17 +614,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn permissions_restricted_since_stay_restricted() {
+    fn permissions_changed_since_open_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let store = InMemoryObjectStore::new();
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
+        put(root, &[("private", "new")]);
         let to = snapshot(&store, root);
         put(root, &[("dir/file", "old"), ("secret", "old")]);
+        put(root, &[("private", "old")]);
         let set =
             |path, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode));
         set("dir", 0o755).unwrap();
         set("secret", 0o644).unwrap();
+        set("private", 0o600).unwrap();
         let from = snapshot(&store, root);
         let extra = BTreeMap::new();
         let from = (&from, &from);
@@ -634,11 +636,15 @@ mod tests {
         put(root, &[("dir/private", "new")]);
         set("dir", 0o700).unwrap();
         set("secret", 0o600).unwrap();
+        put(root, &[("private", "new")]);
+        set("private", 0o644).unwrap();
         let (saved, scratch) = (saved.path(), saved.path());
         undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
         assert!(root.join("dir/file").exists() && root.join("dir/private").exists());
         assert_eq!(permission_bits(&root.join("dir")).unwrap(), 0o700);
         assert_eq!(permission_bits(&root.join("secret")).unwrap(), 0o600);
+        assert_eq!(fs::read(root.join("private")).unwrap(), b"old");
+        assert_eq!(permission_bits(&root.join("private")).unwrap(), 0o600);
     }
 
     #[cfg(unix)]
