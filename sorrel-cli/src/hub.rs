@@ -99,6 +99,31 @@ pub fn lane_submit_with_target_snapshot(
     target_lane: &str,
     target_snapshot: Option<&str>,
 ) -> io::Result<LaneSubmitResult> {
+    lane_submit_against(
+        remote,
+        project_id,
+        title,
+        source_lane,
+        source_snapshot,
+        target_lane,
+        target_snapshot,
+        false,
+    )
+}
+
+/// Like [`lane_submit_with_target_snapshot`]. With `exact_target`, an open proposal that compares with another state of the
+/// target lane is not reused.
+#[allow(clippy::too_many_arguments)]
+pub fn lane_submit_against(
+    remote: &Remote,
+    project_id: &str,
+    title: &str,
+    source_lane: &str,
+    source_snapshot: &str,
+    target_lane: &str,
+    target_snapshot: Option<&str>,
+    exact_target: bool,
+) -> io::Result<LaneSubmitResult> {
     let (base, token) = hub_base_and_token(&remote.url)?;
     let body = json!({
         "projectId": project_id,
@@ -108,6 +133,7 @@ pub fn lane_submit_with_target_snapshot(
         "targetLane": target_lane,
         "sourceSnapshot": source_snapshot,
         "targetSnapshot": target_snapshot,
+        "exactTarget": exact_target,
         "authorPrincipal": serde_json::from_str::<Value>(DEFAULT_ACTING_PRINCIPAL)
             .unwrap_or_else(|_| json!({"type":"user","id":"local"})),
         "open": true,
@@ -143,6 +169,16 @@ pub fn lane_submit_with_target_snapshot(
         .get("reused")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+
+    // Hubs before this version look only at the source.
+    if proposal["targetLane"].as_str() != Some(target_lane)
+        || exact_target && proposal["targetSnapshot"].as_str() != target_snapshot
+    {
+        return Err(io::Error::other(format!(
+            "this Hub answered with proposal {}, which goes to another lane or an earlier state of it; close it there, or update the Hub, then submit again",
+            proposal["id"].as_str().unwrap_or("?")
+        )));
+    }
 
     Ok(LaneSubmitResult {
         proposal,

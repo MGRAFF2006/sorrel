@@ -49,13 +49,12 @@ separate from receipt-backed integration.
 
 ## 4. Give agents a small, useful integration surface
 
-The MCP adapter (`sorrel mcp`) covers local work, submission, run results and the
-state of proposals and checks.
+The MCP adapter (`sorrel mcp`) covers local work, stacked lanes, submission, run
+results and the state of proposals and checks.
 
-Add stacked-change append/amend/restack/submit and show affected dependent
-reviews. Materialize inspectable context slices pinned to snapshots, reporting
-unresolved imports and exclusions before bidirectional slice sync. Add
-authorized streaming of run logs to the Hub.
+Let the Hub integrate the reviews of stacked lanes in order, once the integration
+contracts of section 3 hold under pilot use. Add authorized streaming of run logs
+to the Hub.
 
 ## 5. Expand into a dependable team product
 

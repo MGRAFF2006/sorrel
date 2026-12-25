@@ -25,6 +25,8 @@ pub mod run_log;
 pub mod secret_cmd;
 pub mod secretspec_bridge;
 mod signals;
+pub mod slice_files;
+pub mod stack;
 pub mod sync;
 pub mod workflow_cmd;
 pub mod workspace;

@@ -545,6 +545,10 @@ The source CLI shows the same from the terminal. `sorrel proposal list` lists wh
 is still open; `sorrel proposal show <id>` adds review comments, required checks,
 what blocks integration and whether the lane has changed since.
 
+Work that needs a lane still in review can build on it: `sorrel lane create
+--stacked` and `sorrel stack submit` review each lane against the one below. See
+[the CLI guide](../sorrel-cli/README.md#work-that-builds-on-other-work).
+
 After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.
 Hub's “Mark as merged” only records the decision.

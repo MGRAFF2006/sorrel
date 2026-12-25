@@ -211,6 +211,35 @@ pub fn validate_workspace_snapshot_secrets(
     .validate_tracked_paths()
 }
 
+/// Like [`validate_workspace_snapshot_secrets`], for `paths` of a snapshot that
+/// are copied elsewhere. What the snapshot itself names as protected counts too.
+pub fn validate_copied_paths_secrets(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    paths: &BTreeSet<PathBuf>,
+    secret_registry: &Path,
+) -> SnapshotResult<()> {
+    copied_paths_selection(store, root, snapshot, paths, secret_registry).map(drop)
+}
+
+fn copied_paths_selection(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    paths: &BTreeSet<PathBuf>,
+    secret_registry: &Path,
+) -> SnapshotResult<WorkspaceSelection> {
+    let mut selection =
+        WorkspaceSelection::load_with_registry(store, root.as_ref(), None, Some(secret_registry))?;
+    for name in PROVIDER_CONFIGS {
+        selection.add_recorded_provider_config(store, snapshot, name)?;
+    }
+    selection.tracked.clone_from(paths);
+    selection.validate_tracked_paths()?;
+    Ok(selection)
+}
+
 /// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
 /// removes files of the tentative `snapshot`. The merge may have changed the
 /// provider configuration, so what `recorded`, the snapshot to return to, names
@@ -347,6 +376,112 @@ pub fn record_selected_paths(
     write_snapshot(store, tree.id, options)
 }
 
+/// Records what a directory with a copy of only the `files` of `base` holds now,
+/// over `base`. The configuration of the workspace at `root` says what is ignored
+/// or protected, since the copy need not have it. `excluded` are names at the top
+/// of the directory that do not belong to the copy. Use a preview as `store`, and
+/// [`copy_snapshot`] once the result is good: this writes contents before all is
+/// checked.
+#[allow(clippy::too_many_arguments)]
+pub fn record_copied_files(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    base: &ObjectId,
+    files: &BTreeSet<PathBuf>,
+    directory: &Path,
+    excluded: &[&str],
+    secret_registry: &Path,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    let mut recorded = BTreeSet::new();
+    let mut recorded_directories = BTreeSet::new();
+    let tree = read_snapshot(store, base)?.root_tree.id;
+    collect_tracked(store, &tree, &mut recorded, &mut recorded_directories)?;
+    if let Some(path) = files.difference(&recorded).next() {
+        return Err(SnapshotError::InvalidPath { path: path.clone() });
+    }
+    let mut selection = copied_paths_selection(store, &root, base, files, secret_registry)?;
+    // Both the workspace and the copy may name secrets that are in the copy.
+    let canonical = fs::canonicalize(directory).map_err(|error| config_io(directory, error))?;
+    let root = fs::canonicalize(&root).map_err(|error| config_io(root.as_ref(), error))?;
+    let lowercase = PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase());
+    let from_workspace = selection
+        .protected_elsewhere
+        .iter()
+        .filter_map(|path| path.strip_prefix(&lowercase).ok().map(Path::to_owned));
+    let mut in_copy: BTreeSet<_> = from_workspace.collect();
+    for name in PROVIDER_CONFIGS {
+        // A link could lead to a secret, which an error would quote.
+        let path = directory.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(config_error(&path, "must be a regular file"));
+        }
+    }
+    // What the copy names may be meant for either place.
+    for at in [&canonical, &root] {
+        in_copy.extend(secret_provider_paths(directory, at, secret_registry)?);
+    }
+    selection.protected.extend(in_copy);
+    selection.validate_tracked_paths()?;
+    let excluded = [".sorrel", ".git"]
+        .iter()
+        .chain(excluded)
+        .map(std::ffi::OsString::from)
+        .collect();
+    let tree = write_tree_from_dir(
+        store,
+        directory,
+        Path::new(""),
+        &excluded,
+        None,
+        None,
+        Some(&mut selection),
+    )?;
+    refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
+    let mut found = BTreeSet::new();
+    let mut found_directories = BTreeSet::new();
+    collect_tracked(store, &tree.id, &mut found, &mut found_directories)?;
+    let new_directories = found_directories.difference(&recorded_directories);
+    // A directory is gone if the copy had all that is in it.
+    let had: BTreeSet<_> = files.iter().flat_map(|path| path.ancestors()).collect();
+    let is_gone = |directory: &Path| {
+        !directory.as_os_str().is_empty()
+            && !found_directories.contains(directory)
+            && recorded
+                .iter()
+                .chain(&recorded_directories)
+                .all(|path| !path.starts_with(directory) || had.contains(path.as_path()))
+    };
+    for path in found.difference(files).chain(new_directories.clone()) {
+        // Whoever made it could not know what it replaces.
+        let replaces = (recorded_directories.contains(path) && !is_gone(path))
+            || path
+                .ancestors()
+                .any(|path| recorded.contains(path) && !files.contains(path));
+        if replaces {
+            return Err(config_error(
+                path,
+                "is new in the copy, but the snapshot it was made from has something else there; give it another name",
+            ));
+        }
+    }
+    let selectors = files
+        .union(&found)
+        .chain(new_directories)
+        .cloned()
+        .chain(
+            had.iter()
+                .filter(|path| is_gone(path))
+                .map(|path| path.to_path_buf()),
+        )
+        .collect();
+    let current = write_snapshot(store, tree.id, options.clone())?.id;
+    let result = record_selected_paths(store, store, base, &current, &selectors, options)?;
+    // Configuration from the copy can name files that the copy does not have.
+    validate_workspace_snapshot_secrets_at(store, &root, &result.id, secret_registry)?;
+    Ok(result)
+}
+
 fn select_entries(
     store: &impl ObjectStore,
     entries: Vec<TreeEntry>,
@@ -368,6 +503,17 @@ fn select_entries(
         }
     }
     Ok(selected)
+}
+
+/// Copies a snapshot whose parents `to` has.
+pub fn copy_snapshot(
+    from: &impl ObjectStore,
+    to: &impl ObjectStore,
+    snapshot: &ObjectId,
+) -> SnapshotResult<()> {
+    copy_tree(from, to, &read_snapshot(from, snapshot)?.root_tree.id)?;
+    to.write(&from.read(snapshot)?)?;
+    Ok(())
 }
 
 /// Copies a tree and what it holds, contents before what refers to them.
@@ -582,6 +728,8 @@ pub(crate) struct WorkspaceSelection {
     tracked: BTreeSet<PathBuf>,
     tracked_directories: BTreeSet<PathBuf>,
     protected: BTreeSet<PathBuf>,
+    /// Absolute paths of secrets outside of `root`, in lower case.
+    protected_elsewhere: BTreeSet<PathBuf>,
     rules: BTreeMap<PathBuf, Gitignore>,
     ignored_directories: BTreeSet<PathBuf>,
     /// Visible paths the walk skipped because a snapshot cannot hold them.
@@ -611,6 +759,7 @@ impl WorkspaceSelection {
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
             protected: BTreeSet::new(),
+            protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
             unrecordable: Vec::new(),
@@ -754,6 +903,7 @@ impl WorkspaceSelection {
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
             protected: BTreeSet::new(),
+            protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
             unrecordable: Vec::new(),
@@ -912,6 +1062,8 @@ impl WorkspaceSelection {
                     return Err(config_error(&path, "secret provider must name a file"));
                 }
                 self.protected.insert(relative.to_owned());
+            } else {
+                self.protected_elsewhere.insert(lowercase_path);
             }
         }
         Ok(())
@@ -964,7 +1116,13 @@ fn normalize(path: &Path) -> PathBuf {
 fn parse_provider_config(file: &Path, bytes: &[u8]) -> SnapshotResult<Value> {
     if file.file_name() == Some("secretspec.toml".as_ref()) {
         let text = std::str::from_utf8(bytes).map_err(|error| config_error(file, error))?;
-        toml::from_str(text).map_err(|error| config_error(file, error))
+        toml::from_str(text).map_err(|error| {
+            // Its text would quote the line, which may hold a secret.
+            let start = error.span().map_or(0, |span| span.start);
+            let before = text.get(..start).unwrap_or_default();
+            let line = before.matches('\n').count() + 1;
+            config_error(file, format!("line {line}: {}", error.message()))
+        })
     } else {
         serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(file, error))
     }
@@ -977,7 +1135,15 @@ fn read_optional(path: &Path) -> SnapshotResult<Option<Vec<u8>>> {
     }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // Nor is there anything in what is a file.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(config_io(path, error)),
     }
 }

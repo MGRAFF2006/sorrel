@@ -441,6 +441,20 @@ impl std::fmt::Display for Undone {
     }
 }
 
+/// Whether the filesystem of the workspace can hold all these paths.
+pub(crate) fn check_names(paths: &BTreeSet<PathBuf>) -> io::Result<()> {
+    if ignores_case()? {
+        if let Some((first, second)) = same_ignoring_case(paths) {
+            return Err(io::Error::other(format!(
+                "this filesystem cannot hold both {} and {}",
+                repo::display_path(first),
+                repo::display_path(second)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn would_overwrite(path: &Path) -> io::Error {
     io::Error::other(format!(
         "restore would overwrite an untracked or ignored path: {}",
@@ -485,15 +499,7 @@ impl Restore {
         // Validate the complete object graph before removing any existing file.
         let current_paths = engine(validate_snapshot_restore(store, current))?;
         let target_paths = engine(validate_snapshot_restore(store, target))?;
-        if ignores_case()? {
-            if let Some((first, second)) = same_ignoring_case(&target_paths) {
-                return Err(io::Error::other(format!(
-                    "this filesystem cannot hold both {} and {}",
-                    repo::display_path(first),
-                    repo::display_path(second)
-                )));
-            }
-        }
+        check_names(&target_paths)?;
         let current_files = engine(read_snapshot_files(store, current))?;
         let target_files = engine(read_snapshot_files(store, target))?;
         let removed: BTreeSet<_> = current_files

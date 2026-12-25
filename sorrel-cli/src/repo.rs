@@ -2192,13 +2192,23 @@ pub fn write_lane_head(lane_id: &str, snapshot: &str) -> io::Result<()> {
 
 /// Publish a lane pointer and an immutable operation in the same journal.
 pub fn write_lane_head_action(lane_id: &str, snapshot: &str, action: &str) -> io::Result<()> {
+    write_lane_head_and_change_action(lane_id, snapshot, None, action)
+}
+
+/// Like [`write_lane_head_action`], with the change that led to the snapshot.
+pub fn write_lane_head_and_change_action(
+    lane_id: &str,
+    snapshot: &str,
+    change: Option<&ChangesIndexEntry>,
+    action: &str,
+) -> io::Result<()> {
     crate::workspace::check_lane_writer(lane_id)?;
     let before = read_state(std::iter::once(lane_id.to_owned()))?;
     let mut after = before.clone();
     after
         .lane_heads
         .insert(lane_id.to_owned(), Some(snapshot.to_owned()));
-    publish_prepared(prepare_transition(before, after, None, action, None)?)
+    publish_prepared(prepare_transition(before, after, change, action, None)?)
 }
 
 /// Ensures `.sorrel/heads/` exists, creating it from `HEAD` when missing.
@@ -2478,18 +2488,67 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 /// non-empty.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
+    lane_field(lane_id, "name")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| lane_id.to_owned())
+}
+
+/// Renders a `SnapshotDiff` into grouped added/modified/deleted path lists.
+#[must_use]
+pub fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut deleted = Vec::new();
+    for change in &diff.changes {
+        let path = change.path.to_string_lossy().into_owned();
+        match change.kind {
+            sorrel_core::PathChangeKind::Added => added.push(path),
+            sorrel_core::PathChangeKind::Modified => modified.push(path),
+            sorrel_core::PathChangeKind::Deleted => deleted.push(path),
+        }
+    }
+    let total = added.len() + modified.len() + deleted.len();
+    (
+        json!({ "added": added, "modified": modified, "deleted": deleted }),
+        total,
+    )
+}
+
+/// Whether the lane was made to build on another one. `lane_main` never does.
+pub fn is_stacked(lane_id: &str) -> io::Result<bool> {
+    if lane_id == DEFAULT_LANE_ID {
+        return Ok(false);
+    }
+    let unknown = |reason: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the record of lane `{lane_id}` does not tell on which lane it builds ({reason}); see `sorrel doctor`, or name a lane with `sorrel lane submit --target-lane`"
+            ),
+        )
+    };
     if !is_lane_id_syntax(lane_id) {
-        return lane_id.to_owned();
+        return Err(unknown("invalid lane id".to_owned()));
+    }
+    let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
+    match read_lane_record(&path).map_err(|error| unknown(error.to_string()))? {
+        LaneRecord::Present(entry) if entry["id"] == lane_id => Ok(!entry["parent"].is_null()),
+        LaneRecord::Present(_) => Err(unknown("it belongs to another lane".to_owned())),
+        LaneRecord::Absent => Err(unknown("it is missing".to_owned())),
+    }
+}
+
+fn lane_field(lane_id: &str, field: &str) -> Option<String> {
+    if !is_lane_id_syntax(lane_id) {
+        return None;
     }
     let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
     let Ok(LaneRecord::Present(entry)) = read_lane_record(&path) else {
-        return lane_id.to_owned();
+        return None;
     };
     Some(entry)
         .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(lane_id))
-        .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| lane_id.to_owned())
+        .and_then(|entry| entry.get(field).and_then(Value::as_str).map(str::to_owned))
 }
 
 /// Returns true when a lane registry entry exists for `lane_id`.

@@ -227,7 +227,7 @@ which finishes or undoes it. JSON has `status` (`ok` or `problems`), `problems` 
 - Persistent repositories: `init`, `status`, `diff`, `log`, and
   `change create` / `change list`.
 - Parallel work and integration: `lane create` / `list` / `switch` / `submit`,
-  `stack create` / `list` / `show`, and three-way `merge` with
+  stacked lanes (`stack status` / `restack` / `submit`), and three-way `merge` with
   `--continue` / `--abort`. Conflicted merges apply clean changes alongside
   conflict markers; continuing preserves those changes, and aborting restores
   the original tracked files and removes paths the merge added, while keeping
@@ -330,6 +330,72 @@ Handoffs are plain records in `.sorrel/handoffs`, which linked directories share
 They are not uploaded, so do not put secrets in them and send the text yourself
 if someone needs it elsewhere.
 
+## Work that builds on other work
+
+A lane that needs work still in review can be stacked on the lane with that work:
+
+```sh
+sorrel lane switch api
+sorrel lane create --stacked --name client   # remembers that it builds on `api`
+sorrel lane switch client
+# … record changes …
+sorrel stack submit                          # a proposal for `api` and one for `client`
+```
+
+`lane submit` and `stack submit` compare a stacked lane with the lane it builds on,
+so its review shows only what is new. Once `lane_main` has all work of the lane
+below, the next one goes to `lane_main`.
+
+When the lane below changes, `sorrel stack status` shows which lanes need it, and
+with `--remote origin` which of their proposals are outdated. Switch to each,
+lowest first, and run `sorrel stack restack`. It merges the lane below, with the
+same `--dry-run`, conflicts, `--continue` and `undo` as `sorrel merge`; no recorded
+change is rewritten. Submitting a lane that lacks work from the lane below is
+refused, since its review would show that work as removed. `--target-lane`
+compares with any lane, given by its id. For a lane with several open proposals, `status`
+shows the one that fits best; close the others on the Hub. The lowest lane is treated the same way with
+`lane_main`, if it was also created with `--stacked`.
+
+The relation is kept in this repository only. The Hub shows the proposals side by
+side and does not integrate them in order: integrate the lowest first.
+`stack create`, `stack list` and `stack show` work on named points in history and
+have nothing to do with stacked lanes.
+
+## A slice as context
+
+An agent that works on one part of a TypeScript or JavaScript project may need no
+more than the files this part imports. `sorrel-slices` finds them, and
+`slice materialize` copies them out of a recorded snapshot:
+
+```sh
+node sorrel-slices/src/index.js --project-root packages/app \
+  --entrypoint src/index.ts --out ../app-slice.json
+sorrel slice materialize ../app-slice.json ../app-context --project-root packages/app
+```
+
+The new directory holds the files at their paths in the workspace, and
+`sorrel-slice.json` with the snapshot, the files, the imports that were not
+resolved and what the patterns left out. A manifest made for other contents than
+the snapshot has is refused, because these could import other files. Manifests of
+older versions do not say for which contents they are; `checkedDigests` is `false`
+then. `--snapshot` takes another snapshot than the last recorded one. Files that are
+protected as secrets are refused, also if they were recorded before that. The
+directory is no workspace, so work done there is recorded from outside:
+
+```sh
+sorrel slice record ../app-context -m "Handle empty input"   # makes the lane `app-context`
+sorrel merge app-context --dry-run
+```
+
+The new lane starts at the snapshot of the slice and differs from it only in what
+was changed, added or removed in the directory. It can be merged or submitted like
+any other, and the files of the workspace stay as they are until then. New files
+that the workspace ignores, and secrets that it or the directory protects, are left
+out; a file of the slice that has become a secret is refused. So is a new file if
+the snapshot has one with that name which the slice did not have, and a directory
+that was moved or whose `sorrel-slice.json` is not the one it was made with. Recording again needs another `--name` and
+makes a lane with all changes since the directory was made.
+
 ## Tools for agents (MCP)
 
 `sorrel mcp` offers everyday commands as tools of the
@@ -348,12 +414,13 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | `merge`, `merge_continue`, `merge_abort` | `merge` |
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
+| `stack_status`, `stack_restack`, `stack_submit` | `stack …` |
 | `handoff_create`, `handoff_list`, `handoff_show` | `handoff …` |
 | `proposal_list`, `proposal_show` | `proposal …` |
 | `workflow_run`, `run_list`, `run_logs`, `run_cancel` | `workflow run`, `run …` |
 
 Each call runs the command itself, so it refuses the same things, reports the same
-JSON and leaves the same operation log. `lane_switch`, `merge`, `undo` and
+JSON and leaves the same operation log. `lane_switch`, `merge`, `stack_restack`, `undo` and
 `checkpoint_restore` accept `dryRun`. `sorrel mcp --read-only` offers only tools
 that show something. As on the command line, `status` and the like still finish or
 undo a command that was interrupted, and keep caches in `.sorrel`. There are no tools for secrets, grants, sign-in, Git or

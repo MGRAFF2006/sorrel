@@ -169,7 +169,7 @@ together. See the root [`CHANGELOG.md`](../CHANGELOG.md) for the shipped record.
 | --- | --- |
 | **Protocol** | Canonical object schemas, examples, sync-transport spec, policy conformance manifest + checksum drift guards. |
 | **Engine (`sorrel-core`)** | Content-addressed object store, snapshots, changes, path/line-level diff helpers, lanes/stacks, policy/authority spine, sync closure helpers, stat-cache, three-way merge + protocol-aligned conflict/merge-result objects, **incremental `git_import` / `git_export`**. |
-| **CLI (`sorrel-cli`)** | Persistent `.sorrel/` workspace: `init`, `status`, `change create`/`list`, `diff`, `log`, `lane create`/`list`/`switch`/`submit`, `stack create`/`list`/`show`, `merge` / `merge --abort` / **`merge --continue`**, **`git import` / `git export` / `git sync`**, `grant`, `slice create`, `workflow validate`/`run`, **`secret list\|sync\|check\|get\|set\|run`**, **`env init\|ensure\|info\|shell`**, **`run list\|show\|logs`**, `remote add`/`list`, `push`, `pull`. |
+| **CLI (`sorrel-cli`)** | Persistent `.sorrel/` workspace: `init`, `status`, `change create`/`list`, `diff`, `log`, `lane create`/`list`/`switch`/`submit`, `stack create`/`list`/`show`, stacked lanes (`stack status`/`restack`/`submit`), `merge` / `merge --abort` / **`merge --continue`**, **`git import` / `git export` / `git sync`**, `grant`, `slice create`, `workflow validate`/`run`, **`secret list\|sync\|check\|get\|set\|run`**, **`env init\|ensure\|info\|shell`**, **`run list\|show\|logs`**, `remote add`/`list`, `push`, `pull`. |
 | **Git bridge** | `sorrel git import`, `git export`, and colocated `git sync`; incremental fast-forwards in either direction, divergence parked on a normal Sorrel lane, `.sorrel/git-map.json` links SHAs ↔ snapshots. See `sorrel-cli/GIT.md`. |
 | **Sync** | CLI ↔ Hub over HTTP sync transport; Hub FS-backed object/ref store; isolated demos can opt into `user:local` bootstrap grants with `SORREL_HUB_LOCAL_DEMO=1` and `SORREL_HUB_BOOTSTRAP_GRANTS=1`. |
 | **Vault** | Secrets schema + local Node backend for tests. **Primary UX:** `sorrel secret *` resolves via upstream SecretSpec (`keyring` / `dotenv` / `env`) under Core grants; workflow jobs can inject authorized `secretRefs` with log redaction. |
@@ -215,7 +215,7 @@ actual native grants. Authority-chain signatures remain unverified.
 | `sorrel-cli` | Local VCS CLI | Active |
 | `sorrel-vault` | Secrets | Active |
 | `sorrel-runners` | Workflows | Active |
-| `sorrel-slices` | Slice manifests | Active (prototype) |
+| `sorrel-slices` | Slice manifests, copied out of a snapshot by `sorrel slice materialize` and recorded back as a lane by `sorrel slice record` | Active (prototype) |
 | `sorrel-hub` | Hub API | Active (collaboration + sync + capabilities/AuthAdapter; release container) |
 | `sorrel-hub-ui` | Shared Solid Hub UI | Active (repository, work, review, Inbox, identity surfaces) |
 | `sorrel-hub-desktop` | Native Tauri host for Hub UI | Active (local-Hub companion) |
@@ -238,6 +238,6 @@ dependencies and workspace Cargo commands from the repo root.
 2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
-4. Add useful stacks and materialized slices.
-5. Add migrations, quotas, self-service access, workflow streaming/cancellation
+4. Integrate stacked reviews in order on the Hub.
+5. Add migrations, quotas, self-service access, workflow logs on the Hub
    and native remote-Hub integration as pilot use establishes priorities.

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -23,6 +24,7 @@ export function createSliceManifest(options) {
   const queued = [];
   const excluded = new Map();
   const unresolved = new Map();
+  const digests = new Map();
 
   for (const entrypoint of entrypoints) {
     const rel = toProjectPath(projectRoot, path.resolve(projectRoot, entrypoint));
@@ -43,7 +45,10 @@ export function createSliceManifest(options) {
   for (let index = 0; index < queued.length; index += 1) {
     const fromRel = queued[index];
     const fromAbs = path.join(projectRoot, fromRel);
-    const imports = parseImports(fs.readFileSync(fromAbs, "utf8"));
+    // The digest says for which contents these are the imports.
+    const contents = fs.readFileSync(fromAbs);
+    digests.set(fromRel, digest(contents));
+    const imports = parseImports(contents.toString("utf8"));
 
     for (const importRef of imports) {
       if (importRef.kind === "dynamic") {
@@ -79,11 +84,12 @@ export function createSliceManifest(options) {
     }
   }
 
-  const packageMetadata = detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded);
+  const packageMetadata = detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded, digests);
   for (const metadata of packageMetadata) {
     queueFile(metadata.path, included, queued);
   }
 
+  const includedFiles = sortStrings([...included]);
   return {
     schemaVersion: "sorrel.slices.manifest.v0",
     kind: "SliceManifest",
@@ -92,12 +98,20 @@ export function createSliceManifest(options) {
     entrypoints: sortStrings(entrypoints),
     includePatterns,
     excludePatterns,
-    includedFiles: sortStrings([...included]),
+    includedFiles,
+    fileDigests: Object.fromEntries(includedFiles.map((file) => [
+      file,
+      digests.get(file) ?? digest(fs.readFileSync(path.join(projectRoot, file)))
+    ])),
     excludedFiles: sortObjects([...excluded.values()], ["path", "reason", "pattern"]),
     unresolvedImports: sortObjects([...unresolved.values()], ["from", "specifier", "reason"]),
     detectedPackageMetadata: packageMetadata,
     suggestedTargetRepoName: suggestTargetRepoName(projectRoot, entrypoints, packageMetadata)
   };
+}
+
+function digest(contents) {
+  return createHash("sha256").update(contents).digest("hex");
 }
 
 export function parseImports(source) {
@@ -322,7 +336,7 @@ function resolveImport(projectRoot, fromAbs, specifier) {
   return { resolved: true, path: toProjectPath(projectRoot, resolved) };
 }
 
-function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded) {
+function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded, digests) {
   const metadataPaths = new Set();
   for (const relPath of included) {
     let currentDir = path.dirname(path.join(projectRoot, relPath));
@@ -353,13 +367,14 @@ function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMa
     }
   }
 
-  return sortStrings([...metadataPaths]).map((relPath) => readMetadata(projectRoot, relPath));
+  return sortStrings([...metadataPaths]).map((relPath) => readMetadata(projectRoot, relPath, digests));
 }
 
-function readMetadata(projectRoot, relPath) {
+function readMetadata(projectRoot, relPath, digests) {
   if (path.basename(relPath) === "package.json") {
-    const raw = fs.readFileSync(path.join(projectRoot, relPath), "utf8");
-    const packageJson = JSON.parse(raw);
+    const contents = fs.readFileSync(path.join(projectRoot, relPath));
+    digests.set(relPath, digest(contents));
+    const packageJson = JSON.parse(contents.toString("utf8"));
     return {
       type: "package.json",
       path: relPath,

@@ -543,3 +543,159 @@ fn proposal_shows_review_state_and_work_that_is_not_submitted() {
     let error = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
     assert!(error.contains("no proposal"), "{error}");
 }
+
+#[test]
+fn every_lane_of_a_stack_is_reviewed_against_the_one_below() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_with_remote(root, hub.url());
+    let run = |args: &[&str]| -> Value {
+        let output = sorrel(root, false)
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let work = |path: &str| {
+        std::fs::write(root.join(path), path).unwrap();
+        run(&["change", "create", "-m", path]);
+    };
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let lane = run(&["lane", "create", "--stacked", "--name", name]);
+        ids.push(lane["object"]["id"].clone());
+        run(&["lane", "switch", name]);
+        work(name);
+    }
+    let submitted = run(&["stack", "submit"]);
+    assert_eq!(submitted["count"], 2);
+    let proposals: Vec<_> = submitted["submissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|submission| submission["proposal"].clone())
+        .collect();
+    assert_eq!(proposals[0]["targetLane"], "lane_main");
+    assert_eq!(proposals[1]["targetLane"], ids[0]);
+    assert_eq!(proposals[1]["title"], "Submit two");
+    let paths = |proposal: &Value| -> Vec<String> {
+        let id = proposal["id"].as_str().unwrap();
+        let url = format!("{}/admin/proposals/{id}/changes", hub.url());
+        let changes: Value = ureq::get(&url).call().unwrap().into_json().unwrap();
+        let changes = changes["data"]["changes"].as_array().unwrap();
+        let path = |change: &Value| change["path"].as_str().unwrap().to_owned();
+        changes.iter().map(path).collect()
+    };
+    assert_eq!(paths(&proposals[1]), ["two"]);
+
+    let outdated = || {
+        let status = run(&["stack", "status", "--remote", "origin"]);
+        let lanes = status["lanes"].as_array().unwrap();
+        lanes
+            .iter()
+            .map(|lane| lane["proposal"]["outdated"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outdated(), [false, false]);
+    assert_eq!(run(&["lane", "submit"])["reused"], true);
+    // Nothing of its own changes, but it goes elsewhere once `one` is in main.
+    run(&["lane", "switch", "lane_main"]);
+    run(&["merge", "one"]);
+    run(&["lane", "switch", "two"]);
+    let again = run(&["lane", "submit"]);
+    assert_eq!(again["reused"], false);
+    assert_eq!(again["proposal"]["targetLane"], "lane_main");
+    // The review would show new work there as removed.
+    run(&["lane", "switch", "lane_main"]);
+    work("more");
+    run(&["lane", "switch", "two"]);
+    for command in ["lane", "stack"] {
+        let refused = sorrel(root, false)
+            .args([command, "submit"])
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+        assert!(error.contains("sorrel stack restack"), "{error}");
+    }
+    run(&["stack", "restack"]);
+    let restacked = run(&["lane", "submit"]);
+    assert_eq!(paths(&restacked["proposal"]), ["two"]);
+    assert_eq!(outdated(), [false, false]);
+}
+
+/// A proposal against a state of the lane below that is gone is not current.
+#[test]
+fn a_restored_lane_below_makes_the_proposal_outdated() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_with_remote(root, hub.url());
+    let run = |args: &[&str]| -> Value {
+        let output = sorrel(root, false)
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let work = |path: &str| {
+        std::fs::write(root.join(path), path).unwrap();
+        run(&["change", "create", "-m", path]);
+    };
+    run(&["checkpoint", "create", "main"]);
+    run(&["lane", "create", "--name", "one"]);
+    run(&["lane", "switch", "one"]);
+    work("first");
+    run(&["checkpoint", "create", "first"]);
+    work("second");
+    run(&["checkpoint", "create", "second"]);
+    run(&["lane", "create", "--stacked", "--name", "two"]);
+    run(&["lane", "switch", "two"]);
+    work("two");
+    run(&["lane", "submit"]);
+    let outdated = || {
+        let status = run(&["stack", "status", "--remote", "origin"]);
+        status["lanes"][1]["proposal"]["outdated"].clone()
+    };
+    assert_eq!(outdated(), false);
+    run(&["lane", "switch", "one"]);
+    run(&["checkpoint", "restore", "first"]);
+    assert_eq!(outdated(), true);
+    run(&["lane", "switch", "two"]);
+    assert_eq!(run(&["lane", "submit"])["reused"], false);
+    assert_eq!(outdated(), false);
+    // Back at the state of the first proposal, that one is current again.
+    run(&["lane", "switch", "one"]);
+    run(&["checkpoint", "restore", "second"]);
+    run(&["lane", "switch", "two"]);
+    assert_eq!(outdated(), false);
+    assert_eq!(run(&["lane", "submit"])["reused"], true);
+
+    // Without its work, the lane has nothing that `lane_main` lacks, but its
+    // proposal still shows that work.
+    run(&["checkpoint", "create", "submitted"]);
+    run(&["checkpoint", "restore", "main"]);
+    let status = run(&["stack", "status", "--remote", "origin"]);
+    assert_eq!(status["lanes"][1]["integrated"], true);
+    assert_eq!(status["lanes"][1]["proposal"]["outdated"], true);
+    run(&["checkpoint", "restore", "submitted"]);
+    assert_eq!(outdated(), false);
+
+    // The same holds for `lane_main` once the lane goes there.
+    run(&["lane", "switch", "lane_main"]);
+    run(&["merge", "one"]);
+    run(&["checkpoint", "create", "merged"]);
+    work("more");
+    run(&["lane", "switch", "two"]);
+    run(&["stack", "restack"]);
+    assert_eq!(run(&["lane", "submit"])["reused"], false);
+    assert_eq!(outdated(), false);
+    run(&["lane", "switch", "lane_main"]);
+    run(&["checkpoint", "restore", "merged"]);
+    run(&["lane", "switch", "two"]);
+    assert_eq!(outdated(), true);
+    assert_eq!(run(&["lane", "submit"])["reused"], false);
+    assert_eq!(outdated(), false);
+}

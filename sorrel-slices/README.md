@@ -5,7 +5,9 @@ Prototype tooling for creating Sorrel slice manifests.
 Sorrel slices are shareable extracted subprojects created from one or more
 entrypoints. This first prototype focuses on TypeScript/JavaScript dependency
 closure and manifest generation. It does not copy files, create repositories,
-project permissions, or call external package registries.
+project permissions, or call external package registries. `sorrel slice
+materialize` copies the files of a manifest out of a recorded snapshot; see
+[the CLI guide](../sorrel-cli/README.md#a-slice-as-context).
 
 ## What this prototype does
 
@@ -94,6 +96,11 @@ console.log(JSON.stringify(manifest, null, 2));
   "includePatterns": ["package.json", "src/**", "tsconfig.json"],
   "excludePatterns": ["src/**/*.test.ts"],
   "includedFiles": ["package.json", "src/index.ts", "tsconfig.json"],
+  "fileDigests": {
+    "package.json": "<SHA-256 in hexadecimal>",
+    "src/index.ts": "<SHA-256 in hexadecimal>",
+    "tsconfig.json": "<SHA-256 in hexadecimal>"
+  },
   "excludedFiles": [
     {
       "path": "src/index.test.ts",
