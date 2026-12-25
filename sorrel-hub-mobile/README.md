@@ -48,20 +48,19 @@ labelled acting-principal selector for testing server-side policy behavior.
 npm run check
 ```
 
-This typechecks and lints the app, runs pure behavior tests, checks Expo SDK and
-config compatibility, and produces both iOS and Android JavaScript exports.
+This typechecks and lints the app, runs pure behavior tests, checks installed
+Expo packages against the SDK, and produces both iOS and Android JavaScript
+exports.
 
-Online, `expo-doctor` compares installed Expo packages with the latest patch
-releases of the SDK, so a new upstream patch can fail `npm run check` without
-any local change. Required CI sets `EXPO_OFFLINE=1`, which checks versions
-against the map bundled with the locked `expo` package: SDK mismatches still
-fail, upstream patch releases do not. It also sets
-`EXPO_DOCTOR_ENABLE_DIRECTORY_CHECK=0` and
-`EXPO_DOCTOR_WARN_ON_NETWORK_ERRORS=1`, so it passes when Expo's schema or the
-React Native Directory is unreachable. The weekly
-[Expo SDK drift](../.github/workflows/expo-drift.yml) workflow runs the online
-check. To catch up, run `npx expo install --fix` here and open a PR with the
-updated `package.json` and `package-lock.json`. Set the same
-three variables for `npm run check` to reproduce the CI gate locally.
+Online, the SDK check compares against the latest patch releases, so a new
+upstream patch can fail `npm run check` without any local change. Required CI
+sets `EXPO_OFFLINE=1`, which checks versions against the map bundled with the
+locked `expo` package: SDK mismatches still fail, upstream patch releases do
+not. The weekly [Expo SDK drift](../.github/workflows/expo-drift.yml) workflow
+runs `npm run doctor`, whose config schema and native package checks need live
+Expo services; run it after changing the app config or native dependencies. To
+catch up, run `npx expo install --fix` here and open a PR with the updated
+`package.json` and `package-lock.json`. Run `EXPO_OFFLINE=1 npm run check` to
+reproduce the CI gate locally.
 Store-signed binaries use `eas.json` and require maintainer-owned Expo, Apple,
 and Google credentials.
