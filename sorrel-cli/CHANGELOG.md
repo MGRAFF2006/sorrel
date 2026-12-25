@@ -6,7 +6,7 @@ All notable changes to `sorrel-cli` are documented here.
 
 No changes yet.
 
-## [0.1.0-alpha.3] - 2026-12-25
+## [0.1.0-alpha.4] - 2026-12-25
 
 ### Added
 
@@ -17,7 +17,7 @@ No changes yet.
 ### Changed
 
 - Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
-- Authenticate all CLI Hub requests with Bearer tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
+- Authenticate all CLI Hub requests with access tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
 - Enforce component boundaries in CLI authority scopes ([#97](https://github.com/MGRAFF2006/sorrel/pull/97)).
 - Respect declared providers in secret run ([#103](https://github.com/MGRAFF2006/sorrel/pull/103)).
 - Protect Git export branches from unintended overwrites ([#104](https://github.com/MGRAFF2006/sorrel/pull/104)).
@@ -121,5 +121,5 @@ Initial coordinated alpha release.
 
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
-[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4

@@ -6,6 +6,15 @@ on:
       plan:
         required: true
         type: string
+  # Release preparation changes the version in tauri.conf.json, so its pull request
+  # shows whether every installer can be built before the tag exists.
+  pull_request:
+    paths:
+      - .github/workflows/build-desktop.yml
+      - sorrel-hub-desktop/src-tauri/**
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -53,7 +62,7 @@ jobs:
         if: ${{ startsWith(matrix.runner, 'ubuntu-') }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils
       - name: Install desktop dependencies
         run: npm ci
         working-directory: sorrel-hub-desktop

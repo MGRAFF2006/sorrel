@@ -64,6 +64,12 @@ check(
   `CHANGELOG.md must contain ${expectedVersion} dated ${manifest.releaseDate}`,
 );
 
+// GitHub masks this in the release plan as a credential, and then builds no CLI.
+check(
+  !/\bBearer \S/.test(read('CHANGELOG.md')),
+  'CHANGELOG.md must not contain "Bearer" followed by a word; write "access token"',
+);
+
 check(!existsSync(join(ROOT, '.gitmodules')), '.gitmodules must not exist in the monorepo');
 
 const distConfig = read('dist-workspace.toml');

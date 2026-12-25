@@ -11,12 +11,15 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 No changes yet.
 
-## [0.1.0-alpha.3] - 2026-12-25
+## [0.1.0-alpha.4] - 2026-12-25
 
 Third developer preview. It covers the loop from handing work to an agent to
 undoing it: separate lane directories, checkpoints and undo, selected recording,
 stacked lanes, slices, tested snapshots and handoffs, MCP tools for agents, and a
 Hub that integrates a reviewed proposal only after an approval and trusted tests.
+
+`v0.1.0-alpha.3` was tagged but never published, because its installers could not
+be built. This release has the same contents.
 
 ### What was and was not tested
 
@@ -44,14 +47,14 @@ Hub that integrates a reviewed proposal only after an approval and trusted tests
 - Hub grants need an explicit `effect` and either `resource` or `resources`, and
   reading projects,
   proposals and comments now needs
-  [grants too](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-hub/README.md#private-route-capabilities).
+  [grants too](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.4/sorrel-hub/README.md#private-route-capabilities).
 - Secret grants recorded by `v0.1.0-alpha.2` no longer count; create them again
-  with a [signed approval](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-cli/README.md).
+  with a [signed approval](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.4/sorrel-cli/README.md).
 - OIDC bearer tokens must carry an expiry and the configured audience, and WorkOS
   tokens an expiry and this application's client id.
 - With a Convex mirror, deploy its functions again. Until then the old public
   functions stay reachable, and the Hub needs a server key to keep mirroring; see
-  [the instructions](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-hub/convex/README.md).
+  [the instructions](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.4/sorrel-hub/convex/README.md).
 
 ### Known limitations
 
@@ -78,7 +81,7 @@ Hub that integrates a reviewed proposal only after an approval and trusted tests
 - Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
 - Bind local preview services to loopback ([#87](https://github.com/MGRAFF2006/sorrel/pull/87)).
 - Validate inherited Rust package release versions ([#88](https://github.com/MGRAFF2006/sorrel/pull/88)).
-- Authenticate all CLI Hub requests with Bearer tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
+- Authenticate all CLI Hub requests with access tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
 - Validate Hub snapshot closure before publishing refs ([#90](https://github.com/MGRAFF2006/sorrel/pull/90)).
 - Stop container workflows after a failed step ([#92](https://github.com/MGRAFF2006/sorrel/pull/92)).
 - Fail redaction when protected secrets cannot be resolved ([#95](https://github.com/MGRAFF2006/sorrel/pull/95)).
@@ -331,5 +334,5 @@ First coordinated, local-first developer preview of the Sorrel monorepo.
 
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
-[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4

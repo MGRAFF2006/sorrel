@@ -17,7 +17,7 @@ ledgers. They duplicate the changelog and become stale.
 
 ## Alpha scope
 
-`v0.1.0-alpha.3` is an installable developer preview. Core, CLI, protocol, and
+`v0.1.0-alpha.4` is an installable developer preview. Core, CLI, protocol, and
 the Git bridge are the primary supported surface. Hub server images are
 hostable, but the service remains development-only without a production
 AuthAdapter and network controls; vault, runners, slices, agents, and SDKs are
@@ -64,7 +64,7 @@ will publish:
 docker build --tag sorrel-hub:smoke --file sorrel-hub/Dockerfile .
 docker build --tag sorrel-hub-web:smoke --file sorrel-hub-web/Dockerfile .
 ./scripts/smoke-server-images.sh
-SORREL_VERSION=0.1.0-alpha.3 \
+SORREL_VERSION=0.1.0-alpha.4 \
   docker compose --file deploy/sorrel-server.compose.yml config --quiet
 ```
 
@@ -137,15 +137,19 @@ After checks pass on `main`:
 4. Confirm the release note extraction:
 
    ```sh
-   npm run release:notes -- v0.1.0-alpha.3
+   npm run release:notes -- v0.1.0-alpha.4
    ```
 
-5. Commit and merge the release candidate to `main`.
+5. Open the pull request of the release candidate. It builds every desktop
+   installer. If `dist-workspace.toml`, a target or a build workflow changed since
+   the last release, also build the CLI archives before tagging: add
+   `pr-run-mode = "upload"` to `dist-workspace.toml` in a commit of the pull request,
+   wait for the **Release** workflow, and revert that commit. Then merge.
 6. Create an annotated tag and push it:
 
    ```sh
-   git tag -a v0.1.0-alpha.3 -m "Sorrel v0.1.0-alpha.3"
-   git push origin v0.1.0-alpha.3
+   git tag -a v0.1.0-alpha.4 -m "Sorrel v0.1.0-alpha.4"
+   git push origin v0.1.0-alpha.4
    ```
 
 7. The tag starts `.github/workflows/release.yml` and

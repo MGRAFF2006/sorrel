@@ -39,7 +39,7 @@ and want every agent change to be isolated, reviewable, and reversible before
 it reaches the main line.
 
 > **Developer preview.** The latest release is
-> [`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+> [`v0.1.0-alpha.4`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4)
 > (2026-12-25); [Availability](#availability) lists what it contains. Use
 > disposable repositories, and do not expose a Hub to an untrusted network.
 
@@ -72,12 +72,12 @@ Node.js, or source checkout is needed.
 ```sh
 # Linux and macOS
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.sh | sh
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.4/sorrel-cli-installer.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.4/sorrel-cli-installer.ps1 | iex"
 ```
 
 **2. Record work and hand a task to an agent lane**
@@ -111,7 +111,7 @@ sorrel log
 
 **3. Review in Sorrel Hub (optional, needs Docker)**
 
-The `v0.1.0-alpha.3` release includes a Compose file for the Hub API and web
+The `v0.1.0-alpha.4` release includes a Compose file for the Hub API and web
 UI. The flags below turn on development authentication with broad demo grants,
 so the example pins both ports to `127.0.0.1`: use it only on your own machine.
 Run Compose from a directory next to `sorrel-demo`, not inside it, so the
@@ -122,8 +122,8 @@ stack on the same machine.
 ```sh
 mkdir ../sorrel-hub && cd ../sorrel-hub &&
 curl --proto '=https' --tlsv1.2 -fLO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-server.compose.yml &&
-SORREL_VERSION=0.1.0-alpha.3 \
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.4/sorrel-server.compose.yml &&
+SORREL_VERSION=0.1.0-alpha.4 \
 SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_PORT=3000 \
 SORREL_HUB_WEB_PORT=5180 \
@@ -157,7 +157,7 @@ sorrel lane switch lane_main
 
 Open <http://127.0.0.1:5180> to see the project and its open review. To stop
 the stack, run
-`SORREL_VERSION=0.1.0-alpha.3 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
+`SORREL_VERSION=0.1.0-alpha.4 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
 in `../sorrel-hub`. For anything beyond a local demo, read the
 [deployment guide](docs/GETTING_STARTED.md#host-a-release-server).
 
@@ -198,7 +198,7 @@ save unfinished edits, ignored files, or remote state. Details:
 
 ## Availability
 
-| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.3` |
+| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.4` |
 | --- | :---: | :---: |
 | Local history: init, status, diff, change, log | ✓ | ✓ |
 | Lanes, stacks, three-way merge with explicit conflicts | ✓ | ✓ |
