@@ -117,8 +117,8 @@ fn approval_problem(grant: &Value, scope: &SecretGrantScope) -> Option<&'static 
         Some("native") => {
             let Some(path) = env::var_os("SORREL_AUTHORITY_CONTEXT") else {
                 return Some(
-                    "was approved, but SORREL_AUTHORITY_CONTEXT does not name the operator's \
-                     authority context to check that against",
+                    "names an approval, but SORREL_AUTHORITY_CONTEXT does not name the \
+                     operator's authority context to check it against",
                 );
             };
             let approved = load_authority_context(Path::new(&path)).is_ok_and(|authority| {

@@ -342,7 +342,33 @@ fn changes_since(
             message: snapshot.message,
         });
     }
-    Ok((changes, next == Some(base)))
+    if next == Some(base) {
+        return Ok((changes, true));
+    }
+    // It may have come in by a merge. The lane's own changes then begin where
+    // both had parted.
+    if !ancestry(store, head)?.contains(&base) {
+        return Ok((changes, false));
+    }
+    let known: BTreeSet<_> = ancestry(store, base)?
+        .into_iter()
+        .map(ObjectId::to_hex)
+        .collect();
+    changes.retain(|change| !known.contains(&change.snapshot));
+    Ok((changes, true))
+}
+
+/// The snapshot and all that it descends from.
+fn ancestry(store: &FileObjectStore, of: ObjectId) -> io::Result<BTreeSet<ObjectId>> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![of];
+    while let Some(id) = pending.pop() {
+        if found.insert(id) {
+            let snapshot = read_snapshot(store, &id).map_err(io::Error::other)?;
+            pending.extend(snapshot.parents.iter().map(|parent| parent.id));
+        }
+    }
+    Ok(found)
 }
 
 fn verification() -> io::Result<Vec<Verification>> {

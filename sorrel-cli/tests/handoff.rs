@@ -148,3 +148,31 @@ fn a_run_that_saw_a_link_is_no_evidence() {
     let made = ok(root, &["handoff", "create", "--task", "x"]);
     assert_eq!(made["handoff"]["verification"], json!([]));
 }
+
+#[test]
+fn work_can_be_described_since_a_merged_lane() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let record = |file: &str| {
+        fs::write(root.join(file), "x\n").unwrap();
+        ok(root, &["change", "create", "-m", file]);
+        let status = ok(root, &["status"]);
+        status["headSnapshot"]["id"].as_str().unwrap().to_owned()
+    };
+    record("base");
+    ok(root, &["lane", "create", "--name", "other"]);
+    ok(root, &["lane", "switch", "other"]);
+    let other = record("theirs");
+    ok(root, &["lane", "switch", "lane_main"]);
+    record("ours");
+    ok(root, &["merge", "other"]);
+    let made = ok(
+        root,
+        &["handoff", "create", "--task", "x", "--since", &other],
+    );
+    let handoff = &made["handoff"];
+    // The merge and `ours`, not `base`, which the other lane had too.
+    assert_eq!(handoff["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(handoff["paths"], json!([{"path": "ours", "kind": "added"}]));
+}

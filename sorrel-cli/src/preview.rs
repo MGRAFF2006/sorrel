@@ -24,12 +24,13 @@ pub fn contents() -> io::Result<Contents> {
     let store =
         FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
     let head = head()?;
+    let baseline = baseline()?;
     let options = SnapshotOptions::new("preview");
     let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
     let (current, unrecordable) = preview_workspace_snapshot(
         &preview,
         Path::new("."),
-        head.as_ref(),
+        baseline.as_ref(),
         None,
         options,
         Some(&repo::registry_dir(repo::SECRETS_DIR)),
@@ -47,6 +48,17 @@ pub fn contents() -> io::Result<Contents> {
         snapshot: head.filter(|_| recorded),
         complete,
     })
+}
+
+/// The snapshot whose files count as recorded even if an ignore rule matches
+/// them: HEAD, or during a merge what the merge put into the directory.
+pub fn baseline() -> io::Result<Option<ObjectId>> {
+    match repo::load_merge_state_record()?.and_then(|state| state.working_snapshot) {
+        Some(snapshot) => parse_object_id_hex(&snapshot).map(Some).map_err(|error| {
+            io::Error::other(format!("invalid tentative merge snapshot id: {error}"))
+        }),
+        None => head(),
+    }
 }
 
 fn head() -> io::Result<Option<ObjectId>> {

@@ -64,6 +64,47 @@ fn a_run_names_the_snapshot_it_tested() {
         .all(|run| run["testedHead"] == false));
 }
 
+/// A merge can bring back a file that HEAD deleted and ignores.
+#[test]
+fn a_run_during_a_merge_is_no_evidence_for_head() {
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let ok = |args: &[&str]| {
+        let (output, json) = run(root, &[args, &["--json"]].concat());
+        assert!(output.status.success(), "{args:?}: {json}");
+        json
+    };
+    fs::write(
+        root.join("sorrel.workflow.yml"),
+        "jobs:\n  test:\n    command: test -f built.txt\n",
+    )
+    .unwrap();
+    fs::write(root.join("built.txt"), "one\n").unwrap();
+    ok(&["init"]);
+    ok(&["change", "create", "-m", "base"]);
+    ok(&["lane", "create", "--name", "other"]);
+    ok(&["lane", "switch", "other"]);
+    fs::write(root.join("built.txt"), "two\n").unwrap();
+    ok(&["change", "create", "-m", "modify"]);
+    ok(&["lane", "switch", "lane_main"]);
+    fs::remove_file(root.join("built.txt")).unwrap();
+    fs::write(root.join(".sorrelignore"), "built.txt\n").unwrap();
+    ok(&["change", "create", "-m", "delete and ignore"]);
+    let merge = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["merge", "other"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+    assert!(root.join("built.txt").exists());
+
+    let tested = ok(&["workflow", "run", "test"])["tested"].clone();
+    assert_eq!(tested["snapshot"], Value::Null, "{tested}");
+    ok(&["merge", "--abort"]);
+    assert_eq!(ok(&["run", "list"])["runs"][0]["testedHead"], false);
+}
+
 #[test]
 fn named_workflow_runs_only_selected_job_dependencies_and_literal_environment() {
     let root = TempDir::new().unwrap();

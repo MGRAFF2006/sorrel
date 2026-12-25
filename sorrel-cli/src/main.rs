@@ -864,6 +864,15 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
         ));
     }
+    if only_checks(&command)
+        && !matches!(&command, Commands::Doctor)
+        && repo::is_initialized()
+        && !repo::heads_dir().is_dir()
+    {
+        return Err(io::Error::other(
+            "`.sorrel/heads` is missing, and a preview does not create it; `sorrel lane list` does, for the active lane",
+        ));
+    }
     let preflight_under_lock = root.join("write.lock").exists();
     if let Some(args) = first_git_import {
         if !preflight_under_lock {
@@ -3933,20 +3942,7 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
     };
     let nothing = BTreeMap::new();
     let label = lane_label(selector, lane_id);
-    let publishable = |snapshot: String| {
-        let head = repo::Head {
-            lane: head.lane.clone(),
-            snapshot,
-        };
-        repo::prepare_head_transition(&head, None, "merge", None).map(|_| ())
-    };
-
     // Fast-forward: active lane has not diverged; just advance to theirs.
-    if base_id == ours_id && dry_run {
-        publishable(theirs_hex.clone())?;
-        let summary = format!("Would fast-forward to {label}");
-        return preview(&theirs_id, "fastForward", &[], &nothing, &summary);
-    }
     if base_id == ours_id {
         let prepared = repo::prepare_head_transition(
             &repo::Head {
@@ -3957,6 +3953,10 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
             "merge",
             None,
         )?;
+        if dry_run {
+            let summary = format!("Would fast-forward to {label}");
+            return preview(&theirs_id, "fastForward", &[], &nothing, &summary);
+        }
         restore::switch(&store, "merge", &ours_id, &theirs_id, prepared)?;
 
         return Ok(CommandOutput {
@@ -4027,12 +4027,6 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
         )));
     };
 
-    if dry_run {
-        publishable(result_snapshot.to_hex())?;
-        let summary = format!("Would merge {label} without conflicts");
-        return preview(&result_snapshot, "merged", &[], &nothing, &summary);
-    }
-
     // Clean three-way merge: restore merged tree, advance HEAD, record Change.
     let change = to_io(create_change(
         &store,
@@ -4055,6 +4049,10 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
         "merge",
         None,
     )?;
+    if dry_run {
+        let summary = format!("Would merge {label} without conflicts");
+        return preview(&result_snapshot, "merged", &[], &nothing, &summary);
+    }
     restore::switch(&store, "merge", &ours_id, &result_snapshot, prepared)?;
 
     let (changes, total) = diff_json(&change.diff);
@@ -4814,15 +4812,7 @@ fn preview_worktree(
     // Snapshot the working tree in place, excluding the on-disk object store
     // (`.sorrel/`) and a colocated Git metadata dir (`.git/`) at the root.
     // No copy-to-scratch. The stat cache lets unchanged files skip re-hashing.
-    let baseline = match repo::load_merge_state_record()?.and_then(|state| state.working_snapshot) {
-        Some(snapshot) => Some(snapshot.parse::<ObjectId>().map_err(|error| {
-            io::Error::other(format!("invalid tentative merge snapshot id: {error}"))
-        })?),
-        None => repo::load_head()?
-            .map(|head| head_snapshot_id(&head))
-            .transpose()?
-            .flatten(),
-    };
+    let baseline = sorrel_cli::preview::baseline()?;
     let (snapshot, unrecordable) = to_io(preview_workspace_snapshot(
         store,
         Path::new("."),

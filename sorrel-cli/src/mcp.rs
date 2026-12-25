@@ -371,8 +371,10 @@ impl Tool {
         let (mut selects, mut selected) = (false, false);
         for argument in self.arguments {
             let (name, flag) = (argument.name, argument.flag);
+            // A null is refused below like any other wrong type: whoever sends one
+            // for `dryRun` or `paths` must not get the full effect instead.
             let value = match given.get(name) {
-                Some(value) if !value.is_null() => value,
+                Some(value) => value,
                 _ if argument.required => return Err(format!("`{name}` is required")),
                 _ => continue,
             };
@@ -516,9 +518,9 @@ pub fn serve(read_only: bool) -> io::Result<()> {
                         server.answer(id, Err(refused))?;
                         continue;
                     };
-                    let given = match &params["arguments"] {
-                        Value::Null => Map::new(),
-                        Value::Object(given) => given.clone(),
+                    let given = match params.get("arguments") {
+                        None => Map::new(),
+                        Some(Value::Object(given)) => given.clone(),
                         _ => {
                             let refused = refusal(-32602, "`arguments` must be an object");
                             server.answer(id, Err(refused))?;
@@ -691,7 +693,7 @@ mod tests {
         assert_eq!(
             line(
                 "change_create",
-                json!({"message": "--path", "paths": ["-a", "b"], "description": null})
+                json!({"message": "--path", "paths": ["-a", "b"]})
             )
             .unwrap(),
             [
@@ -713,6 +715,12 @@ mod tests {
             ("status", json!({"force": true}), "no argument"),
             ("log", json!({"limit": -1}), "positive"),
             ("undo", json!({"dryRun": "yes"}), "true or false"),
+            ("undo", json!({"dryRun": null}), "true or false"),
+            (
+                "change_create",
+                json!({"message": "x", "paths": null}),
+                "a list",
+            ),
             (
                 "change_create",
                 json!({"message": "x", "paths": [], "hunks": []}),

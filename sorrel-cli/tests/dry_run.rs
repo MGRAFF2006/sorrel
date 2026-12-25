@@ -151,9 +151,36 @@ fn a_preview_refuses_when_the_result_could_not_be_published() {
     let last = fs::read_dir(log)
         .unwrap()
         .map(|entry| entry.unwrap().path());
-    fs::write(last.max().unwrap(), "{}").unwrap();
+    let last = last.max().unwrap();
+    let saved = fs::read(&last).unwrap();
+    fs::write(&last, "{}").unwrap();
     for lane in ["ahead", "clean"] {
         let error = fail(root, &["merge", lane]);
         assert_eq!(fail(root, &["merge", lane, "--dry-run"]), error);
     }
+    fs::write(&last, saved).unwrap();
+    let index = root.join(".sorrel/changes.index");
+    fs::remove_file(&index).unwrap();
+    fs::create_dir(&index).unwrap();
+    let error = fail(root, &["merge", "clean"]);
+    assert_eq!(fail(root, &["merge", "clean", "--dry-run"]), error);
+}
+
+#[test]
+fn a_preview_does_not_repair_missing_lane_heads() {
+    let dir = lanes();
+    let root = dir.path();
+    ok(root, &["checkpoint", "create", "main"]);
+    fs::rename(root.join(".sorrel/heads"), root.join(".sorrel/saved")).unwrap();
+    let before = everything(root);
+    for args in [
+        &["lane", "switch", "clash"][..],
+        &["merge", "clean"],
+        &["checkpoint", "restore", "main"],
+        &["undo"],
+    ] {
+        let error = fail(root, &[args, &["--dry-run"]].concat());
+        assert!(error.contains(".sorrel/heads"), "{error}");
+    }
+    assert!(everything(root) == before);
 }

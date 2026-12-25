@@ -245,8 +245,11 @@ fn mistakes_are_answered_and_do_not_end_the_server() {
     // Not taken for a call without arguments, which would be a real undo.
     let mut call = meta("2026-07-28");
     call["name"] = "undo".into();
-    call["arguments"] = r#"{"dryRun":true}"#.into();
-    assert_eq!(client.raw("tools/call", call)["error"]["code"], -32602);
+    for arguments in [json!(r#"{"dryRun":true}"#), Value::Null] {
+        call["arguments"] = arguments;
+        let answer = client.raw("tools/call", call.clone());
+        assert_eq!(answer["error"]["code"], -32602);
+    }
     let answer = client.raw("resources/list", meta("2026-07-28"));
     assert_eq!(answer["error"]["code"], -32601);
     client.ok("status", json!({}));

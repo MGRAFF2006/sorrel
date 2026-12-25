@@ -50,7 +50,13 @@ impl Doctor {
     /// Metadata of one directory: HEAD, operations and checkpoints.
     fn directory(&mut self, local: &Path, of: &str) {
         match repo::load_head_at(local) {
-            Ok(Some(head)) => self.head(&head, format!("HEAD{of}")),
+            Ok(Some(head)) => {
+                self.head(&head, format!("HEAD{of}"));
+                if !repo::lane_exists(&head.lane) {
+                    let problem = format!("names lane {}, which has no record", head.lane);
+                    self.metadata_problem(&format!("HEAD{of}"), problem);
+                }
+            }
             Ok(None) => self.metadata_problem(&format!("HEAD{of}"), "is missing"),
             Err(error) => self.metadata_problem(&format!("HEAD{of}"), error),
         }

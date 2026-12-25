@@ -177,6 +177,11 @@ fn missing_references_are_reported_and_not_made_up() {
     problem("HEAD: is missing");
     fs::write(meta.join("HEAD"), head).unwrap();
 
+    let lane = meta.join("lanes/lane_main.json");
+    fs::rename(&lane, root.join("saved")).unwrap();
+    problem("HEAD: names lane lane_main, which has no record");
+    fs::rename(root.join("saved"), &lane).unwrap();
+
     fs::write(meta.join("MERGE_STATE"), "{}").unwrap();
     problem("pending merge: has no mergeResult");
     fs::remove_file(meta.join("MERGE_STATE")).unwrap();
