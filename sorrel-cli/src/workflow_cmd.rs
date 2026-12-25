@@ -4,7 +4,8 @@ use crate::cli_policy::{Grant, PolicyContext, PrincipalId, ResourceScope};
 use crate::cli_runner::{parse_workflow_file_selected, ParsedWorkflow, RunError, WorkflowError};
 use crate::cli_runner::{CorePermissionEvaluator, JobBundle, LocalProcessRunner, RunStatus};
 use crate::env_cmd::{select_backend, try_devenv_run, RunnerBackendKind};
-use crate::run_log::{self, RunManifest};
+use crate::preview;
+use crate::run_log::{self, RunManifest, Tested};
 use crate::secretspec_bridge::{
     load_secret_handles, redact_text, resolve_handles, secret_policy_context_for, BridgeError,
 };
@@ -60,6 +61,8 @@ pub fn workflow_validate_output(args: WorkflowFileArgs) -> CommandOutput {
 }
 
 pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
+    // Before the job is read: the files it comes from are part of what is tested.
+    let before = look_at_files();
     let workflow = match load_workflow(&args.file, args.workflow.as_deref()) {
         Ok(workflow) => workflow,
         Err(WorkflowError::FileNotFound { path }) => {
@@ -126,9 +129,10 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
 
     match run_job_with_backend(&bundle, &evaluator, &secret_env) {
         Ok(mut outcome) => {
+            let tested = before.and_then(|before| Some(Tested::new(&before, &look_at_files()?)));
             outcome.stdout = redact_text(&outcome.stdout, &secret_env);
             outcome.stderr = redact_text(&outcome.stderr, &secret_env);
-            let run_id = match persist_run(&workflow, &bundle, &outcome) {
+            let run_id = match persist_run(&workflow, &bundle, &outcome, tested.clone()) {
                 Ok(id) => id,
                 Err(error) => {
                     let mut json = run_success_json(&workflow, &bundle, &outcome);
@@ -162,6 +166,16 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
                 outcome.status.as_str(),
                 outcome.backend
             ));
+            if let Some(tested) = &tested {
+                json["tested"] = json!(tested);
+                human.push_str(&match &tested.snapshot {
+                    Some(snapshot) => format!("\nTested snapshot {}", &snapshot[..12]),
+                    None if tested.changed_during_run => {
+                        "\nFiles changed during the run, so it tested no single state".to_owned()
+                    }
+                    None => "\nTested files that are not recorded".to_owned(),
+                });
+            }
             if let Some(id) = run_id {
                 json["runId"] = json!(id);
                 human.push_str(&format!("\nLogs: sorrel run logs {id}"));
@@ -313,10 +327,36 @@ fn run_job_with_backend(
     LocalProcessRunner.run_with_env(&bundle, evaluator, env)
 }
 
+/// What the job works on. A run without that is worth more than none.
+fn look_at_files() -> Option<preview::Contents> {
+    if !crate::repo::is_initialized() {
+        return None;
+    }
+    preview::contents()
+        .map_err(|error| eprintln!("note: cannot tell which files are tested: {error}"))
+        .ok()
+}
+
+/// The workflow file relative to the workspace, if it is in there.
+fn shown_file(path: &Path) -> String {
+    let inside = std::env::current_dir()
+        .and_then(|root| Ok((root.canonicalize()?, path.canonicalize()?)))
+        .ok()
+        .and_then(|(root, path)| Some(path.strip_prefix(root).ok()?.to_path_buf()));
+    let path = inside.as_deref().unwrap_or(path);
+    path.to_string_lossy().into_owned()
+}
+
+fn job_digest(bundle: &JobBundle) -> std::io::Result<String> {
+    let job = serde_json::to_vec(&(bundle, &bundle.native))?;
+    Ok(sorrel_core::ObjectId::for_bytes(&job).to_hex())
+}
+
 fn persist_run(
     workflow: &ParsedWorkflow,
     bundle: &JobBundle,
     outcome: &crate::cli_runner::RunOutcome,
+    tested: Option<Tested>,
 ) -> std::io::Result<Option<String>> {
     if !crate::repo::is_initialized() {
         return Ok(None);
@@ -331,9 +371,12 @@ fn persist_run(
         principal: CLI_AGENT_PRINCIPAL.to_owned(),
         workflow_id: Some(workflow.id.clone()),
         job_name: Some(bundle.job_name.clone()),
+        workflow_file: workflow.source_path.as_deref().map(shown_file),
+        job_digest: Some(job_digest(bundle)?),
         status: outcome.status.as_str().to_owned(),
         exit_code: outcome.exit_code,
         injected_secrets: outcome.injected_secrets.clone(),
+        tested,
     };
     let dir = run_log::begin_run(&manifest)?;
     if !outcome.stdout.is_empty() {
@@ -417,6 +460,7 @@ fn workflow_execution_context(bundle: Option<&JobBundle>) -> Result<PolicyContex
                 return Err(BridgeError::Policy {
                     action: "secret.read".to_owned(),
                     secret_id: id.clone(),
+                    environment: bundle.environment.clone(),
                     reason:
                         "SecretRef environment does not match the workflow execution environment"
                             .to_owned(),
@@ -529,6 +573,23 @@ fn policy_denial_output(
     bundle: &JobBundle,
     denial: &crate::cli_runner::PolicyGateError,
 ) -> CommandOutput {
+    let explanation = (denial.resource_type == "secret").then(|| {
+        crate::denial::explain(&crate::denial::Request {
+            // Includes reading, which a job needs too.
+            action: "secret.inject",
+            secret: &denial.resource_ref,
+            environment: bundle.environment.as_deref().unwrap_or("dev"),
+            workflow: Some(&bundle.workflow_id),
+            runner: &bundle.runner_id,
+        })
+    });
+    let mut human = format!(
+        "Policy denied workflow run for job {}: {}",
+        bundle.job_name, denial.reason
+    );
+    if let Some(explanation) = &explanation {
+        human.push_str(&format!("\n{explanation}"));
+    }
     CommandOutput {
         json: json!({
             "command": "workflow run",
@@ -547,13 +608,11 @@ fn policy_denial_output(
                 "resource": {
                     "type": denial.resource_type,
                     "ref": denial.resource_ref
-                }
+                },
+                "explanation": explanation
             }
         }),
-        human: format!(
-            "Policy denied workflow run for job {}: {}",
-            bundle.job_name, denial.reason
-        ),
+        human,
     }
 }
 

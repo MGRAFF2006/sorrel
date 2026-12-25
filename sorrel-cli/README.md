@@ -202,6 +202,26 @@ Directory-entry flushing is a Unix contract; Windows retains file flushes and
 atomic replacement without the same directory guarantee. Device-level power-loss
 behavior has not been verified.
 
+## Checking a repository
+
+```sh
+sorrel doctor
+```
+
+`doctor` reads everything the repository refers to: HEAD, lanes, stacks, the
+changes index, operations, checkpoints, a pending merge and imported Git commits,
+in every linked directory. It reports each object that is missing or whose
+content does not match its id, with what needs it, and metadata it cannot read.
+It exits with status 1 if there is a problem. An intact copy of an object from
+any other copy of the repository can be put back in `.sorrel/objects/`.
+
+It also shows how much space objects and other metadata take, and how much of it
+nothing recorded needs, such as contents only `diff` has looked at. It repairs
+and deletes nothing. If a command was interrupted, run `sorrel status` first,
+which finishes or undoes it. JSON has `status` (`ok` or `problems`), `problems` with
+`kind`, `object`, `neededBy` and `message`, and `storage` with `count` and
+`bytes` for `objects`, `unreferencedObjects` and `otherMetadata`.
+
 ## Features
 
 - Persistent repositories: `init`, `status`, `diff`, `log`, and
@@ -258,6 +278,7 @@ A workspace lives in a `.sorrel/` directory next to the working tree:
   lanes/          persisted lane records
   heads/          per-lane snapshot pointers
   stacks/         persisted stack records
+  handoffs/       descriptions of recorded work for whoever continues it
   grants/         persisted permission grants
   secrets/        persisted secret-reference handles
   slices/         persisted slice manifests
@@ -291,6 +312,57 @@ such a repository. Optional fields in supported v0 manifests remain intact.
 { "lane": "lane_main", "snapshot": "<64-hex object id>" }
 ```
 
+## Handing work over
+
+```sh
+sorrel handoff create --task "Parser done, error messages missing" --question "Keep the old flag?"
+sorrel handoff list
+sorrel handoff show handoff_3f9a1c0b77de4a21
+```
+
+A handoff is for whoever continues the active lane. To your text it adds what is
+recorded: the snapshots where the lane began (or `--since <snapshot>`) and ended,
+its changes and paths, and for each workflow job the latest run on exactly these
+files, see `tested` below. It refuses while there are unrecorded changes, because
+nobody else would get them. `show` says when the lane has moved on since.
+
+Handoffs are plain records in `.sorrel/handoffs`, which linked directories share.
+They are not uploaded, so do not put secrets in them and send the text yourself
+if someone needs it elsewhere.
+
+## Tools for agents (MCP)
+
+`sorrel mcp` offers everyday commands as tools of the
+[Model Context Protocol](https://modelcontextprotocol.io) over standard input and
+output. Start it in the workspace. For a client that reads `.mcp.json`:
+
+```json
+{"mcpServers": {"sorrel": {"command": "sorrel", "args": ["mcp"]}}}
+```
+
+| Tools | Command |
+| --- | --- |
+| `status`, `diff`, `log` | the same |
+| `change_create` | `change create`, also for selected paths and hunks |
+| `lane_list`, `lane_create`, `lane_switch` | `lane …` |
+| `merge`, `merge_continue`, `merge_abort` | `merge` |
+| `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
+| `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
+| `handoff_create`, `handoff_list`, `handoff_show` | `handoff …` |
+| `workflow_run`, `run_list`, `run_logs` | `workflow run`, `run …` |
+
+Each call runs the command itself, so it refuses the same things, reports the same
+JSON and leaves the same operation log. `lane_switch`, `merge`, `undo` and
+`checkpoint_restore` accept `dryRun`. `sorrel mcp --read-only` offers only tools
+that show something. As on the command line, `status` and the like still finish or
+undo a command that was interrupted, and keep caches in `.sorrel`. There are no tools for secrets, grants, sign-in, Git or
+`--force`; a workflow that needs a secret still needs its grant.
+
+Calls that use the workspace wait for each other; a running workflow does not
+block them. A client that cancels a call gets no answer, but the command
+finishes. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
+2025-06-18 for clients that open with `initialize`.
+
 ## Workflow file
 
 Create `sorrel.workflow.yml` in the repository root (or pass `--file`):
@@ -323,6 +395,22 @@ sorrel workflow run test
 sorrel workflow run test --json
 ```
 
+A run also says which files it tested (`tested` in JSON, kept in `.sorrel/runs`):
+
+| Field | Meaning |
+| --- | --- |
+| `snapshot` | The recorded snapshot whose files these were, or null if they were not all recorded |
+| `tree` | The content of all files a snapshot would include; equal content has an equal id |
+| `changedDuringRun` | Files were different at the end, so the result belongs to no single state |
+| `complete` | False if there was something no snapshot can include, such as a symbolic link |
+
+The files are compared before and after the job. If it changes some of them and
+puts them back, the run still counts for the files it began with.
+
+`sorrel run list` marks runs on exactly the files HEAD records with `HEAD`
+(`testedHead`). That includes runs from just before the files were recorded.
+Ignored files such as dependencies and build output are not compared.
+
 Policy gates still apply to workflow execution. A run is denied when the CLI
 agent principal lacks grants for `workflow.run`, `runner.use`, or any declared
 secret permissions. Workflow parsing only records `secretRefs`; it does not
@@ -332,6 +420,11 @@ the persisted run output. Workflow grant scopes enforce exact `ref`/`path`
 identifiers (or `*`) and the selected `environment`. Unsupported scope fields or
 patterns are rejected; narrow existing grants to these supported constraints.
 Core deny decisions take precedence over allow grants.
+
+When a secret is denied, the message lists the stored grants for that secret with
+the reason each does not apply, such as another workflow or environment, and the
+`sorrel grant create --request-only` command that prepares the missing approval
+for an operator (`decision.explanation` in JSON). Explaining grants nothing.
 
 ## Examples
 
@@ -685,6 +778,22 @@ This is recovery of recorded local snapshot/ref transitions. It does not undo
 remote Hub/Git state, grants, external processes, or arbitrary filesystem actions,
 and does not back up secrets, ignored, or untracked files. There is no
 checkpoint overwrite, deletion, or automatic history pruning in this version.
+
+### Looking before changing something
+
+`lane switch`, `merge <lane>`, `undo` and `checkpoint restore` accept `--dry-run`:
+
+```sh
+sorrel merge agent-b --dry-run
+```
+
+It makes all checks of the real command, fails where that would, and otherwise
+lists the paths that would change. For a merge it also says how it would end. JSON
+has `status: "preview"`, `changedPaths` and `diff` as usual, and for a merge
+`outcome` (`fastForward`, `merged` or `conflicts`) with the paths in `conflicts`.
+Working files, HEAD, lanes and the operation log stay as they are, so it refuses
+while an interrupted command has to be undone, which `sorrel status` does. Like
+`diff`, a preview can add objects to the store.
 
 ### If a command stops while it changes files
 

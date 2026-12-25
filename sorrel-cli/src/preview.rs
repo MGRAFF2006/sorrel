@@ -1,7 +1,83 @@
 //! Looking at working files without storing their contents.
 
-use sorrel_core::{FileObjectStore, ObjectId, ObjectStore, ObjectStoreError, ObjectStoreResult};
+use crate::repo;
+use sorrel_core::{
+    parse_object_id_hex, preview_workspace_snapshot, read_snapshot, FileObjectStore, ObjectId,
+    ObjectStore, ObjectStoreError, ObjectStoreResult, SnapshotOptions,
+};
 use std::{fs, io, path::Path};
+
+/// What the working files hold at some moment.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Contents {
+    /// The root tree a snapshot of them has.
+    pub tree: ObjectId,
+    /// HEAD, if it records exactly this.
+    pub snapshot: Option<ObjectId>,
+    /// False if there is something that no snapshot can include, such as a link.
+    /// The tree then does not describe everything.
+    pub complete: bool,
+}
+
+/// Looks at the working files. Needs no lock and changes nothing.
+pub fn contents() -> io::Result<Contents> {
+    let store =
+        FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
+    let head = head()?;
+    let baseline = baseline()?;
+    let options = SnapshotOptions::new("preview");
+    let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
+    let (current, unrecordable) = preview_workspace_snapshot(
+        &preview,
+        Path::new("."),
+        baseline.as_ref(),
+        None,
+        options,
+        Some(&repo::registry_dir(repo::SECRETS_DIR)),
+    )
+    .map_err(io::Error::other)?;
+    preview.close()?;
+    let tree = current.root_tree.id;
+    let complete = unrecordable.is_empty();
+    let recorded = match &head {
+        Some(head) => complete && tree_of(&store, head)? == tree,
+        None => false,
+    };
+    Ok(Contents {
+        tree,
+        snapshot: head.filter(|_| recorded),
+        complete,
+    })
+}
+
+/// The snapshot whose files count as recorded even if an ignore rule matches
+/// them: HEAD, or during a merge what the merge put into the directory.
+pub fn baseline() -> io::Result<Option<ObjectId>> {
+    match repo::load_merge_state_record()?.and_then(|state| state.working_snapshot) {
+        Some(snapshot) => parse_object_id_hex(&snapshot).map(Some).map_err(|error| {
+            io::Error::other(format!("invalid tentative merge snapshot id: {error}"))
+        }),
+        None => head(),
+    }
+}
+
+fn head() -> io::Result<Option<ObjectId>> {
+    repo::load_head()?
+        .map(|head| parse_object_id_hex(&head.snapshot).map_err(io::Error::other))
+        .transpose()
+}
+
+fn tree_of(store: &FileObjectStore, snapshot: &ObjectId) -> io::Result<ObjectId> {
+    let snapshot = read_snapshot(store, snapshot).map_err(io::Error::other)?;
+    Ok(snapshot.root_tree.id)
+}
+
+/// The root tree that HEAD records.
+pub fn head_tree() -> io::Result<Option<ObjectId>> {
+    let store =
+        FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
+    head()?.map(|head| tree_of(&store, &head)).transpose()
+}
 
 /// Preview objects never enter the durable store or change its object schema.
 pub struct StatusPreview<'a> {

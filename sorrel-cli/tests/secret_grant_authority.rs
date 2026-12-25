@@ -194,7 +194,7 @@ fn native_grants_require_current_trust_and_workflow_constraints_before_resolutio
     let (outside, _) = source(root, &request);
     approve(root, outside.path(), &scope);
     // A direct invocation cannot claim the approved workflow's identity.
-    command(root)
+    let denied = command(root)
         .env(
             "SORREL_AUTHORITY_CONTEXT",
             outside.path().join("authority.json"),
@@ -207,8 +207,18 @@ fn native_grants_require_current_trust_and_workflow_constraints_before_resolutio
             "--provider",
             "dotenv:.env",
         ])
-        .assert()
-        .failure();
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let denied = String::from_utf8(denied.stderr).unwrap();
+    assert!(
+        denied.contains("only for workflow workflow_allowed"),
+        "{denied}"
+    );
+    assert!(
+        denied.contains("sorrel grant create --request-only"),
+        "{denied}"
+    );
     fs::write(root.join("sorrel.workflow.yml"), "version: 1\nid: workflow_allowed\njobs:\n  test:\n    command: printf '%s' \"$TEST_TOKEN\"\n    secrets: [secret_test]\n").unwrap();
     let denied = command(root)
         .args(["workflow", "run", "test", "--json"])
@@ -216,6 +226,10 @@ fn native_grants_require_current_trust_and_workflow_constraints_before_resolutio
         .unwrap();
     let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(denied["status"], "denied");
+    let why = &denied["decision"]["explanation"];
+    let reasons = &why["storedGrants"][0]["reasons"];
+    assert_eq!(reasons.as_array().unwrap().len(), 1, "{why}");
+    assert!(reasons.to_string().contains("SORREL_AUTHORITY_CONTEXT"));
     let allowed = command(root)
         .env(
             "SORREL_AUTHORITY_CONTEXT",
@@ -242,6 +256,16 @@ fn native_grants_require_current_trust_and_workflow_constraints_before_resolutio
     let denied: Value = serde_json::from_slice(&denied.stdout).unwrap();
     assert_eq!(denied["status"], "denied");
     assert!(!root.join("SHOULD_NOT_EXIST").exists());
+    let why = &denied["decision"]["explanation"];
+    let reasons = &why["storedGrants"][0]["reasons"];
+    assert_eq!(reasons, &json!(["is only for workflow workflow_allowed"]));
+    // The suggested command asks for exactly what is missing.
+    let suggested = why["requestCommand"].as_str().unwrap();
+    let suggested: Vec<_> = suggested.split(' ').skip(1).collect();
+    let request = output(root, &suggested);
+    assert_eq!(request["scope"]["workflows"], json!(["workflow_other"]));
+    assert_eq!(request["scope"]["secret"], "secret_test");
+    assert_eq!(request["persisted"], false);
     // The provider handle's environment must agree with the authorized bundle;
     // the workflow adapter's default dev cannot authorize a prod provider profile.
     let handles = fs::read_to_string(root.join("sorrel.secrets.yml")).unwrap();

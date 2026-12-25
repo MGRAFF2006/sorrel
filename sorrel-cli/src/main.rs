@@ -20,9 +20,9 @@ use sorrel_core::{
     snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
     write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
     FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
-    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal,
-    SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason,
-    Visibility,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChange, PathChangeKind,
+    Principal, SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath,
+    UnrecordableReason, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -72,6 +72,8 @@ enum Commands {
     Diff(DiffArgs),
     /// Show the change history reachable from HEAD.
     Log(LogArgs),
+    /// Check that all recorded data is intact and show what it takes up.
+    Doctor,
     /// Inspect durable local ref operation history.
     Operation {
         #[command(subcommand)]
@@ -83,7 +85,11 @@ enum Commands {
         command: CheckpointCommand,
     },
     /// Undo the latest local HEAD transition, retaining all recorded history.
-    Undo,
+    Undo {
+        /// Check everything and show what would change, but change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Work with Sorrel Change objects.
     Change {
         #[command(subcommand)]
@@ -133,6 +139,17 @@ enum Commands {
     Run {
         #[command(subcommand)]
         command: sorrel_cli::run_log::RunCommand,
+    },
+    /// Describe recorded work for whoever continues it.
+    Handoff {
+        #[command(subcommand)]
+        command: sorrel_cli::handoff::HandoffCommand,
+    },
+    /// Offer everyday commands to agents as MCP tools over standard input and output.
+    Mcp {
+        /// Offer only tools that change nothing.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Configure and inspect sync remotes.
     Remote {
@@ -201,13 +218,22 @@ enum CheckpointCommand {
     /// List named recorded snapshots.
     List,
     /// Restore a named snapshot onto the current lane, preserving other lanes.
-    Restore { name: String },
+    Restore {
+        name: String,
+        /// Check everything and show what would change, but change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 struct MergeArgs {
     /// Lane name or id to merge into the active lane (from `sorrel lane list`).
     lane_id: Option<String>,
+
+    /// Check everything and show what would change and conflict, but change nothing.
+    #[arg(long, conflicts_with_all = ["abort", "continue"])]
+    dry_run: bool,
 
     /// Abort an in-progress conflicted merge and restore the pre-merge tree.
     #[arg(long)]
@@ -384,6 +410,10 @@ struct LaneCreateArgs {
 struct LaneSwitchArgs {
     /// Lane name or id to activate (from `sorrel lane list`).
     lane_id: String,
+
+    /// Check everything and show what would change, but change nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -644,6 +674,10 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
         Commands::Login(args) => sorrel_cli::auth_cmd::login(args)?,
         Commands::Logout(args) => sorrel_cli::auth_cmd::logout(args)?,
         Commands::Auth { command } => sorrel_cli::auth_cmd::status(&command)?,
+        Commands::Mcp { read_only } => {
+            // The commands it runs lock the workspace, each for itself.
+            return sorrel_cli::mcp::serve(read_only).map(|()| ExitCode::SUCCESS);
+        }
         command => return run_workspace(cli.json, command),
     };
     if cli.json {
@@ -718,6 +752,8 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
+    } else if output.json["command"] == "doctor" && output.json["status"] != "ok" {
+        1
     } else {
         0
     };
@@ -754,6 +790,21 @@ fn only_shows(command: &Commands) -> bool {
         }
         Commands::Grant { command } => matches!(command, GrantCommand::List),
         Commands::Remote { command } => matches!(command, RemoteCommand::List),
+        _ => false,
+    }
+}
+
+/// Whether a command promises to change nothing, not even to recover.
+fn only_checks(command: &Commands) -> bool {
+    match command {
+        Commands::Doctor | Commands::Undo { dry_run: true } => true,
+        Commands::Merge(args) => args.dry_run,
+        Commands::Checkpoint { command } => {
+            matches!(command, CheckpointCommand::Restore { dry_run: true, .. })
+        }
+        Commands::Lane { command } => {
+            matches!(command, LaneCommand::Switch(args) if args.dry_run)
+        }
         _ => false,
     }
 }
@@ -808,6 +859,24 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } if !repo::is_initialized() => Some(args),
         _ => None,
     };
+    let interrupted = || {
+        io::Error::other(
+            "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
+        )
+    };
+    let only_checks = only_checks(&command);
+    if only_checks && (restore::is_pending() || repo::metadata_transaction_pending()) {
+        return Err(interrupted());
+    }
+    if only_checks
+        && !matches!(&command, Commands::Doctor)
+        && repo::is_initialized()
+        && !repo::heads_dir().is_dir()
+    {
+        return Err(io::Error::other(
+            "`.sorrel/heads` is missing, and a preview does not create it; commands that change something do, for the active lane",
+        ));
+    }
     let preflight_under_lock = root.join("write.lock").exists();
     if let Some(args) = first_git_import {
         if !preflight_under_lock {
@@ -818,12 +887,19 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
+    } else if needs_workspace_lock && only_checks {
+        // Whatever had the lock may have stopped meanwhile.
+        let lock = repo::WorkspaceLock::acquire_to_look(&root)?;
+        Some(
+            lock.filter(|_| !restore::is_pending())
+                .ok_or_else(interrupted)?,
+        )
     } else if needs_workspace_lock {
         Some(repo::WorkspaceLock::acquire(&root)?)
     } else {
         None
     };
-    if workspace_lock.is_some() {
+    if workspace_lock.is_some() && !only_checks {
         undo_interrupted_change(&command)?;
     }
     if let Some(args) = first_git_import {
@@ -857,11 +933,12 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } => path_explain_output(&path),
         Commands::Diff(args) => diff_output(args),
         Commands::Log(args) => log_output(args),
+        Commands::Doctor => sorrel_cli::doctor::check(),
         Commands::Operation {
             command: OperationCommand::Log,
         } => operation_log_output(),
         Commands::Checkpoint { command } => checkpoint_output(command),
-        Commands::Undo => recovery_output(None),
+        Commands::Undo { dry_run } => recovery_output(None, dry_run),
         Commands::Change { command } => match command {
             ChangeCommand::Create(args) => change_create_output(args),
             ChangeCommand::List => change_list_output(),
@@ -897,11 +974,12 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         Commands::Secret { command } => sorrel_cli::secret_cmd::execute(command),
         Commands::Env { command } => sorrel_cli::env_cmd::execute(command),
         Commands::Run { command } => sorrel_cli::run_log::execute(command),
+        Commands::Handoff { command } => sorrel_cli::handoff::execute(command),
         Commands::Remote { command } => match command {
             RemoteCommand::Add(args) => remote_add_output(args),
             RemoteCommand::List => remote_list_output(),
         },
-        Commands::Login(_) | Commands::Logout(_) | Commands::Auth { .. } => {
+        Commands::Login(_) | Commands::Logout(_) | Commands::Auth { .. } | Commands::Mcp { .. } => {
             unreachable!("account commands run before workspace setup")
         }
         Commands::Push(args) => push_output(args),
@@ -964,8 +1042,8 @@ fn require_clean_recovery(context: &RepoContext) -> io::Result<ObjectId> {
 }
 
 fn checkpoint_output(command: CheckpointCommand) -> io::Result<CommandOutput> {
-    if let CheckpointCommand::Restore { name } = command {
-        return recovery_output(Some(name));
+    if let CheckpointCommand::Restore { name, dry_run } = command {
+        return recovery_output(Some(name), dry_run);
     }
     let context = open_repo()?;
     match command {
@@ -1002,7 +1080,49 @@ fn checkpoint_output(command: CheckpointCommand) -> io::Result<CommandOutput> {
     }
 }
 
-fn recovery_output(checkpoint_name: Option<String>) -> io::Result<CommandOutput> {
+/// What a command with `--dry-run` found out. `details` come from the command.
+fn preview_output(
+    store: &FileObjectStore,
+    command: &str,
+    (from, to): (&ObjectId, &ObjectId),
+    written: &restore::Contents,
+    details: Value,
+    summary: &str,
+) -> io::Result<CommandOutput> {
+    let mut diff = to_io(snapshot_diff(store, from, to))?;
+    // Files that get conflict markers are in no snapshot.
+    for path in written.keys() {
+        if diff.changes.iter().all(|change| change.path != *path) {
+            diff.changes.push(PathChange {
+                path: path.clone(),
+                kind: match fs::symlink_metadata(path) {
+                    Ok(_) => PathChangeKind::Modified,
+                    Err(_) => PathChangeKind::Added,
+                },
+            });
+        }
+    }
+    diff.changes.sort_by(|one, other| one.path.cmp(&other.path));
+    let (changes, total) = diff_json(&diff);
+    let mut json = json!({
+        "command": command,
+        "mocked": false,
+        "status": "preview",
+        "changedPaths": total,
+        "diff": changes,
+    });
+    if let (Value::Object(json), Value::Object(details)) = (&mut json, details) {
+        json.extend(details);
+    }
+    let mut human = format!("{summary}; nothing was changed");
+    for change in &diff.changes {
+        let path = repo::display_path(&change.path);
+        human.push_str(&format!("\n  {} {path}", change_kind(change.kind)));
+    }
+    Ok(CommandOutput { json, human })
+}
+
+fn recovery_output(checkpoint_name: Option<String>, dry_run: bool) -> io::Result<CommandOutput> {
     let context = open_repo()?;
     let current = require_clean_recovery(&context)?;
     let (target, prepared, command) = if let Some(name) = &checkpoint_name {
@@ -1021,6 +1141,21 @@ fn recovery_output(checkpoint_name: Option<String>) -> io::Result<CommandOutput>
         (target, prepared, "undo")
     };
     let target_id = to_io(parse_object_id_hex(&target.snapshot))?;
+    if dry_run {
+        restore::check(&context.store, &current, &target_id, &BTreeMap::new())?;
+        return preview_output(
+            &context.store,
+            command,
+            (&current, &target_id),
+            &BTreeMap::new(),
+            json!({"repoId": context.repo_id, "checkpoint": checkpoint_name,
+                "before": context.head, "after": target}),
+            &format!(
+                "Would restore snapshot {} on lane {}",
+                target.snapshot, target.lane
+            ),
+        );
+    }
     let operation_id = prepared.operation_id.clone();
     // Compares again after restore, then journals the record and refs together.
     restore::switch(&context.store, command, &current, &target_id, prepared)?;
@@ -2143,7 +2278,6 @@ fn stack_show_output(args: StackShowArgs) -> io::Result<CommandOutput> {
 
 fn lane_list_output() -> io::Result<CommandOutput> {
     let RepoContext { repo_id, head, .. } = open_repo()?;
-    repo::ensure_heads_migrated()?;
 
     let entries = repo::list_registry_entries(repo::LANES_DIR)?;
     let active_lane = head.lane;
@@ -2161,7 +2295,7 @@ fn lane_list_output() -> io::Result<CommandOutput> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let head_snapshot = repo::load_lane_head(&id)?.or_else(|| {
+        let head_snapshot = repo::shown_lane_head(&id)?.or_else(|| {
             entry
                 .get("headSnapshot")
                 .and_then(|value| value.get("id"))
@@ -2251,6 +2385,29 @@ fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         "lane switch",
         None,
     )?;
+    if args.dry_run {
+        restore::check(
+            &store,
+            &current_snapshot,
+            &target_snapshot,
+            &BTreeMap::new(),
+        )?;
+        return preview_output(
+            &store,
+            "lane switch",
+            (&current_snapshot, &target_snapshot),
+            &BTreeMap::new(),
+            json!({
+                "repoId": repo_id,
+                "lane": { "kind": "Lane", "id": args.lane_id },
+                "headSnapshot": { "kind": "Snapshot", "id": target_snapshot_hex },
+            }),
+            &format!(
+                "Would switch to lane {}",
+                lane_label(&selector, &args.lane_id)
+            ),
+        );
+    }
     restore::switch(
         &store,
         "lane switch",
@@ -3108,32 +3265,14 @@ fn park_git_lane(
     Ok((lane_id, name))
 }
 
-#[derive(serde::Deserialize)]
-struct GitMapFields {
-    #[serde(default, rename = "gitToSnapshot")]
-    git_to_snapshot: Value,
-    #[serde(default)]
-    commits: Value,
-}
-
-fn load_git_map_fields() -> io::Result<Option<GitMapFields>> {
-    if !repo::git_map_path().is_file() {
-        return Ok(None);
-    }
-    // Serde skips legacy `previous` archives iteratively instead of building
-    // their recursive Value trees. Keep normal limits on the fields we use.
-    serde_json::from_reader(io::BufReader::new(fs::File::open(repo::git_map_path())?))
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
 /// Loads `.sorrel/git-map.json` into a Git SHA → snapshot id map. Reads the
 /// `gitToSnapshot` object plus per-commit entries from import/export/sync maps.
 fn load_git_sha_map() -> io::Result<std::collections::BTreeMap<String, ObjectId>> {
     let mut map = std::collections::BTreeMap::new();
-    let Some(value) = load_git_map_fields()? else {
+    if !repo::git_map_path().is_file() {
         return Ok(map);
-    };
+    }
+    let value = repo::GitMap::read(&repo::git_map_path())?;
     if let Some(obj) = value.git_to_snapshot.as_object() {
         for (sha, snap) in obj {
             if let Some(hex) = snap.as_str() {
@@ -3191,7 +3330,7 @@ fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {
             io::ErrorKind::InvalidInput,
             "specify either a lane id or --continue, not both",
         )),
-        (false, false, Some(lane_id)) => merge_lane_output(lane_id),
+        (false, false, Some(lane_id)) => merge_lane_output(lane_id, args.dry_run),
         (false, false, None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "missing lane id (or pass --abort / --continue)",
@@ -3738,7 +3877,7 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
+fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
@@ -3791,6 +3930,27 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
         ))
     })?;
 
+    let preview = |to: &ObjectId, outcome: &str, conflicts: &[String], files, summary: &str| {
+        restore::check(&store, &ours_id, to, files)?;
+        preview_output(
+            &store,
+            "merge",
+            (&ours_id, to),
+            files,
+            json!({
+                "outcome": outcome,
+                "conflicts": conflicts,
+                "repoId": repo_id,
+                "lane": { "kind": "Lane", "id": lane_id },
+                "baseSnapshot": { "kind": "Snapshot", "id": base_id.to_hex() },
+                "oursSnapshot": { "kind": "Snapshot", "id": ours_id.to_hex() },
+                "theirsSnapshot": { "kind": "Snapshot", "id": theirs_hex },
+            }),
+            summary,
+        )
+    };
+    let nothing = BTreeMap::new();
+    let label = lane_label(selector, lane_id);
     // Fast-forward: active lane has not diverged; just advance to theirs.
     if base_id == ours_id {
         let prepared = repo::prepare_head_transition(
@@ -3802,6 +3962,10 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             "merge",
             None,
         )?;
+        if dry_run {
+            let summary = format!("Would fast-forward to {label}");
+            return preview(&theirs_id, "fastForward", &[], &nothing, &summary);
+        }
         restore::switch(&store, "merge", &ours_id, &theirs_id, prepared)?;
 
         return Ok(CommandOutput {
@@ -3841,6 +4005,13 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let Some(result_snapshot) = merge_result.merged_snapshot else {
         // Clean changes first, then the conflict markers; HEAD stays at ours.
         let (paths, files) = conflict_files(&store, &merge_result)?;
+        if dry_run {
+            let summary = format!(
+                "Merging {label} would conflict in {}",
+                display_paths(&paths)
+            );
+            return preview(&working_snapshot, "conflicts", &paths, &files, &summary);
+        }
         let state = repo::MergeState {
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
@@ -3887,6 +4058,10 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
         "merge",
         None,
     )?;
+    if dry_run {
+        let summary = format!("Would merge {label} without conflicts");
+        return preview(&result_snapshot, "merged", &[], &nothing, &summary);
+    }
     restore::switch(&store, "merge", &ours_id, &result_snapshot, prepared)?;
 
     let (changes, total) = diff_json(&change.diff);
@@ -4646,15 +4821,7 @@ fn preview_worktree(
     // Snapshot the working tree in place, excluding the on-disk object store
     // (`.sorrel/`) and a colocated Git metadata dir (`.git/`) at the root.
     // No copy-to-scratch. The stat cache lets unchanged files skip re-hashing.
-    let baseline = match repo::load_merge_state_record()?.and_then(|state| state.working_snapshot) {
-        Some(snapshot) => Some(snapshot.parse::<ObjectId>().map_err(|error| {
-            io::Error::other(format!("invalid tentative merge snapshot id: {error}"))
-        })?),
-        None => repo::load_head()?
-            .map(|head| head_snapshot_id(&head))
-            .transpose()?
-            .flatten(),
-    };
+    let baseline = sorrel_cli::preview::baseline()?;
     let (snapshot, unrecordable) = to_io(preview_workspace_snapshot(
         store,
         Path::new("."),

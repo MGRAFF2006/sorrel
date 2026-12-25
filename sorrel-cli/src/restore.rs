@@ -287,19 +287,16 @@ pub fn switch(
     })
 }
 
-/// Restores `to` over `from`, writes `files` and calls `commit`, which must
-/// publish what `end` says. If any of it fails, the working tree is put back.
-pub fn transition(
+/// Everything [`transition`] checks before it changes anything.
+fn plan(
     store: &FileObjectStore,
-    command: &str,
     (from, to): (&ObjectId, &ObjectId),
     files: &Contents,
-    end: End,
-    commit: impl FnOnce() -> io::Result<()>,
-) -> io::Result<()> {
+    keeps_rules: bool,
+) -> io::Result<Restore> {
     // Returning to HEAD, whose own rules the caller checked, replaces those in
     // the directory.
-    if !matches!(end, End::MergeEnded) {
+    if keeps_rules {
         if let Some(layout) = workspace::current() {
             workspace::validate_snapshot_secrets(layout, store, to)?;
         }
@@ -314,6 +311,32 @@ pub fn transition(
     for (path, content) in files {
         refuse_read_only(path, content)?;
     }
+    Ok(plan)
+}
+
+/// Fails if restoring `to` over `from` and writing `files` would be refused.
+pub fn check(
+    store: &FileObjectStore,
+    from: &ObjectId,
+    to: &ObjectId,
+    files: &Contents,
+) -> io::Result<()> {
+    plan(store, (from, to), files, true)?;
+    repo::load_operations().map(|_| ())
+}
+
+/// Restores `to` over `from`, writes `files` and calls `commit`, which must
+/// publish what `end` says. If any of it fails, the working tree is put back.
+pub fn transition(
+    store: &FileObjectStore,
+    command: &str,
+    (from, to): (&ObjectId, &ObjectId),
+    files: &Contents,
+    end: End,
+    commit: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let keeps_rules = !matches!(end, End::MergeEnded);
+    let plan = plan(store, (from, to), files, keeps_rules)?;
     let mut blobs = BTreeMap::new();
     for (path, content) in files {
         blobs.insert(path.clone(), engine(write_blob(store, content))?.id);

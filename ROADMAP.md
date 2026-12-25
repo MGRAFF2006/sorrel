@@ -32,9 +32,7 @@ path. The old alpha artifacts do not contain new source changes.
    isolation; local leases must not look like a sandbox or permission boundary.
 
 Acceptance: two agents work separately, submit focused changes and recover from
-an abandoned or incorrect operation without losing each other's files. Add
-mutation previews, doctor/integrity checks and storage accounting using the same
-contracts. Retain recovery records through migrations and future garbage collection.
+an abandoned or incorrect operation without losing each other's files. Retain recovery records through migrations and future garbage collection.
 
 ## 3. Make reviews consequential
 
@@ -51,16 +49,13 @@ separate from receipt-backed integration.
 
 ## 4. Give agents a small, useful integration surface
 
-Start a narrow MCP adapter over tested CLI/Core contracts: status, diff, lane
-operations, submission, checks and run results. Add handoff bundles pinned to a
-base snapshot, with task context, paths, open questions and verification results.
-Explain policy denials with effective scope, expiry and the next approval step;
-explanations never grant access.
+Extend the MCP adapter (`sorrel mcp`), which covers local work, submission and run
+results, with the state of proposals and checks.
 
 Then add stacked-change append/amend/restack/submit and show affected dependent
 reviews. Materialize inspectable context slices pinned to snapshots, reporting
-unresolved imports and exclusions before bidirectional slice sync. Tie workflow
-results to tested snapshots; add log following, authorized streaming and cancellation.
+unresolved imports and exclusions before bidirectional slice sync. Add log
+following, authorized streaming and cancellation.
 
 ## 5. Expand into a dependable team product
 

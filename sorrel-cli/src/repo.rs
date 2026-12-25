@@ -98,6 +98,31 @@ pub struct WorkspaceLock {
 impl WorkspaceLock {
     /// Acquire the workspace guard and finish any interrupted metadata commit.
     pub fn acquire(root: &Path) -> io::Result<Self> {
+        let (guard, shared) = Self::take(root)?;
+        if shared {
+            recover_shared_metadata_transaction(root)?;
+            crate::workspace::validate_current_head()?;
+        } else {
+            recover_metadata_transaction(root)?;
+        }
+        Ok(guard)
+    }
+
+    /// Acquire the workspace guard for looking only. None if a metadata commit
+    /// was interrupted, which this does not finish.
+    pub fn acquire_to_look(root: &Path) -> io::Result<Option<Self>> {
+        let (guard, shared) = Self::take(root)?;
+        if metadata_transaction_pending() {
+            return Ok(None);
+        }
+        if shared {
+            crate::workspace::validate_current_head()?;
+        }
+        Ok(Some(guard))
+    }
+
+    /// The guard, and whether the workspace is shared.
+    fn take(root: &Path) -> io::Result<(Self, bool)> {
         if root.exists() {
             validate_metadata_path(root, Path::new("write.lock"))?;
         }
@@ -143,13 +168,7 @@ impl WorkspaceLock {
             }
         }
         sorrel_core::durability::flush_root_ancestors(root)?;
-        if shared {
-            recover_shared_metadata_transaction(root)?;
-            crate::workspace::validate_current_head()?;
-        } else {
-            recover_metadata_transaction(root)?;
-        }
-        Ok(guard)
+        Ok((guard, shared))
     }
 }
 
@@ -944,6 +963,25 @@ pub fn git_map_path() -> PathBuf {
     sorrel_dir().join(GIT_MAP_FILE)
 }
 
+/// What the Git bridge reads from `.sorrel/git-map.json`. An entry of `commits`
+/// counts more than one of `gitToSnapshot`.
+#[derive(serde::Deserialize)]
+pub struct GitMap {
+    #[serde(default, rename = "gitToSnapshot")]
+    pub git_to_snapshot: Value,
+    #[serde(default)]
+    pub commits: Value,
+}
+
+impl GitMap {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        // Serde skips legacy `previous` archives iteratively instead of building
+        // their recursive Value trees. Keep normal limits on the fields we use.
+        serde_json::from_reader(io::BufReader::new(fs::File::open(path)?))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
 /// Path to the in-progress merge state file (`.sorrel/MERGE_STATE`).
 #[must_use]
 pub fn merge_state_path() -> PathBuf {
@@ -1701,7 +1739,7 @@ pub fn load_operations() -> io::Result<Vec<(String, Operation)>> {
 
 // ponytail: scan local history under the workspace lock; add an index only if
 // measured history size makes publication slow.
-fn load_operations_at(root: &Path) -> io::Result<Vec<(String, Operation)>> {
+pub(crate) fn load_operations_at(root: &Path) -> io::Result<Vec<(String, Operation)>> {
     let dir = Path::new(OPERATIONS_DIR);
     validate_metadata_path(root, dir)?;
     let entries = match fs::read_dir(root.join(dir)) {
@@ -2034,8 +2072,12 @@ fn validate_checkpoint(checkpoint: &Checkpoint) -> io::Result<()> {
 }
 
 pub fn load_checkpoints() -> io::Result<Vec<Checkpoint>> {
-    validate_metadata_path(&sorrel_dir(), Path::new(CHECKPOINTS_DIR))?;
-    let entries = match fs::read_dir(registry_dir(CHECKPOINTS_DIR)) {
+    load_checkpoints_at(&sorrel_dir())
+}
+
+pub(crate) fn load_checkpoints_at(root: &Path) -> io::Result<Vec<Checkpoint>> {
+    validate_metadata_path(root, Path::new(CHECKPOINTS_DIR))?;
+    let entries = match fs::read_dir(root.join(CHECKPOINTS_DIR)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -2053,8 +2095,8 @@ pub fn load_checkpoints() -> io::Result<Vec<Checkpoint>> {
     paths.sort();
     let mut checkpoints = Vec::new();
     for path in paths {
-        validate_metadata_path(&sorrel_dir(), &path)?;
-        let checkpoint: Checkpoint = serde_json::from_slice(&fs::read(sorrel_dir().join(&path))?)?;
+        validate_metadata_path(root, &path)?;
+        let checkpoint: Checkpoint = serde_json::from_slice(&fs::read(root.join(&path))?)?;
         validate_checkpoint(&checkpoint)?;
         if path.file_name().and_then(|s| s.to_str())
             != Some(format!("{}.json", checkpoint.name).as_str())
@@ -2099,6 +2141,21 @@ pub fn create_checkpoint(name: &str, head: &Head) -> io::Result<Checkpoint> {
 /// missing on an already-initialized workspace.
 pub fn load_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     ensure_heads_migrated()?;
+    read_lane_head(lane_id)
+}
+
+/// Like [`load_lane_head`], for showing it: does not create missing lane heads,
+/// which so old a workspace knows for the active lane only.
+pub fn shown_lane_head(lane_id: &str) -> io::Result<Option<String>> {
+    if heads_dir().is_dir() || crate::workspace::current().is_some() {
+        return read_lane_head(lane_id);
+    }
+    let head = load_head_raw()?.filter(|head| head.lane == lane_id);
+    Ok(head.map(|head| head.snapshot))
+}
+
+/// Like [`load_lane_head`], but never creates missing lane heads.
+pub(crate) fn read_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     let path = lane_head_path(lane_id)?;
     if crate::workspace::current().is_some() {
         let relative = Path::new(HEADS_DIR).join(lane_id);
@@ -2168,7 +2225,11 @@ pub fn ensure_heads_migrated() -> io::Result<()> {
 
 /// Loads HEAD without triggering per-lane head migration (avoids recursion).
 fn load_head_raw() -> io::Result<Option<Head>> {
-    let path = head_path();
+    load_head_at(&sorrel_dir())
+}
+
+pub(crate) fn load_head_at(root: &Path) -> io::Result<Option<Head>> {
+    let path = root.join(HEAD_FILE);
     // An unfinished change is dropped if HEAD is another, so only certainty
     // counts as none.
     if !is_file_at(&path)? {

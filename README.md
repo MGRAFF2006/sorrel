@@ -226,6 +226,7 @@ save unfinished edits, ignored files, or remote state. Details:
 | Hub server images and release Compose file | ✓ | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
 | Record selected paths and hunks (`change create --path`, `--hunk`) | — | ✓ |
+| MCP tools for agents (`sorrel mcp`) | — | ✓ |
 | Select lanes by unique name in `lane switch` and `merge` | — | ✓ |
 | Opt-in separate working directory per lane | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
@@ -234,9 +235,8 @@ save unfinished edits, ignored files, or remote state. Details:
 | CLI device login (`sorrel login`, approved in the browser) | — | ✓ |
 | Desktop (Windows, macOS, Linux) and mobile Hub companions | — | ✓ build from source; not packaged or signed |
 
-**Not available yet:** a public hosted service or sign-up, hunk-level staging,
-an MCP adapter for agents, a stable embedding API, Windows ARM64 binaries, and
-signed desktop installers.
+**Not available yet:** a public hosted service or sign-up, a stable
+embedding API, Windows ARM64 binaries, and signed desktop installers.
 
 ## Limitations
 

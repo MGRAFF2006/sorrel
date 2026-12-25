@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
+use crate::denial;
 use crate::secretspec_bridge::{
     authorize_secret, check_handles, load_secret_handles, resolve_handles, run_with_secrets,
     secret_policy_context_for, set_secret_value, sync_secretspec_toml, BridgeError, SecretHandle,
@@ -125,20 +126,12 @@ pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResul
             Some("runner_local_process"),
         )
         .map_err(bridge_io)?;
-        authorize_secret(
-            &context,
-            "secret.read",
-            &handle.id,
-            Some(&handle.environment),
-        )
-        .map_err(bridge_io)?;
-        authorize_secret(
-            &context,
-            "secret.inject",
-            &handle.id,
-            Some(&handle.environment),
-        )
-        .map_err(bridge_io)?;
+        // A denial suggests a request for what was denied. One for injecting
+        // includes reading, so that comes first.
+        for action in ["secret.inject", "secret.read"] {
+            authorize_secret(&context, action, &handle.id, Some(&handle.environment))
+                .map_err(bridge_io)?;
+        }
     }
 
     let provider = args.provider.as_deref();
@@ -433,8 +426,23 @@ fn find_handle<'a>(handles: &'a [SecretHandle], key: &str) -> Option<&'a SecretH
 fn bridge_io(error: BridgeError) -> io::Error {
     match error {
         BridgeError::Io(error) => error,
-        BridgeError::Policy { .. } => {
-            io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
+        BridgeError::Policy {
+            ref action,
+            ref secret_id,
+            ref environment,
+            ..
+        } => {
+            let explanation = denial::explain(&denial::Request {
+                action,
+                secret: secret_id,
+                environment: environment.as_deref().unwrap_or("dev"),
+                workflow: None,
+                runner: "runner_local_process",
+            });
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{error}\n{explanation}"),
+            )
         }
         BridgeError::NotFound(_) | BridgeError::MissingSecretspec(_) => {
             io::Error::new(io::ErrorKind::NotFound, error.to_string())
