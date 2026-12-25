@@ -99,11 +99,11 @@ jobs:
         id: modules
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
-          # Offline, expo-doctor checks dependency versions against the version
-          # map bundled with the locked `expo` package instead of the newest
-          # published SDK patches, so upstream releases cannot fail this gate
-          # while real SDK mismatches still do. The weekly Expo SDK drift
-          # workflow runs the online check.
+          # Offline, the mobile SDK check compares dependency versions with the
+          # version map bundled with the locked `expo` package instead of the
+          # newest published SDK patches, so upstream releases cannot fail this
+          # gate while real SDK mismatches still do. expo-doctor needs live
+          # services and runs in the weekly Expo SDK drift workflow.
           EXPO_OFFLINE: "1"
         run: npm run test:modules
       - name: Root E2E

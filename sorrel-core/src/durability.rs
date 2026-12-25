@@ -3,6 +3,8 @@
 //! File contents must be synchronized separately. Non-Unix platforms retain
 //! file flushing and atomic rename without promising directory-entry flushing.
 
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::{io, path::Path};
 
 /// Flushes directories from `path` up through the configured `root`, child first.
@@ -36,9 +38,17 @@ fn flush_chain_with(
     root: Option<&Path>,
     flush: &dyn Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let cwd = std::env::current_dir()?;
-    let path = cwd.join(path);
-    let root = root.map(|root| cwd.join(root));
+    // A deleted working directory must not matter to a store opened by
+    // absolute path, so it is read only for relative ones.
+    let absolute = |path: &Path| -> io::Result<PathBuf> {
+        if path.is_absolute() {
+            Ok(path.to_owned())
+        } else {
+            Ok(std::env::current_dir()?.join(path))
+        }
+    };
+    let path = absolute(path)?;
+    let root = root.map(absolute).transpose()?;
     if root.as_ref().is_some_and(|root| {
         path.strip_prefix(root).map_or(true, |relative| {
             relative
