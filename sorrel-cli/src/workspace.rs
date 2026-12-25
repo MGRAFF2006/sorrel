@@ -537,7 +537,8 @@ fn write_bindings(
 fn check_recorded(target: &Layout, store: &sorrel_core::FileObjectStore) -> io::Result<()> {
     let root = &target.binding.root;
     let local = root.join(repo::SORREL_DIR);
-    if repo::merge_in_progress_at(root) || local.join(crate::restore::RESTORE_STATE_FILE).exists() {
+    if repo::merge_in_progress_at(root)? || local.join(crate::restore::RESTORE_STATE_FILE).exists()
+    {
         return Err(io::Error::other(format!(
             "an operation is unfinished in {}; run `sorrel status` there",
             repo::display_path(root)
