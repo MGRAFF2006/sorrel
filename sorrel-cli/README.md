@@ -393,7 +393,7 @@ any other, and the files of the workspace stay as they are until then. New files
 that the workspace ignores, and secrets that it or the directory protects, are left
 out; a file of the slice that has become a secret is refused. So is a new file if
 the snapshot has one with that name which the slice did not have, and a directory
-that was moved or whose `sorrel-slice.json` was edited. Recording again needs another `--name` and
+that was moved or whose `sorrel-slice.json` is not the one it was made with. Recording again needs another `--name` and
 makes a lane with all changes since the directory was made.
 
 ## Tools for agents (MCP)

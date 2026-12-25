@@ -379,10 +379,12 @@ pub fn record_selected_paths(
 /// Records what a directory with a copy of only the `files` of `base` holds now,
 /// over `base`. The configuration of the workspace at `root` says what is ignored
 /// or protected, since the copy need not have it. `excluded` are names at the top
-/// of the directory that do not belong to the copy.
+/// of the directory that do not belong to the copy. Nothing gets into `store` before
+/// all of it is checked; until then it is in `observed`, a preview over `store`.
 #[allow(clippy::too_many_arguments)]
 pub fn record_copied_files(
     store: &impl ObjectStore,
+    observed: &impl ObjectStore,
     root: impl AsRef<Path>,
     base: &ObjectId,
     files: &BTreeSet<PathBuf>,
@@ -401,17 +403,17 @@ pub fn record_copied_files(
     let mut selection = copied_paths_selection(store, &root, base, files, secret_registry)?;
     // Both the workspace and the copy may name secrets that are in the copy.
     let canonical = fs::canonicalize(directory).map_err(|error| config_io(directory, error))?;
+    let root = fs::canonicalize(&root).map_err(|error| config_io(root.as_ref(), error))?;
     let lowercase = PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase());
     let from_workspace = selection
         .protected_elsewhere
         .iter()
         .filter_map(|path| path.strip_prefix(&lowercase).ok().map(Path::to_owned));
     let mut in_copy: BTreeSet<_> = from_workspace.collect();
-    in_copy.extend(secret_provider_paths(
-        directory,
-        &canonical,
-        secret_registry,
-    )?);
+    // What the copy names may be meant for either place.
+    for at in [&canonical, &root] {
+        in_copy.extend(secret_provider_paths(directory, at, secret_registry)?);
+    }
     selection.protected.extend(in_copy);
     selection.validate_tracked_paths()?;
     let excluded = [".sorrel", ".git"]
@@ -420,7 +422,7 @@ pub fn record_copied_files(
         .map(std::ffi::OsString::from)
         .collect();
     let tree = write_tree_from_dir(
-        store,
+        observed,
         directory,
         Path::new(""),
         &excluded,
@@ -430,7 +432,7 @@ pub fn record_copied_files(
     )?;
     refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
     let mut found = BTreeSet::new();
-    collect_tracked(store, &tree.id, &mut found, &mut BTreeSet::new())?;
+    collect_tracked(observed, &tree.id, &mut found, &mut BTreeSet::new())?;
     for path in found.difference(files) {
         // Whoever made it could not know what it replaces.
         let replaces = recorded_directories.contains(path)
@@ -444,13 +446,14 @@ pub fn record_copied_files(
             ));
         }
     }
-    let current = write_snapshot(store, tree.id, options.clone())?.id;
+    let current = write_snapshot(observed, tree.id, options.clone())?.id;
     let selectors = files.union(&found).cloned().collect();
-    let result = record_selected_paths(store, store, base, &current, &selectors, options)?;
+    let checked = options.clone();
+    let result = record_selected_paths(observed, observed, base, &current, &selectors, checked)?.id;
+    crate::validate_snapshot_restore(observed, &result)?;
     // Configuration from the copy can name files that the copy does not have.
-    let root = fs::canonicalize(root).map_err(|error| config_io(directory, error))?;
-    validate_workspace_snapshot_secrets_at(store, &root, &result.id, secret_registry)?;
-    Ok(result)
+    validate_workspace_snapshot_secrets_at(observed, &root, &result, secret_registry)?;
+    record_selected_paths(store, observed, base, &current, &selectors, options)
 }
 
 fn select_entries(

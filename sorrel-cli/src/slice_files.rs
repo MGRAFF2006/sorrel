@@ -1,7 +1,7 @@
 //! `sorrel slice materialize`: the recorded files of a slice in a directory of
 //! their own, for a reader that needs no more than these.
 
-use crate::{repo, stack, workspace, CommandOutput};
+use crate::{preview::StatusPreview, repo, stack, workspace, CommandOutput};
 use clap::Args;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,8 +20,8 @@ use std::{
 
 const REPORT_VERSION: &str = "sorrel.slices.materialized.v0";
 const MANIFEST_VERSION: &str = "sorrel.slices.manifest.v0";
-/// Reports of the slices this repository made, by digest. What comes back is only
-/// understood with the report that was given out.
+/// What this repository gave out, by [`place`]. What comes back is only understood
+/// with the report that was given out for the directory.
 const REPORTS_DIR: &str = "materialized-slices";
 /// Says in the new directory what it is.
 const REPORT_FILE: &str = "sorrel-slice.json";
@@ -147,8 +147,6 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         "unresolvedImports": manifest.unresolved_imports,
     });
     fs::create_dir_all(repo::registry_dir(REPORTS_DIR))?;
-    let given_out = given_out(&report, &destination);
-    repo::write_registry_entry(REPORTS_DIR, &digest(&given_out)?, &given_out)?;
     // Nobody else writes to a directory with this name, so that all of it can be
     // removed again. The destination appears when it is complete.
     let mut name = std::ffi::OsString::from(".");
@@ -165,6 +163,9 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
             ));
         }
         repo::write_json_atomic(&partial.join(REPORT_FILE), &report)?;
+        // Replaces the one of an earlier slice at the same place.
+        let given_out = json!({ "directory": destination, "report": report });
+        repo::write_registry_entry(REPORTS_DIR, &place(&destination), &given_out)?;
         // Fails if somebody has put files there in the meantime.
         fs::rename(&partial, &destination)
     };
@@ -277,9 +278,13 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
         )));
     }
     // With another list of files, what the slice never had would count as removed.
-    let entry = repo::registry_dir(REPORTS_DIR)
-        .join(format!("{}.json", digest(&given_out(&found, &directory))?));
-    if !entry.is_file() {
+    let entry = repo::registry_dir(REPORTS_DIR).join(format!("{}.json", place(&directory)));
+    let given_out: Value = match fs::read(entry) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) => return Err(error),
+    };
+    if given_out["report"] != found {
         return Err(invalid(format!(
             "{REPORT_FILE} was changed, or {shown} is not where this repository made it; put both back as they were"
         )));
@@ -315,8 +320,10 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     options.created_at = repo::now_rfc3339();
     options.message = Some(args.message.clone());
     options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base)];
+    let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
     let result = record_copied_files(
         &store,
+        &preview,
         ".",
         &base,
         &files,
@@ -327,6 +334,7 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     )
     .map_err(io::Error::other)?
     .id;
+    preview.close()?;
     let change = create_change(
         &store,
         base,
@@ -369,15 +377,12 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     })
 }
 
-/// What is kept about a slice. Another slice of this repository has other files,
-/// so its report does not fit here.
-fn given_out(report: &Value, directory: &Path) -> Value {
-    json!({ "directory": directory, "report": report })
-}
-
-/// The same for any layout of the JSON.
-fn digest(value: &Value) -> io::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
+/// Names a canonical directory in the metadata.
+fn place(directory: &Path) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(directory.to_string_lossy().as_bytes())
+    )
 }
 
 /// The files in a directory, relative to it.

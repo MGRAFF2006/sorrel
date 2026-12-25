@@ -251,12 +251,16 @@ fn secrets_that_a_slice_names_itself_are_not_recorded() {
     fs::create_dir(context.join("private")).unwrap();
     fs::write(context.join("private/one"), "ONE=first-secret\n").unwrap();
     fs::write(context.join("private/two"), "TWO=second-secret\n").unwrap();
+    // As it will be called in the workspace.
+    fs::write(context.join("private/three"), "THREE=third-secret\n").unwrap();
+    let three = root.canonicalize().unwrap().join("private/three");
     let two = context.canonicalize().unwrap().join("private/two");
     fs::write(
         context.join("sorrel.secrets.yml"),
         format!(
-            "secretRefs:\n  - id: one\n    provider: dotenv:private/one\n  - id: two\n    provider: dotenv:{}\n",
-            two.display()
+            "secretRefs:\n  - id: one\n    provider: dotenv:private/one\n  - id: two\n    provider: dotenv:{}\n  - id: three\n    provider: dotenv:{}\n",
+            two.display(),
+            three.display()
         ),
     )
     .unwrap();
@@ -317,6 +321,21 @@ fn the_report_of_another_slice_does_not_count() {
     )
     .unwrap();
     fail(root, &RECORD, "was changed");
+
+    // Nor does the one of a slice that was there before.
+    let larger = dir.path().join("larger");
+    let report = fs::read(larger.join("sorrel-slice.json")).unwrap();
+    fs::remove_dir_all(&larger).unwrap();
+    fs::write(
+        dir.path().join("slice.json"),
+        manifest(&[INDEX, DEP]).to_string(),
+    )
+    .unwrap();
+    ok(root, &args);
+    let record = ["slice", "record", "../larger", "-m", "smaller"];
+    fail(root, &record, "no changes");
+    fs::write(larger.join("sorrel-slice.json"), report).unwrap();
+    fail(root, &record, "was changed");
 }
 
 #[test]
@@ -353,6 +372,10 @@ fn a_slice_cannot_declare_a_recorded_file_secret() {
     )
     .unwrap();
     fail(root, &RECORD, "app/src/other.ts");
+    // Neither can it be used with a name that cannot be restored.
+    fs::remove_file(context.join("sorrel.secrets.yml")).unwrap();
+    fs::write(context.join(".sorrel."), "").unwrap();
+    fail(root, &RECORD, ".sorrel.");
     let lanes = ok(root, &["lane", "list"]);
     assert_eq!(lanes["objects"].as_array().unwrap().len(), 1);
 }
