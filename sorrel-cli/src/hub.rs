@@ -261,7 +261,13 @@ fn printable(text: &str, bearer_token: Option<&str>, max_chars: usize) -> String
     };
     let neutral: String = redacted
         .chars()
-        .map(|c| if is_unsafe_display_char(c) { ' ' } else { c })
+        .map(|c| {
+            if crate::repo::is_unsafe_display_char(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let neutral = neutral.trim();
     let mut shown: String = neutral.chars().take(max_chars).collect();
@@ -269,14 +275,6 @@ fn printable(text: &str, bearer_token: Option<&str>, max_chars: usize) -> String
         shown.push('…');
     }
     shown
-}
-
-fn is_unsafe_display_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-        )
 }
 
 #[cfg(test)]

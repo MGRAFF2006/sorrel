@@ -41,6 +41,31 @@ pub fn materialize_workspace_snapshot_with_registry(
     options: SnapshotOptions,
     secret_registry: Option<&Path>,
 ) -> SnapshotResult<Snapshot> {
+    let (snapshot, unrecordable) =
+        preview_workspace_snapshot(store, root, baseline, stat_cache, options, secret_registry)?;
+    refuse_unrecordable(unrecordable)?;
+    Ok(snapshot)
+}
+
+fn refuse_unrecordable(paths: Vec<crate::UnrecordablePath>) -> SnapshotResult<()> {
+    if paths.is_empty() {
+        Ok(())
+    } else {
+        Err(SnapshotError::Unrecordable { paths })
+    }
+}
+
+/// Like [`materialize_workspace_snapshot_with_registry`], for showing the state
+/// of a workspace: paths a snapshot cannot represent are left out and returned
+/// instead of failing. Do not record the result as the workspace's content.
+pub fn preview_workspace_snapshot(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    baseline: Option<&ObjectId>,
+    stat_cache: Option<&mut StatCache>,
+    options: SnapshotOptions,
+    secret_registry: Option<&Path>,
+) -> SnapshotResult<(Snapshot, Vec<crate::UnrecordablePath>)> {
     let root = root.as_ref();
     let mut selection =
         WorkspaceSelection::load_with_registry(store, root, baseline, secret_registry)?;
@@ -60,7 +85,8 @@ pub fn materialize_workspace_snapshot_with_registry(
     if let Some(cache) = stat_cache {
         cache.retain(&paths_seen);
     }
-    write_snapshot(store, tree.id, options)
+    let snapshot = write_snapshot(store, tree.id, options)?;
+    Ok((snapshot, selection.unrecordable))
 }
 
 /// Records literal files or directory subtrees over `baseline`, preserving every
@@ -153,6 +179,7 @@ pub fn materialize_workspace_snapshot_paths_with_registry(
         Some(&mut paths_seen),
         Some(&mut selection),
     )?;
+    refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
     let base = read_snapshot(store, baseline)?;
     let tree = overlay_selected_tree(
         store,
@@ -420,7 +447,8 @@ fn explain_path(
     let is_directory = info.as_ref().is_some_and(|info| info.is_dir());
     let supported_type = info
         .as_ref()
-        .is_none_or(|info| info.is_dir() || info.is_file());
+        .is_none_or(|info| info.is_dir() || info.is_file())
+        && relative.to_str().is_some();
     // Missing tracked directories still need directory-only ignore rules. Keep
     // is_directory below as an observation of the current filesystem.
     let rule_is_directory =
@@ -465,6 +493,8 @@ pub(crate) struct WorkspaceSelection {
     protected: BTreeSet<PathBuf>,
     rules: BTreeMap<PathBuf, Gitignore>,
     ignored_directories: BTreeSet<PathBuf>,
+    /// Visible paths the walk skipped because a snapshot cannot hold them.
+    pub(crate) unrecordable: Vec<crate::UnrecordablePath>,
 }
 
 impl WorkspaceSelection {
@@ -491,6 +521,7 @@ impl WorkspaceSelection {
             protected: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
+            unrecordable: Vec::new(),
         };
         selection.load_providers(secret_registry)?;
         if let Some(id) = baseline {
@@ -630,6 +661,7 @@ impl WorkspaceSelection {
             protected: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
+            unrecordable: Vec::new(),
         }
     }
 

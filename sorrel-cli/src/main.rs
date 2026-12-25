@@ -15,13 +15,14 @@ use sorrel_core::{
     create_change, create_lane, create_stack, git_branch_tip, git_checkout_root,
     git_current_branch, git_export_recorded, git_import, git_recover_export, is_descendant,
     materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
-    parse_object_id_hex, read_conflict, read_merge_result, read_snapshot, read_snapshot_files,
-    read_stack, read_tree, restore_snapshot_to_directory, snapshot_diff, validate_snapshot_restore,
-    validate_workspace_snapshot_secrets_during_merge, write_snapshot, write_tree, ChangeOptions,
-    ConflictType, EntryMode, ExportResult, FileObjectStore, GitExportOptions, GitImportOptions,
-    ImportResult, ImportedCommit, LaneOptions, MergeOptions, ObjectId, ObjectKind, ObjectRef,
-    ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions,
-    StackOptions, StatCache, Visibility,
+    parse_object_id_hex, preview_workspace_snapshot, read_conflict, read_merge_result,
+    read_snapshot, read_snapshot_files, read_stack, read_tree, restore_snapshot_to_directory,
+    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
+    write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
+    FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, ObjectStoreError,
+    ObjectStoreResult, PathChangeKind, Principal, SnapshotError, SnapshotOptions, StackOptions,
+    StatCache, UnrecordablePath, UnrecordableReason, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -594,10 +595,25 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("sorrel: {error}");
+            eprintln!("sorrel: {}", neutralize_message(&error.to_string()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Escapes characters in an error, such as those of a file name it quotes, that
+/// a terminal would act on. Line breaks belong to the message.
+fn neutralize_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if c != '\n' && c != '\t' && repo::is_unsafe_display_char(c) {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
@@ -1063,6 +1079,8 @@ fn status_output() -> io::Result<CommandOutput> {
         0
     };
 
+    let mut unrecordable = Vec::new();
+    let mut only_unrecordable = false;
     let (mut worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
         head_snapshot_id(head)
             .transpose()
@@ -1072,8 +1090,9 @@ fn status_output() -> io::Result<CommandOutput> {
             let (_, base_id) = result?;
             let mut stat_cache = repo::load_stat_cache();
             let preview = StatusPreview::new(&store)?;
-            let current =
-                materialize_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
+            let (current, skipped) =
+                preview_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
+            unrecordable = skipped;
             let diff = to_io(snapshot_diff(&preview, &base_id, &current))?;
             // Changed paths may reference preview-only blobs. Keep cache entries
             // only for unchanged files whose content remains in the durable store.
@@ -1089,7 +1108,8 @@ fn status_output() -> io::Result<CommandOutput> {
             preview.close()?;
             repo::save_stat_cache(&stat_cache)?;
             let (changes, total) = diff_json(&diff);
-            let dirty = total > 0;
+            only_unrecordable = total == 0;
+            let dirty = total > 0 || !unrecordable.is_empty();
             (
                 json!({ "dirty": dirty, "changes": changes, "conflicts": conflicts, "mergeInProgress": merge_in_progress }),
                 dirty,
@@ -1116,7 +1136,11 @@ fn status_output() -> io::Result<CommandOutput> {
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
     }
-    if dirty {
+    worktree_json["unrecordable"] = unrecordable_json(&unrecordable);
+    if !unrecordable.is_empty() {
+        human.push_str(&format!("\n\n{}", unrecordable_human(&unrecordable)));
+    }
+    if dirty && !only_unrecordable {
         human.push_str(&status_changes_human(
             &worktree_json["changes"],
             merge_in_progress,
@@ -1314,7 +1338,7 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
     };
     let fact =
         |value: Option<bool>| value.map_or("unknown", |value| if value { "true" } else { "false" });
-    let human = format!("{state}: {}\ntracked={} ignored={} protected={} metadata={} exists={} directory={} supportedType={}", explanation.path.display(), explanation.tracked, explanation.ignored, explanation.protected, explanation.metadata, fact(explanation.exists), fact(explanation.is_directory), fact(explanation.supported_type));
+    let human = format!("{state}: {}\ntracked={} ignored={} protected={} metadata={} exists={} directory={} supportedType={}", repo::display_path(&explanation.path), explanation.tracked, explanation.ignored, explanation.protected, explanation.metadata, fact(explanation.exists), fact(explanation.is_directory), fact(explanation.supported_type));
     let mut json = serde_json::to_value(&explanation)?;
     json["command"] = json!("path explain");
     json["mocked"] = json!(false);
@@ -1333,7 +1357,7 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
 
     // Snapshot the current working tree (minus `.sorrel/`) and diff vs HEAD.
     // Diff is a read-only view and does not persist the stat cache.
-    let current = materialize_worktree(&store, &repo_id, None, &[], None)?;
+    let (current, unrecordable) = preview_worktree(&store, &repo_id, None, &[], None)?;
     let diff = to_io(snapshot_diff(&store, &base_id, &current))?;
 
     let base_files = to_io(read_snapshot_files(&store, &base_id))?;
@@ -1355,7 +1379,10 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         let old_bytes = base_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = current_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
 
-        let header = format!("diff --sorrel {path_str} ({kind})\n");
+        let header = format!(
+            "diff --sorrel {} ({kind})\n",
+            repo::quote_path_for_terminal(&path_str)
+        );
         let (mut file_json, mut file_human) = match (
             std::str::from_utf8(old_bytes),
             std::str::from_utf8(new_bytes),
@@ -1426,8 +1453,11 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         human.push_str(&file_human);
     }
 
-    if files_json.is_empty() {
+    if files_json.is_empty() && unrecordable.is_empty() {
         human = "No changes against HEAD".to_owned();
+    }
+    if !unrecordable.is_empty() {
+        human.push_str(&unrecordable_human(&unrecordable));
     }
 
     Ok(CommandOutput {
@@ -1436,7 +1466,8 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
             "mocked": false,
             "repoId": repo_id,
             "baseSnapshot": { "kind": "Snapshot", "id": base_id.to_hex() },
-            "files": files_json
+            "files": files_json,
+            "unrecordable": unrecordable_json(&unrecordable)
         }),
         human: human.trim_end().to_owned(),
     })
@@ -2928,7 +2959,7 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     if !left_in_place.is_empty() {
         human.push_str(&format!(
             "; this merge was started by an older Sorrel that did not record which files it wrote, so these incoming paths were left in place for review: {}",
-            left_in_place.join(", ")
+            display_paths(&left_in_place)
         ));
     }
     Ok(CommandOutput {
@@ -3059,7 +3090,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     if !ambiguous.is_empty() {
         return Err(io::Error::other(format!(
             "cannot abort: this merge was started by an older Sorrel that did not record which files it deleted, and these paths the incoming lane deletes now differ from HEAD, so they may be files you created: {}; move them aside and run `sorrel merge --abort` again (the working tree and merge state were left unchanged)",
-            ambiguous.join(", ")
+            display_paths(&ambiguous)
         )));
     }
     // Use the snapshot diff so mode-only changes (for example `chmod +x`)
@@ -3218,7 +3249,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "--resolved path is not a pending conflict: {}",
-                    path.display()
+                    repo::display_path(path)
                 ),
             ));
         }
@@ -3226,7 +3257,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     }
     let missing: Vec<_> = nontext_paths
         .difference(&acknowledged)
-        .map(|path| path.display().to_string())
+        .map(|path| repo::display_path(path))
         .collect();
     if !missing.is_empty() {
         return Err(io::Error::other(format!("non-text conflicts need explicit acknowledgment: {}; choose each file's contents or deletion, then repeat --resolved <path> for every listed path with --continue", missing.join(", "))));
@@ -3236,7 +3267,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     if !remaining.is_empty() {
         return Err(io::Error::other(format!(
             "unresolved conflict markers in: {}; remove markers before --continue",
-            remaining.join(", ")
+            display_paths(&remaining)
         )));
     }
 
@@ -3479,7 +3510,7 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             message,
         })?;
 
-        let listed = paths.join(", ");
+        let listed = display_paths(&paths);
         return Err(io::Error::other(format!(
             "merge conflicts in: {listed}; fix text markers and acknowledge every binary or modify/delete path with `sorrel merge --continue --resolved <path>` (repeat --resolved), or `sorrel merge --abort`"
         )));
@@ -3645,7 +3676,7 @@ fn restore_worktree_to_snapshot(
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(io::Error::other(format!(
                         "refusing to restore through symlink {}",
-                        ancestor.display()
+                        repo::display_path(ancestor)
                     )));
                 }
                 Ok(metadata)
@@ -3653,7 +3684,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "restore path is blocked by {}",
-                        ancestor.display()
+                        repo::display_path(ancestor)
                     )));
                 }
                 Ok(metadata)
@@ -3665,7 +3696,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "restore directory is blocked by an untracked or ignored path: {}",
-                        path.display()
+                        repo::display_path(path)
                     )));
                 }
                 Ok(metadata)
@@ -3675,7 +3706,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "tracked file is blocked by {}",
-                        path.display()
+                        repo::display_path(path)
                     )));
                 }
                 Ok(_) => {}
@@ -3697,7 +3728,7 @@ fn restore_worktree_to_snapshot(
             Ok(metadata) if !metadata.is_file() || !current_files.contains_key(path) => {
                 return Err(io::Error::other(format!(
                     "restore would overwrite an untracked or ignored path: {}",
-                    path.display()
+                    repo::display_path(path)
                 )));
             }
             Ok(metadata) => {
@@ -3707,7 +3738,7 @@ fn restore_worktree_to_snapshot(
                     if metadata.nlink() > 1 {
                         return Err(io::Error::other(format!(
                             "restore would modify a hard-linked file: {}",
-                            path.display()
+                            repo::display_path(path)
                         )));
                     }
                 }
@@ -3751,7 +3782,7 @@ fn validate_directory_replacement(
     if !current_paths.contains(path) {
         return Err(io::Error::other(format!(
             "restore would overwrite an untracked or ignored path: {}",
-            path.display()
+            repo::display_path(path)
         )));
     }
     for entry in fs::read_dir(path)? {
@@ -3762,7 +3793,7 @@ fn validate_directory_replacement(
         } else if !entry.file_type()?.is_file() || !removed.contains(&child) {
             return Err(io::Error::other(format!(
                 "restore would overwrite an untracked or ignored path: {}",
-                child.display()
+                repo::display_path(&child)
             )));
         }
     }
@@ -4479,6 +4510,25 @@ fn materialize_worktree(
     parents: &[ObjectId],
     stat_cache: Option<&mut StatCache>,
 ) -> io::Result<ObjectId> {
+    let (snapshot, unrecordable) = preview_worktree(store, repo_id, message, parents, stat_cache)?;
+    if unrecordable.is_empty() {
+        Ok(snapshot)
+    } else {
+        to_io(Err(SnapshotError::Unrecordable {
+            paths: unrecordable,
+        }))
+    }
+}
+
+/// Like [`materialize_worktree`], but returns paths no snapshot can hold instead
+/// of failing. Only for showing the working tree.
+fn preview_worktree(
+    store: &impl ObjectStore,
+    repo_id: &str,
+    message: Option<String>,
+    parents: &[ObjectId],
+    stat_cache: Option<&mut StatCache>,
+) -> io::Result<(ObjectId, Vec<UnrecordablePath>)> {
     let mut options = SnapshotOptions::new(repo_id.to_owned());
     options.created_at = repo::now_rfc3339();
     options.message = message;
@@ -4498,7 +4548,7 @@ fn materialize_worktree(
             .transpose()?
             .flatten(),
     };
-    let snapshot = to_io(materialize_workspace_snapshot_with_registry(
+    let (snapshot, unrecordable) = to_io(preview_workspace_snapshot(
         store,
         Path::new("."),
         baseline.as_ref(),
@@ -4506,7 +4556,7 @@ fn materialize_worktree(
         options,
         Some(&repo::registry_dir(repo::SECRETS_DIR)),
     ))?;
-    Ok(snapshot.id)
+    Ok((snapshot.id, unrecordable))
 }
 
 /// Renders a `SnapshotDiff` into grouped added/modified/deleted path lists.
@@ -4527,6 +4577,41 @@ fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
         json!({ "added": added, "modified": modified, "deleted": deleted }),
         total,
     )
+}
+
+fn display_paths(paths: &[String]) -> String {
+    let quoted: Vec<_> = paths
+        .iter()
+        .map(|path| repo::quote_path_for_terminal(path))
+        .collect();
+    quoted.join(", ")
+}
+
+/// Paths of the working tree that no snapshot can hold, for `status` and
+/// `diff`. JSON keeps the name as text, which is lossy when it is not Unicode.
+fn unrecordable_json(paths: &[UnrecordablePath]) -> Value {
+    paths
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.path.to_string_lossy(),
+                "reason": match entry.reason {
+                    UnrecordableReason::InvalidName => "invalid-name",
+                    UnrecordableReason::SymbolicLink => "symbolic-link",
+                    UnrecordableReason::SpecialFile => "special-file",
+                },
+            })
+        })
+        .collect()
+}
+
+fn unrecordable_human(paths: &[UnrecordablePath]) -> String {
+    let mut text = String::from("Cannot be recorded:");
+    for path in paths {
+        text.push_str(&format!("\n  {path}"));
+    }
+    text.push_str("\nRename or remove them, or list them in `.sorrelignore`.");
+    text
 }
 
 /// Human `status` detail: every unrecorded path with its change kind, then the

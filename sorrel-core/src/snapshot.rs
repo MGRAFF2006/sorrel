@@ -77,6 +77,16 @@ pub enum SnapshotError {
         path: PathBuf,
     },
 
+    /// The working tree has visible paths that a snapshot cannot represent.
+    #[error(
+        "{}; rename or remove them, or list them in `.sorrelignore`",
+        UnrecordablePath::describe(paths)
+    )]
+    Unrecordable {
+        /// Every such path.
+        paths: Vec<UnrecordablePath>,
+    },
+
     /// A secret-provider file is already present in the tracked snapshot.
     #[error("protected secret file {} is already tracked; back up the workspace, rotate exposed credentials, and create a clean workspace before snapshotting", path.display())]
     TrackedSecret { path: PathBuf },
@@ -99,6 +109,45 @@ impl SnapshotError {
             path: path.into(),
             source,
         }
+    }
+}
+
+/// A working-tree path that a snapshot cannot represent.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct UnrecordablePath {
+    /// Workspace-relative path.
+    pub path: PathBuf,
+    /// Why it cannot be recorded.
+    pub reason: UnrecordableReason,
+}
+
+/// Why a working-tree path cannot be recorded.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum UnrecordableReason {
+    /// The name is not valid Unicode.
+    InvalidName,
+    /// The path is a symbolic link.
+    SymbolicLink,
+    /// The path is neither a regular file nor a directory.
+    SpecialFile,
+}
+
+impl UnrecordablePath {
+    fn describe(paths: &[Self]) -> String {
+        let list: Vec<_> = paths.iter().map(ToString::to_string).collect();
+        format!("cannot record {}", list.join(", "))
+    }
+}
+
+/// The path is escaped, so it stays on one line and readable in a terminal.
+impl std::fmt::Display for UnrecordablePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reason = match self.reason {
+            UnrecordableReason::InvalidName => "the name is not valid Unicode",
+            UnrecordableReason::SymbolicLink => "symbolic link",
+            UnrecordableReason::SpecialFile => "not a regular file or directory",
+        };
+        write!(f, "{:?} ({reason})", self.path)
     }
 }
 
@@ -722,10 +771,7 @@ pub(crate) fn write_tree_from_dir(
         if is_root && excluded_root_names.contains(&child.file_name()) {
             continue;
         }
-        let name = file_name_to_string(&child.file_name(), &child_path)?;
-        let relative_path = relative_dir.join(&name);
-        validate_relative_path(&relative_path)?;
-
+        let relative_path = relative_dir.join(child.file_name());
         let file_type = child
             .file_type()
             .map_err(|source| SnapshotError::io(&child_path, source))?;
@@ -734,7 +780,25 @@ pub(crate) fn write_tree_from_dir(
             if !selection.allows(&relative_path, file_type.is_dir())? {
                 continue;
             }
+            let reason = if child.file_name().to_str().is_none() {
+                Some(UnrecordableReason::InvalidName)
+            } else if file_type.is_symlink() {
+                Some(UnrecordableReason::SymbolicLink)
+            } else if !file_type.is_dir() && !file_type.is_file() {
+                Some(UnrecordableReason::SpecialFile)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                selection.unrecordable.push(UnrecordablePath {
+                    path: relative_path,
+                    reason,
+                });
+                continue;
+            }
         }
+        let name = file_name_to_string(&child.file_name(), &child_path)?;
+        validate_relative_path(&relative_path)?;
 
         if file_type.is_dir() {
             let child_tree = write_tree_from_dir(

@@ -1278,13 +1278,24 @@ pub fn display_path(path: &Path) -> String {
     quote_path_for_terminal(&text)
 }
 
+/// Whether a terminal could act on `c` or reorder the text around it: control
+/// characters, line separators and bidirectional formatting characters.
+#[must_use]
+pub fn is_unsafe_display_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn needs_terminal_quoting(c: char) -> bool {
-    c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}')
+    is_unsafe_display_char(c) || matches!(c, '"' | '\\')
 }
 
 /// Render a path as exactly one unambiguous terminal row. Paths with line
 /// breaks, other control characters (including ESC), Unicode line separators,
-/// `"` or `\` are wrapped in double quotes with C-style escapes, similar to
+/// bidirectional formatting characters, `"` or `\` are wrapped in double quotes with C-style escapes, similar to
 /// Git's path quoting; other paths, including non-ASCII ones, print verbatim.
 /// JSON output keeps the original path.
 #[must_use]
