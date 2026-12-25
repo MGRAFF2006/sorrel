@@ -944,6 +944,25 @@ pub fn git_map_path() -> PathBuf {
     sorrel_dir().join(GIT_MAP_FILE)
 }
 
+/// What the Git bridge reads from `.sorrel/git-map.json`. An entry of `commits`
+/// counts more than one of `gitToSnapshot`.
+#[derive(serde::Deserialize)]
+pub struct GitMap {
+    #[serde(default, rename = "gitToSnapshot")]
+    pub git_to_snapshot: Value,
+    #[serde(default)]
+    pub commits: Value,
+}
+
+impl GitMap {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        // Serde skips legacy `previous` archives iteratively instead of building
+        // their recursive Value trees. Keep normal limits on the fields we use.
+        serde_json::from_reader(io::BufReader::new(fs::File::open(path)?))
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
 /// Path to the in-progress merge state file (`.sorrel/MERGE_STATE`).
 #[must_use]
 pub fn merge_state_path() -> PathBuf {
@@ -2104,6 +2123,16 @@ pub fn create_checkpoint(name: &str, head: &Head) -> io::Result<Checkpoint> {
 pub fn load_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     ensure_heads_migrated()?;
     read_lane_head(lane_id)
+}
+
+/// Like [`load_lane_head`], for showing it: does not create missing lane heads,
+/// which so old a workspace knows for the active lane only.
+pub fn shown_lane_head(lane_id: &str) -> io::Result<Option<String>> {
+    if heads_dir().is_dir() || crate::workspace::current().is_some() {
+        return read_lane_head(lane_id);
+    }
+    let head = load_head_raw()?.filter(|head| head.lane == lane_id);
+    Ok(head.map(|head| head.snapshot))
 }
 
 /// Like [`load_lane_head`], but never creates missing lane heads.

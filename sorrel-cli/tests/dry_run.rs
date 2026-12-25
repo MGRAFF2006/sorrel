@@ -101,6 +101,9 @@ fn a_merge_preview_tells_how_it_would_end() {
     assert_eq!(clash["outcome"], "conflicts");
     assert_eq!(clash["conflicts"], json!(["a.txt"]));
     assert_eq!(clash["diff"]["added"], json!(["c.txt"]));
+    // It would get markers.
+    assert_eq!(clash["diff"]["modified"], json!(["a.txt"]));
+    assert_eq!(clash["changedPaths"], 2);
 
     // The real ones do that.
     let merged = ok(root, &["merge", "clean"]);
@@ -154,7 +157,7 @@ fn a_preview_refuses_when_the_result_could_not_be_published() {
     let last = last.max().unwrap();
     let saved = fs::read(&last).unwrap();
     fs::write(&last, "{}").unwrap();
-    for lane in ["ahead", "clean"] {
+    for lane in ["ahead", "clean", "clash"] {
         let error = fail(root, &["merge", lane]);
         assert_eq!(fail(root, &["merge", lane, "--dry-run"]), error);
     }
@@ -171,7 +174,11 @@ fn a_preview_does_not_repair_missing_lane_heads() {
     let dir = lanes();
     let root = dir.path();
     ok(root, &["checkpoint", "create", "main"]);
+    let listed = ok(root, &["lane", "list"]);
     fs::rename(root.join(".sorrel/heads"), root.join(".sorrel/saved")).unwrap();
+    // Left by a command that was stopped before it changed anything.
+    fs::create_dir(root.join(".sorrel/restore-saved")).unwrap();
+    fs::write(root.join(".sorrel/restore-saved/a.txt"), "x").unwrap();
     let before = everything(root);
     for args in [
         &["lane", "switch", "clash"][..],
@@ -182,5 +189,13 @@ fn a_preview_does_not_repair_missing_lane_heads() {
         let error = fail(root, &[args, &["--dry-run"]].concat());
         assert!(error.contains(".sorrel/heads"), "{error}");
     }
+    assert!(!sorrel(root, &["doctor"]).status.success());
     assert!(everything(root) == before);
+    // Showing lanes does not either.
+    let active = |lanes: &Value| {
+        let lanes = lanes["objects"].as_array().unwrap();
+        lanes.iter().find(|lane| lane["active"] == true).cloned()
+    };
+    assert_eq!(active(&ok(root, &["lane", "list"])), active(&listed));
+    assert!(!root.join(".sorrel/heads").exists());
 }

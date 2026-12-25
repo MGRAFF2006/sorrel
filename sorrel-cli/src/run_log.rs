@@ -44,6 +44,12 @@ pub struct RunManifest {
     pub principal: String,
     pub workflow_id: Option<String>,
     pub job_name: Option<String>,
+    /// The workflow file as it was given, and a digest of what the job does, to
+    /// tell jobs of the same name apart. Missing in runs of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_digest: Option<String>,
     pub status: String,
     pub exit_code: Option<i32>,
     pub injected_secrets: Vec<String>,

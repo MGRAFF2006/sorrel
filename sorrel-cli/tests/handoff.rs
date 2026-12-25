@@ -117,6 +117,14 @@ fn an_imported_lane_can_be_handed_over() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     ok(root, &["git", "import", source.path().to_str().unwrap()]);
+    ok(root, &["doctor"]);
+    let map = root.join(".sorrel/git-map.json");
+    let saved = fs::read(&map).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&saved).unwrap();
+    damaged["commits"][0]["snapshot"] = "0".repeat(64).into();
+    fs::write(&map, damaged.to_string()).unwrap();
+    assert!(!sorrel(root, &["doctor"]).status.success());
+    fs::write(&map, saved).unwrap();
     let made = ok(root, &["handoff", "create", "--task", "x"]);
     let handoff = &made["handoff"];
     assert_eq!(handoff["changes"].as_array().unwrap().len(), 1);
@@ -175,4 +183,36 @@ fn work_can_be_described_since_a_merged_lane() {
     // The merge and `ours`, not `base`, which the other lane had too.
     assert_eq!(handoff["changes"].as_array().unwrap().len(), 2);
     assert_eq!(handoff["paths"], json!([{"path": "ours", "kind": "added"}]));
+}
+
+/// Jobs can have the same name in several files.
+#[test]
+fn another_job_does_not_replace_a_failed_one() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let workflow = |file: &str, command: &str| {
+        let text = format!("jobs:\n  test:\n    command: {command}\n");
+        fs::write(root.join(file), text).unwrap();
+    };
+    workflow("sorrel.workflow.yml", "exit 1");
+    workflow("other.yml", "echo ok");
+    ok(root, &["change", "create", "-m", "base"]);
+    assert!(!sorrel(root, &["workflow", "run", "test"]).status.success());
+    for _ in 0..2 {
+        ok(root, &["workflow", "run", "test", "--file", "other.yml"]);
+    }
+    let made = ok(root, &["handoff", "create", "--task", "x"]);
+    let runs = made["handoff"]["verification"].as_array().unwrap();
+    let results: Vec<_> = runs
+        .iter()
+        .map(|run| (&run["file"], &run["status"]))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (&json!("other.yml"), &json!("completed")),
+            (&json!("sorrel.workflow.yml"), &json!("failed")),
+        ]
+    );
 }

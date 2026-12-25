@@ -321,7 +321,8 @@ pub fn check(
     to: &ObjectId,
     files: &Contents,
 ) -> io::Result<()> {
-    plan(store, (from, to), files, true).map(|_| ())
+    plan(store, (from, to), files, true)?;
+    repo::load_operations().map(|_| ())
 }
 
 /// Restores `to` over `from`, writes `files` and calls `commit`, which must

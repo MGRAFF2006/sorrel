@@ -83,6 +83,9 @@ struct Verification {
     run: String,
     workflow: Option<String>,
     job: Option<String>,
+    /// The workflow file, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
     status: String,
     exit_code: Option<i32>,
     finished_at: Option<String>,
@@ -219,7 +222,7 @@ fn show(id: &str) -> io::Result<CommandOutput> {
                 format!("handoff `{id}` not found; see `sorrel handoff list`"),
             )
         })?;
-    let now = repo::load_lane_head(&handoff.lane.id)?.unwrap_or_default();
+    let now = repo::shown_lane_head(&handoff.lane.id)?.unwrap_or_default();
     Ok(CommandOutput {
         human: handoff.text(&now),
         json: json!({
@@ -274,7 +277,13 @@ impl Handoff {
         section("Paths", self.paths.iter().map(path).collect());
         let run = |run: &Verification| {
             let job = run.job.as_deref().unwrap_or("?");
-            format!("{}  {}  {}", printable(job), run.status, run.run)
+            let file = run
+                .file
+                .as_deref()
+                .filter(|file| *file != "sorrel.workflow.yml");
+            let file = file.map(|file| format!(" ({})", repo::quote_path_for_terminal(file)));
+            let file = file.unwrap_or_default();
+            format!("{}{file}  {}  {}", printable(job), run.status, run.run)
         };
         let runs: Vec<_> = self.verification.iter().map(run).collect();
         section(
@@ -376,11 +385,19 @@ fn verification() -> io::Result<Vec<Verification>> {
     let mut found = Vec::new();
     // Newest first.
     for run in run_log::testing_head()? {
-        if jobs.insert((run.workflow_id.clone(), run.job_name.clone())) {
+        // Only the same job again replaces an earlier result.
+        let job = (
+            run.workflow_id.clone(),
+            run.job_name.clone(),
+            run.workflow_file.clone(),
+            run.job_digest,
+        );
+        if jobs.insert(job) {
             found.push(Verification {
                 run: run.id,
                 workflow: run.workflow_id,
                 job: run.job_name,
+                file: run.workflow_file,
                 status: run.status,
                 exit_code: run.exit_code,
                 finished_at: run.finished_at,

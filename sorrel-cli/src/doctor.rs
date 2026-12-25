@@ -150,9 +150,16 @@ impl Doctor {
         self.changes_index(&common.join(repo::CHANGES_INDEX_FILE));
         let map = common.join(repo::GIT_MAP_FILE);
         if map.exists() {
-            match read_json(&map) {
+            match repo::GitMap::read(&map) {
                 Ok(map) => {
-                    for (sha, snapshot) in map["gitToSnapshot"].as_object().into_iter().flatten() {
+                    let by_sha = map.git_to_snapshot.as_object().into_iter().flatten();
+                    let by_sha = by_sha.map(|(sha, snapshot)| (sha.as_str(), snapshot));
+                    let commits = map.commits.as_array().into_iter().flatten();
+                    let commits = commits.map(|commit| {
+                        let sha = commit["gitSha"].as_str().unwrap_or("?");
+                        (sha, &commit["snapshot"])
+                    });
+                    for (sha, snapshot) in by_sha.chain(commits) {
                         self.root(
                             snapshot.as_str().unwrap_or_default(),
                             format!("Git commit {sha}"),

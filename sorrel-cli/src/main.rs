@@ -20,9 +20,9 @@ use sorrel_core::{
     snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
     write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
     FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
-    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal,
-    SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason,
-    Visibility,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChange, PathChangeKind,
+    Principal, SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath,
+    UnrecordableReason, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -859,18 +859,25 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } if !repo::is_initialized() => Some(args),
         _ => None,
     };
-    if only_checks(&command) && (restore::is_pending() || repo::metadata_transaction_pending()) {
-        return Err(io::Error::other(
-            "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
-        ));
+    let refuse_if_interrupted = || {
+        if restore::is_pending() || repo::metadata_transaction_pending() {
+            return Err(io::Error::other(
+                "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
+            ));
+        }
+        Ok(())
+    };
+    let only_checks = only_checks(&command);
+    if only_checks {
+        refuse_if_interrupted()?;
     }
-    if only_checks(&command)
+    if only_checks
         && !matches!(&command, Commands::Doctor)
         && repo::is_initialized()
         && !repo::heads_dir().is_dir()
     {
         return Err(io::Error::other(
-            "`.sorrel/heads` is missing, and a preview does not create it; `sorrel lane list` does, for the active lane",
+            "`.sorrel/heads` is missing, and a preview does not create it; commands that change something do, for the active lane",
         ));
     }
     let preflight_under_lock = root.join("write.lock").exists();
@@ -888,7 +895,10 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
-    if workspace_lock.is_some() {
+    if only_checks {
+        // Whatever had the lock may have stopped meanwhile.
+        refuse_if_interrupted()?;
+    } else if workspace_lock.is_some() {
         undo_interrupted_change(&command)?;
     }
     if let Some(args) = first_git_import {
@@ -1074,10 +1084,24 @@ fn preview_output(
     store: &FileObjectStore,
     command: &str,
     (from, to): (&ObjectId, &ObjectId),
+    written: &restore::Contents,
     details: Value,
     summary: &str,
 ) -> io::Result<CommandOutput> {
-    let diff = to_io(snapshot_diff(store, from, to))?;
+    let mut diff = to_io(snapshot_diff(store, from, to))?;
+    // Files that get conflict markers are in no snapshot.
+    for path in written.keys() {
+        if diff.changes.iter().all(|change| change.path != *path) {
+            diff.changes.push(PathChange {
+                path: path.clone(),
+                kind: match fs::symlink_metadata(path) {
+                    Ok(_) => PathChangeKind::Modified,
+                    Err(_) => PathChangeKind::Added,
+                },
+            });
+        }
+    }
+    diff.changes.sort_by(|one, other| one.path.cmp(&other.path));
     let (changes, total) = diff_json(&diff);
     let mut json = json!({
         "command": command,
@@ -1122,6 +1146,7 @@ fn recovery_output(checkpoint_name: Option<String>, dry_run: bool) -> io::Result
             &context.store,
             command,
             (&current, &target_id),
+            &BTreeMap::new(),
             json!({"repoId": context.repo_id, "checkpoint": checkpoint_name,
                 "before": context.head, "after": target}),
             &format!(
@@ -2252,7 +2277,6 @@ fn stack_show_output(args: StackShowArgs) -> io::Result<CommandOutput> {
 
 fn lane_list_output() -> io::Result<CommandOutput> {
     let RepoContext { repo_id, head, .. } = open_repo()?;
-    repo::ensure_heads_migrated()?;
 
     let entries = repo::list_registry_entries(repo::LANES_DIR)?;
     let active_lane = head.lane;
@@ -2270,7 +2294,7 @@ fn lane_list_output() -> io::Result<CommandOutput> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let head_snapshot = repo::load_lane_head(&id)?.or_else(|| {
+        let head_snapshot = repo::shown_lane_head(&id)?.or_else(|| {
             entry
                 .get("headSnapshot")
                 .and_then(|value| value.get("id"))
@@ -2371,6 +2395,7 @@ fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
             &store,
             "lane switch",
             (&current_snapshot, &target_snapshot),
+            &BTreeMap::new(),
             json!({
                 "repoId": repo_id,
                 "lane": { "kind": "Lane", "id": args.lane_id },
@@ -3239,32 +3264,14 @@ fn park_git_lane(
     Ok((lane_id, name))
 }
 
-#[derive(serde::Deserialize)]
-struct GitMapFields {
-    #[serde(default, rename = "gitToSnapshot")]
-    git_to_snapshot: Value,
-    #[serde(default)]
-    commits: Value,
-}
-
-fn load_git_map_fields() -> io::Result<Option<GitMapFields>> {
-    if !repo::git_map_path().is_file() {
-        return Ok(None);
-    }
-    // Serde skips legacy `previous` archives iteratively instead of building
-    // their recursive Value trees. Keep normal limits on the fields we use.
-    serde_json::from_reader(io::BufReader::new(fs::File::open(repo::git_map_path())?))
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
 /// Loads `.sorrel/git-map.json` into a Git SHA → snapshot id map. Reads the
 /// `gitToSnapshot` object plus per-commit entries from import/export/sync maps.
 fn load_git_sha_map() -> io::Result<std::collections::BTreeMap<String, ObjectId>> {
     let mut map = std::collections::BTreeMap::new();
-    let Some(value) = load_git_map_fields()? else {
+    if !repo::git_map_path().is_file() {
         return Ok(map);
-    };
+    }
+    let value = repo::GitMap::read(&repo::git_map_path())?;
     if let Some(obj) = value.git_to_snapshot.as_object() {
         for (sha, snap) in obj {
             if let Some(hex) = snap.as_str() {
@@ -3928,6 +3935,7 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
             &store,
             "merge",
             (&ours_id, to),
+            files,
             json!({
                 "outcome": outcome,
                 "conflicts": conflicts,

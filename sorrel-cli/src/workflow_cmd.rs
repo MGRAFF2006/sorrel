@@ -336,6 +336,21 @@ fn look_at_files() -> Option<preview::Contents> {
         .ok()
 }
 
+/// The workflow file relative to the workspace, if it is in there.
+fn shown_file(path: &Path) -> String {
+    let inside = std::env::current_dir()
+        .and_then(|root| Ok((root.canonicalize()?, path.canonicalize()?)))
+        .ok()
+        .and_then(|(root, path)| Some(path.strip_prefix(root).ok()?.to_path_buf()));
+    let path = inside.as_deref().unwrap_or(path);
+    path.to_string_lossy().into_owned()
+}
+
+fn job_digest(bundle: &JobBundle) -> std::io::Result<String> {
+    let job = serde_json::to_vec(&(bundle, &bundle.native))?;
+    Ok(sorrel_core::ObjectId::for_bytes(&job).to_hex())
+}
+
 fn persist_run(
     workflow: &ParsedWorkflow,
     bundle: &JobBundle,
@@ -355,6 +370,8 @@ fn persist_run(
         principal: CLI_AGENT_PRINCIPAL.to_owned(),
         workflow_id: Some(workflow.id.clone()),
         job_name: Some(bundle.job_name.clone()),
+        workflow_file: workflow.source_path.as_deref().map(shown_file),
+        job_digest: Some(job_digest(bundle)?),
         status: outcome.status.as_str().to_owned(),
         exit_code: outcome.exit_code,
         injected_secrets: outcome.injected_secrets.clone(),
