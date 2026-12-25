@@ -27,7 +27,12 @@ export async function coreIntegration(payload, datasetLease) {
       const chunks = [];
       const fail = message => { failure ??= new HttpError(503, message, 'integration_unavailable'); child.kill('SIGKILL'); datasetLease?.abort(); };
       const timer = setTimeout(() => fail('Core integration timed out'), 10000);
-      child.on('error', () => fail('Core integration executable is unavailable'));
+      child.on('error', () => {
+        fail('Core integration executable is unavailable');
+        // Out of file descriptors: Node creates no streams and emits no close.
+        if (!child.stdin) { clearTimeout(timer); reject(failure); }
+      });
+      if (!child.stdin) return;
       child.stdin.on('error', () => fail('Core integration request could not be delivered'));
       for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => {
         count += chunk.length;
@@ -50,6 +55,11 @@ export async function coreIntegration(payload, datasetLease) {
   } finally { active -= 1; }
 }
 
+/** Start-up output as one bounded, printable line for an operator. */
+function printable(text) {
+  return text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, ' ').trim().slice(0, 500);
+}
+
 /** OS leases cover canonical aliases of *both* roots before server hydration. */
 export async function acquireDatasetWriter(roots) {
   const aliases = roots.map(root => {
@@ -67,6 +77,7 @@ export async function acquireDatasetWriter(roots) {
   try {
     await new Promise((resolve, reject) => {
       let text = '';
+      let errors = '';
       const timer = setTimeout(() => reject(new Error('dataset writer lease timed out')), 5000);
       const done = error => { clearTimeout(timer); error ? reject(error) : resolve(); };
       child.once('error', error => {
@@ -77,7 +88,13 @@ export async function acquireDatasetWriter(roots) {
           `Core integration executable is required for filesystem writer locking, but ${binary} could not be started (${error.code ?? error.message}). ${remedy}`,
         ));
       });
-      child.once('close', () => done(new Error('filesystem dataset already has a Hub writer or cannot be locked')));
+      if (!child.stdin) return; // Not started; the error event above reports why.
+      child.once('close', (code, signal) => {
+        const reason = printable(errors);
+        done(new Error(reason === 'filesystem dataset already has a Hub writer'
+          ? 'filesystem dataset already has a Hub writer; stop the other Hub using this data directory first'
+          : `Core integration process ${binary} failed while locking the filesystem dataset (${signal ? `signal ${signal}` : `exit status ${code}`}): ${reason || 'no error output'}`));
+      });
       child.stdout.on('data', chunk => {
         text += chunk.toString('utf8');
         if (text.includes('\n')) {
@@ -85,11 +102,14 @@ export async function acquireDatasetWriter(roots) {
           catch { done(new Error('invalid dataset writer lease response')); }
         } else if (text.length > 128) done(new Error('invalid dataset writer lease response'));
       });
-      child.stderr.resume();
+      child.stderr.on('data', chunk => { if (errors.length < 4096) errors += chunk.toString('utf8'); });
       child.stdin.on('error', () => { alive = false; });
       child.stdin.write(`${token}\n`);
     });
-  } catch (error) { child.stdin.destroy(); child.kill(); await exited; throw error; }
+  } catch (error) {
+    if (child.pid !== undefined) { child.stdin.destroy(); child.kill(); await exited; }
+    throw error;
+  }
   // The lease must not keep an embedded host alive after its last server closes.
   child.unref();
   for (const stream of [child.stdin, child.stdout, child.stderr]) stream.unref?.();

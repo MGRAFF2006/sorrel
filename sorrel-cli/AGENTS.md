@@ -9,7 +9,7 @@ real and persist on-disk state under `.sorrel/`: `init`, `status`, `diff`, `log`
 `lane submit`, `merge`/`merge --abort`, `git import`/`git export`/`git sync`
 (colocated mirror), `slice create`,
 `grant create`/`grant list`, `secret refs`, plus the policy and workflow
-commands. `lane submit` pushes (optional) and opens a Hub proposal via
+commands. `lane submit` uploads review snapshots (optional) and opens a Hub proposal via
 `POST /collaboration/lane-submit`. No command prints fabricated data. See
 `DEMO.md` for the persistent demo; `GIT.md` for Git import; `SYNC.md` for Hub
 sync.

@@ -698,8 +698,8 @@ fn main() {
         return;
     }
     if command.as_deref() == Some("lock") {
-        if dataset_writer::serve(args).is_err() {
-            eprintln!("filesystem dataset writer lease unavailable");
+        if let Err(error) = dataset_writer::serve(args) {
+            eprintln!("{error}");
             std::process::exit(1);
         }
         return;
