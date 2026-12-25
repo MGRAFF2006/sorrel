@@ -31,6 +31,7 @@ build of `main`.
 | Previews (`--dry-run`) of `lane switch`, `merge`, `undo` and `checkpoint restore` | — | ✓ |
 | MCP tools for agents (`sorrel mcp`) | — | ✓ |
 | Workflow runs name the snapshot they tested; secret denials name the missing approval | — | ✓ |
+| Handoffs pinned to recorded and tested work (`handoff`) | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
@@ -235,6 +236,6 @@ dependencies and workspace Cargo commands from the repo root.
 2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
-4. Add handoff bundles, useful stacks and materialized slices.
+4. Add useful stacks and materialized slices.
 5. Add migrations, quotas, self-service access, workflow streaming/cancellation
    and native remote-Hub integration as pilot use establishes priorities.

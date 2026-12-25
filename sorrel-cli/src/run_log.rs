@@ -210,6 +210,34 @@ pub fn now_rfc3339() -> String {
     repo::now_rfc3339()
 }
 
+/// Runs whose files were exactly those HEAD records, newest first.
+pub fn testing_head() -> io::Result<Vec<RunManifest>> {
+    let Some(tree) = preview::head_tree()?.map(|id| id.to_hex()) else {
+        return Ok(Vec::new());
+    };
+    let mut runs = Vec::new();
+    let entries = match fs::read_dir(runs_dir()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(runs),
+        entries => entries?,
+    };
+    for entry in entries {
+        // A run that is being written, or was not finished, proves nothing.
+        let Ok(bytes) = fs::read(entry?.path().join("manifest.json")) else {
+            continue;
+        };
+        let Ok(run) = serde_json::from_slice::<RunManifest>(&bytes) else {
+            continue;
+        };
+        let matches = |tested: &Tested| !tested.changed_during_run && tested.tree == tree;
+        if run.finished_at.is_some() && run.tested.as_ref().is_some_and(matches) {
+            runs.push(run);
+        }
+    }
+    // Ids are the time in nanoseconds.
+    runs.sort_by(|one, other| other.id.cmp(&one.id));
+    Ok(runs)
+}
+
 fn list_output() -> io::Result<CommandOutput> {
     let dir = runs_dir();
     let mut runs = Vec::new();

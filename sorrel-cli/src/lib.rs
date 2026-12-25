@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod denial;
 pub mod doctor;
 pub mod env_cmd;
+pub mod handoff;
 pub mod hub;
 pub mod linediff;
 pub mod mcp;

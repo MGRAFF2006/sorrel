@@ -50,8 +50,7 @@ separate from receipt-backed integration.
 ## 4. Give agents a small, useful integration surface
 
 Extend the MCP adapter (`sorrel mcp`), which covers local work, submission and run
-results, with the state of proposals and checks. Add handoff bundles pinned to a
-base snapshot, with task context, paths, open questions and verification results.
+results, with the state of proposals and checks.
 
 Then add stacked-change append/amend/restack/submit and show affected dependent
 reviews. Materialize inspectable context slices pinned to snapshots, reporting

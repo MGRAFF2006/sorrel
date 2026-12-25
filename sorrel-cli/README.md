@@ -277,6 +277,7 @@ A workspace lives in a `.sorrel/` directory next to the working tree:
   lanes/          persisted lane records
   heads/          per-lane snapshot pointers
   stacks/         persisted stack records
+  handoffs/       descriptions of recorded work for whoever continues it
   grants/         persisted permission grants
   secrets/        persisted secret-reference handles
   slices/         persisted slice manifests
@@ -310,6 +311,24 @@ such a repository. Optional fields in supported v0 manifests remain intact.
 { "lane": "lane_main", "snapshot": "<64-hex object id>" }
 ```
 
+## Handing work over
+
+```sh
+sorrel handoff create --task "Parser done, error messages missing" --question "Keep the old flag?"
+sorrel handoff list
+sorrel handoff show handoff_3f9a1c0b77de4a21
+```
+
+A handoff is for whoever continues the active lane. To your text it adds what is
+recorded: the snapshots where the lane began (or `--since <snapshot>`) and ended,
+its changes and paths, and for each workflow job the latest run that tested
+exactly these files. It refuses while there are unrecorded changes, because
+nobody else would get them. `show` says when the lane has moved on since.
+
+Handoffs are plain records in `.sorrel/handoffs`, which linked directories share.
+They are not uploaded, so do not put secrets in them and send the text yourself
+if someone needs it elsewhere.
+
 ## Tools for agents (MCP)
 
 `sorrel mcp` offers everyday commands as tools of the
@@ -328,6 +347,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | `merge`, `merge_continue`, `merge_abort` | `merge` |
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
+| `handoff_create`, `handoff_list`, `handoff_show` | `handoff …` |
 | `workflow_run`, `run_list`, `run_logs` | `workflow run`, `run …` |
 
 Each call runs the command itself, so it refuses the same things, reports the same

@@ -140,6 +140,11 @@ enum Commands {
         #[command(subcommand)]
         command: sorrel_cli::run_log::RunCommand,
     },
+    /// Describe recorded work for whoever continues it.
+    Handoff {
+        #[command(subcommand)]
+        command: sorrel_cli::handoff::HandoffCommand,
+    },
     /// Offer everyday commands to agents as MCP tools over standard input and output.
     Mcp {
         /// Offer only tools that change nothing.
@@ -939,6 +944,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         Commands::Secret { command } => sorrel_cli::secret_cmd::execute(command),
         Commands::Env { command } => sorrel_cli::env_cmd::execute(command),
         Commands::Run { command } => sorrel_cli::run_log::execute(command),
+        Commands::Handoff { command } => sorrel_cli::handoff::execute(command),
         Commands::Remote { command } => match command {
             RemoteCommand::Add(args) => remote_add_output(args),
             RemoteCommand::List => remote_list_output(),

@@ -220,6 +220,47 @@ const TOOLS: &[Tool] = &[
         arguments: &[CHECKPOINT, DRY_RUN],
     },
     Tool {
+        name: "handoff_create",
+        command: &["handoff", "create"],
+        effect: Effect::Changes,
+        description: "Describe the recorded work of the active lane for whoever continues it. \
+                      Changes, paths and results of workflow runs are added.",
+        arguments: &[
+            argument(
+                "task",
+                "--task",
+                Kind::Text,
+                "What is to be done, and what is done already.",
+            )
+            .required(),
+            argument(
+                "questions",
+                "--question",
+                Kind::Texts,
+                "What is still open.",
+            ),
+        ],
+    },
+    Tool {
+        name: "handoff_list",
+        command: &["handoff", "list"],
+        effect: Effect::Reads,
+        description: "Handoffs, newest first.",
+        arguments: &[],
+    },
+    Tool {
+        name: "handoff_show",
+        command: &["handoff", "show"],
+        effect: Effect::Reads,
+        description: "A handoff, and whether its lane has moved on since.",
+        arguments: &[argument(
+            "handoff",
+            "",
+            Kind::Operand,
+            "Id from handoff_list.",
+        )],
+    },
+    Tool {
         name: "lane_submit",
         command: &["lane", "submit"],
         effect: Effect::Outside,
