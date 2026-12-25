@@ -50,7 +50,14 @@ pub fn execute(command: ProposalCommand) -> io::Result<CommandOutput> {
 
 fn list(remote: &str, lane: Option<&str>, all: bool) -> io::Result<CommandOutput> {
     let (name, remote) = repo::load_remotes()?.resolve(Some(remote))?;
-    let lane = lane.map(repo::resolve_lane).transpose()?;
+    // The lane of somebody else is known by its id only.
+    let find = |lane: &str| match repo::resolve_lane(lane) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && repo::is_lane_id_syntax(lane) => {
+            Ok(lane.to_owned())
+        }
+        found => found,
+    };
+    let lane = lane.map(find).transpose()?;
     let mut proposals = hub::proposals(&remote, lane.as_deref())?;
     if !all {
         proposals.retain(|proposal| !is_over(proposal));

@@ -135,8 +135,8 @@ fn merge_snapshots_inner(
     let our_diff = snapshot_diff(store, base, ours)?;
     let their_diff = snapshot_diff(store, base, theirs)?;
 
-    let our_changes = file_change_map(&our_diff.changes, &base_files, &our_files);
-    let their_changes = file_change_map(&their_diff.changes, &base_files, &their_files);
+    let our_changes = file_change_map(&our_diff.changes, &base_files, &our_files, &their_files);
+    let their_changes = file_change_map(&their_diff.changes, &base_files, &their_files, &our_files);
 
     let mut merged = base_files.clone();
     let mut conflicts: BTreeMap<PathBuf, Conflict> = BTreeMap::new();
@@ -217,12 +217,13 @@ fn merge_snapshots_inner(
     Ok((write_merge_result(store, &result)?, working_snapshot))
 }
 
-/// What a side did to files. One that it exchanged with a directory is a file
-/// deleted or added, whatever else the path is.
+/// What a side did to the paths that are a file in any of the three snapshots.
+/// To put an empty directory in place of a file is to delete the file.
 fn file_change_map(
     changes: &[crate::PathChange],
     base_files: &BTreeMap<PathBuf, FileEntry>,
     side_files: &BTreeMap<PathBuf, FileEntry>,
+    other_files: &BTreeMap<PathBuf, FileEntry>,
 ) -> BTreeMap<PathBuf, PathChangeKind> {
     changes
         .iter()
@@ -230,10 +231,9 @@ fn file_change_map(
             let was_file = base_files.contains_key(&change.path);
             let is_file = side_files.contains_key(&change.path);
             let kind = match (was_file, is_file) {
-                (true, true) => PathChangeKind::Modified,
                 (true, false) => PathChangeKind::Deleted,
-                (false, true) => PathChangeKind::Added,
-                (false, false) => return None,
+                (false, false) if !other_files.contains_key(&change.path) => return None,
+                _ => change.kind,
             };
             Some((change.path.clone(), kind))
         })
@@ -615,7 +615,11 @@ mod tests {
     ) -> Snapshot {
         let dir = tempfile::tempdir().unwrap();
         for (name, bytes) in files {
-            write_file(dir.path().join(name), bytes);
+            if name.ends_with('/') {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            } else {
+                write_file(dir.path().join(name), bytes);
+            }
         }
         let mut options = SnapshotOptions::new("repo");
         options.parents = parents
@@ -823,6 +827,23 @@ mod tests {
         assert!(conflict.sides.base.is_some());
         assert!(conflict.sides.ours.is_some());
         assert_eq!(conflict.sides.theirs, None);
+    }
+
+    #[test]
+    fn a_directory_removed_here_and_made_a_file_there_is_a_conflict() {
+        let store = InMemoryObjectStore::new();
+        let base = snapshot(&store, &[("a.txt", b""), ("d/", b"")], &[]);
+        let gone = snapshot(&store, &[("a.txt", b"")], &[&base]);
+        let file = snapshot(&store, &[("a.txt", b""), ("d", b"file")], &[&base]);
+        for (ours, theirs) in [(&gone, &file), (&file, &gone)] {
+            let result =
+                merge_snapshots(&store, &base.id, &ours.id, &theirs.id, &options()).unwrap();
+            let conflict = read_conflict(&store, &result.conflicts[0]).unwrap();
+            assert_eq!(conflict.path, PathBuf::from("d"));
+            assert_eq!(conflict.conflict_type, ConflictType::ModifyDelete);
+        }
+        let result = merge_snapshots(&store, &base.id, &base.id, &file.id, &options()).unwrap();
+        assert_eq!(result.status, MergeResultStatus::Clean);
     }
 
     #[test]

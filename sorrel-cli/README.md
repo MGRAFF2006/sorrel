@@ -424,13 +424,14 @@ redacted before it is written and appears in whole lines. Text that may be the
 beginning of a secret with several lines waits until that is clear.
 
 `run cancel` asks the job and everything started by it and the jobs before it to
-stop, and kills what is left after five seconds. Only what began a session of its
-own, like a daemon, goes on. On Windows it ends them at once, but misses what outlives the
-first process of the job. Ctrl-C and a termination
-signal do the same on Linux and macOS. The run then has the status `cancelled`,
-`workflow run` returns 130 and the result counts for no files. A run whose process
-was killed is shown as `interrupted`. A job has no input and cannot ask questions
-in the terminal, for example for a password.
+stop, and kills what is left after five seconds. Only what began a process group
+or session of its own, like a daemon, goes on. On Windows it ends them at once, but
+misses what outlives the first process of the job. On Linux and macOS, Ctrl-C, a
+termination signal and closing the terminal do the same, and a second Ctrl-C kills
+without waiting. The run then has the status `cancelled`, `workflow run` returns 130
+and the result counts for no files. A run whose process was killed is shown as
+`interrupted`. A job has no input and cannot ask questions in the terminal, for
+example for a password.
 
 Policy gates still apply to workflow execution. A run is denied when the CLI
 agent principal lacks grants for `workflow.run`, `runner.use`, or any declared

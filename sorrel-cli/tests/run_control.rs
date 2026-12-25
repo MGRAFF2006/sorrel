@@ -248,3 +248,24 @@ fn what_an_earlier_job_left_behind_is_stopped_too() {
         (!is_alive(pid.trim())).then_some(())
     });
 }
+
+#[test]
+fn a_second_interrupt_kills_the_job() {
+    let (dir, run, _) = start("echo $$ > pid; trap '' INT TERM; while :; do sleep 0.05; done");
+    let pid = wait_for("pid", || {
+        fs::read_to_string(dir.path().join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    let began = Instant::now();
+    for signal in ["INT", "HUP"] {
+        let signal = format!("kill -s {signal} {}", run.id());
+        let status = Command::new("sh").args(["-c", &signal]).status();
+        assert!(status.unwrap().success());
+    }
+    let (output, json) = result(run);
+    assert!(began.elapsed() < Duration::from_secs(4));
+    assert_eq!(json["status"], "cancelled");
+    assert_eq!(output.status.code(), Some(130));
+    assert!(!is_alive(pid.trim()));
+}

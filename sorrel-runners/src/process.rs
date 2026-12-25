@@ -26,6 +26,11 @@ pub trait Observer {
     fn is_cancelled(&mut self) -> bool {
         false
     }
+
+    /// Asked while they stop. After `true` they are killed without waiting.
+    fn is_impatient(&mut self) -> bool {
+        false
+    }
 }
 
 /// Waits for the end without looking.
@@ -76,7 +81,7 @@ pub(crate) fn run(
         .stderr(Stdio::piped());
     Groups::prepare(command);
     if observer.is_cancelled() {
-        groups.end();
+        groups.end(observer);
         let output = Output {
             status: stopped_status(),
             stdout: Vec::new(),
@@ -134,7 +139,7 @@ pub(crate) fn run(
                     stopping = Some(asked);
                 }
             }
-            Some(since) if !killed && since.elapsed() >= GRACE => {
+            Some(since) if !killed && (since.elapsed() >= GRACE || observer.is_impatient()) => {
                 groups.kill(&mut child);
                 killed = true;
             }
@@ -281,11 +286,11 @@ impl Groups {
     }
 
     /// Stops what earlier jobs left behind.
-    fn end(&mut self) {
+    fn end(&mut self, observer: &mut dyn Observer) {
         let began = Instant::now();
         self.are_alive();
         self.signal(rustix::process::Signal::TERM);
-        while self.are_alive() && began.elapsed() < GRACE {
+        while self.are_alive() && began.elapsed() < GRACE && !observer.is_impatient() {
             thread::sleep(Duration::from_millis(20));
         }
         self.signal(rustix::process::Signal::KILL);
@@ -303,7 +308,7 @@ impl Groups {
         false
     }
 
-    fn end(&mut self) {}
+    fn end(&mut self, _: &mut dyn Observer) {}
 
     /// There is no way to ask that every program understands.
     fn stop(&mut self, child: &mut Child) {
@@ -348,6 +353,20 @@ mod tests {
                 "suffix-more".to_owned(),
             ],
         };
+        let partly = RedactionContext {
+            metadata: RedactionMetadata {
+                visible_prefix: 4,
+                ..RedactionMetadata::default()
+            },
+            terms: vec!["4821-extra".to_owned(), "9999-extra".to_owned()],
+        };
+        let redactor = Redactor::new(partly, vec![("4821".to_owned(), "<id>".to_owned())]);
+        let mask = RedactionMetadata::default().mask;
+        assert_eq!(
+            redactor.redact("4821-extra 9999-extra A_TOKEN=4821-extra"),
+            format!("{mask} 9999{mask} A_TOKEN={mask}")
+        );
+
         let marker = "<secret_id>".to_owned();
         let secrets = vec![
             ("short".to_owned(), marker.clone()),
@@ -358,7 +377,6 @@ mod tests {
         let text = "prefix-short-suffix short secret_id\nline\nAPI_TOKEN=abcdef\n\
                     prefix-short-suffix-more\n";
         let shown = redactor.redact(text);
-        let mask = RedactionMetadata::default().mask;
         assert_eq!(
             shown,
             format!("{mask} <secret_id> {mask}\n<secret_id>\n<secret_id>_TOKEN={mask}\n{mask}\n")

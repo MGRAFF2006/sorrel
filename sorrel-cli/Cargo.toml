@@ -27,7 +27,7 @@ url = "2.5.8"
 
 [target.'cfg(unix)'.dependencies]
 # Already in the lockfile via secretspec; lets Ctrl-C end a job and its record.
-signal-hook = { version = "0.3.18", default-features = false }
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]
 sorrel-sdk = { path = "../sorrel-sdk-rust" }

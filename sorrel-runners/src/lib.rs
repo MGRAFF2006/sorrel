@@ -1438,17 +1438,27 @@ impl Redactor {
 
     fn new(context: RedactionContext, mut hidden: Vec<(String, String)>) -> Self {
         let RedactionContext { metadata, terms } = context;
-        // After the resolved values, whose markers say more about the same text.
-        for term in terms {
-            if term.len() >= metadata.min_secret_length {
-                let mask = redact_value(&term, &metadata);
-                hidden.push((term, mask));
-            }
-        }
         // `$(cat …)` drops the end of the last line, and replacing it would join
         // the next line to this one.
+        let trimmed = |text: &str| text.trim_matches(['\r', '\n']).to_owned();
         for (text, _) in &mut hidden {
-            *text = text.trim_matches(['\r', '\n']).to_owned();
+            *text = trimmed(text);
+        }
+        hidden.retain(|(text, _)| !text.is_empty());
+        // After the resolved values, whose markers say more about the same text.
+        let resolved = hidden.len();
+        for term in terms {
+            if term.len() >= metadata.min_secret_length {
+                let mut mask = redact_value(&term, &metadata);
+                // What may be visible of the term can be all of a resolved value.
+                if hidden[..resolved]
+                    .iter()
+                    .any(|(text, _)| mask.contains(text))
+                {
+                    mask.clone_from(&metadata.mask);
+                }
+                hidden.push((trimmed(&term), mask));
+            }
         }
         hidden.retain(|(text, _)| !text.is_empty());
         let several_lines = hidden.iter().filter(|(text, _)| text.contains('\n'));
@@ -1472,14 +1482,22 @@ impl Redactor {
             .collect();
         // Of those that begin together the longest, and the first among equals.
         found.sort_by_key(|(place, _)| (place.start, std::cmp::Reverse(place.end)));
+        found.dedup_by(|(place, _), (before, _)| {
+            let overlap = place.start < before.end;
+            if overlap {
+                before.end = before.end.max(place.end);
+            }
+            overlap
+        });
 
         let mut redacted = String::with_capacity(text.len());
         let mut done = 0;
         for value in assigned_values(text, &self.metadata) {
-            let is_inside = |(place, _): &(Range<usize>, &str)| {
-                place.start < value.start && value.end <= place.end
-            };
-            if !found.iter().any(is_inside) {
+            let before = &found[first_after(&found, value.start - 1)..];
+            let is_inside = before
+                .first()
+                .is_some_and(|(place, _)| place.start < value.start && value.end <= place.end);
+            if !is_inside {
                 redacted.push_str(&replace(text, done..value.start, &found));
                 let shown = replace(text, value.clone(), &found);
                 redacted.push_str(&redact_value(&shown, &self.metadata));
@@ -1543,16 +1561,21 @@ fn inherited_env_terms(metadata: &RedactionMetadata) -> Vec<String> {
         .collect()
 }
 
+/// The index of the first place in `found` that ends after `at`.
+fn first_after(found: &[(Range<usize>, &str)], at: usize) -> usize {
+    found.partition_point(|(place, _)| place.end <= at)
+}
+
 /// A part of `text` with what was found there replaced. What began before the
-/// part was replaced where it began.
+/// part was replaced where it began. The places are in order and do not overlap.
 fn replace(text: &str, part: Range<usize>, found: &[(Range<usize>, &str)]) -> String {
     let mut replaced = String::new();
     let mut done = part.start;
-    for (place, shown) in found {
-        if place.end <= done || place.start >= part.end {
-            continue;
+    for (place, shown) in &found[first_after(found, part.start)..] {
+        if place.start >= part.end {
+            break;
         }
-        if place.start >= done {
+        if place.start >= part.start {
             replaced.push_str(&text[done..place.start]);
             replaced.push_str(shown);
         }
