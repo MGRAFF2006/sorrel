@@ -228,12 +228,14 @@ fn keep_saved(originals: &Originals, kept: &[PathBuf]) -> io::Result<Option<Path
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(repo::sorrel_dir().join(SAVED_DIR).join(blob), &target)?;
-        // Windows flushes only what is open for writing.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&target)?
-            .sync_all()?;
+        let mut saved = fs::File::open(repo::sorrel_dir().join(SAVED_DIR).join(blob))?;
+        // Not a copy that is opened again: Windows flushes only what is open for
+        // writing.
+        let mut copy = fs::File::create_new(&target)?;
+        #[cfg(unix)]
+        copy.set_permissions(saved.metadata()?.permissions())?;
+        io::copy(&mut saved, &mut copy)?;
+        copy.sync_all()?;
     }
     if let Some(directory) = &directory {
         sorrel_core::durability::flush_root_ancestors(directory)?;

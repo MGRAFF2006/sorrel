@@ -637,6 +637,14 @@ fn linked_metadata_symlinks_hardlinks_and_unregistered_links_are_rejected_withou
                     .unwrap()
                     .retain(|id, _| id == "default");
                 write(path, &manifest);
+                // As after a removal that was killed.
+                fail(&f.other, &["status"], "delete it yourself");
+                let other = f.other.to_str().unwrap();
+                fail(
+                    &f.main,
+                    &["workspace", "remove", other],
+                    "delete it yourself",
+                );
             }
             _ => unreachable!(),
         }

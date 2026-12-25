@@ -44,6 +44,8 @@ impl Link {
         }
     }
 }
+const UNREGISTERED: &str = "this linked directory is not registered: creating or removing it was interrupted; keep the files you still need and delete it yourself, its lane is not affected";
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -148,7 +150,7 @@ fn bindings(manifest: &Value) -> io::Result<BTreeMap<String, Binding>> {
 pub(crate) fn registered_layout(common: &Path, manifest: &Value, id: &str) -> io::Result<Layout> {
     let binding = bindings(manifest)?
         .remove(id)
-        .ok_or_else(|| invalid("unregistered workspace"))?;
+        .ok_or_else(|| invalid(UNREGISTERED))?;
     Ok(Layout {
         common: common.to_owned(),
         id: id.to_owned(),
@@ -515,6 +517,14 @@ fn refuse_nested(root: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether the directory at `root` was linked to this repository.
+fn links_to(layout: &Layout, root: &Path) -> bool {
+    fs::read(root.join(repo::SORREL_DIR).join(repo::MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Link>(&bytes).ok())
+        .is_some_and(|link| link.repo_id == layout.repo_id && link.common_dir == layout.common)
+}
+
 /// Finds the linked directory a user means, which must not be the current one.
 fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Result<Layout> {
     let workspaces = bindings(manifest)?;
@@ -535,6 +545,9 @@ fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Resul
         .collect();
     let id = match found[..] {
         [(id, _)] => id,
+        [] if path.is_some_and(|path| links_to(layout, &path)) => {
+            return Err(invalid(UNREGISTERED))
+        }
         [] => return Err(invalid(
             "no directory is registered under that id, lane or path; see `sorrel workspace list`",
         )),

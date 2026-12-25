@@ -714,9 +714,8 @@ pub fn restore_snapshot_to_directory(
 /// so a restore that stops early leaves no partial file. New contents are first
 /// written to `scratch`, an existing directory that should be on the same
 /// filesystem as `target`. Files on another one are written in place, as are all
-/// files outside Unix and those whose owner, group or extended attributes, such
-/// as an access list, a replacement would lose. Access lists on macOS are not
-/// noticed.
+/// files outside Linux and those whose owner, group or extended attributes, such
+/// as an access list, a replacement would lose.
 pub fn restore_snapshot_replacing(
     store: &impl ObjectStore,
     snapshot_id: &ObjectId,
@@ -1218,7 +1217,7 @@ fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotR
 /// Gives `path` this content in one step, through a temporary file in
 /// `scratch`. If that file would have another owner, group or access list than
 /// one written in place, it is written in place instead, which is not one step.
-/// Except on Unix that is always so.
+/// Except on Linux that is always so.
 /// A file that already has the content is not written. An existing file keeps
 /// its read and write permissions; `mode` decides about execution, `None` keeps
 /// that too.
@@ -1265,8 +1264,8 @@ pub(crate) fn replace_file_with_mode(
         }
     }
 
-    if !cfg!(unix) {
-        // A replacement would lose an access list, which cannot be compared here.
+    if !cfg!(target_os = "linux") {
+        // A replacement would lose an access list, which is only compared there.
         return write_restored_file(path, content, mode);
     }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
