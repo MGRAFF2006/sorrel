@@ -2757,27 +2757,52 @@ fn git_sync_diverged_output(
 }
 
 /// Parks the imported Git tip on lane `git/<branch>` so a divergent mirror can
-/// be resolved with a normal `sorrel merge`. Reuses the lane when it exists.
+/// be resolved with a normal `sorrel merge`. Moves that lane forward when it
+/// exists; if it holds anything else, such as work recorded there, that stays
+/// and the tip gets a lane of its own.
 fn park_git_lane(
     store: &FileObjectStore,
     branch: &str,
     theirs: &ObjectId,
 ) -> io::Result<(String, String)> {
-    let name = format!("git/{branch}");
+    let mut name = format!("git/{branch}");
     let theirs_hex = theirs.to_hex();
     repo::ensure_heads_migrated()?;
 
-    for entry in repo::list_registry_entries(repo::LANES_DIR)? {
-        if entry.get("name").and_then(Value::as_str) == Some(name.as_str()) {
-            if let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) {
-                workspace::check_lane_writer(&id)?;
-                let mut updated = entry;
-                updated["headSnapshot"] = json!({ "kind": "Snapshot", "id": theirs_hex });
-                repo::write_registry_entry(repo::LANES_DIR, &id, &updated)?;
-                repo::write_lane_head_action(&id, &theirs_hex, "git sync")?;
-                return Ok((id, name));
-            }
+    let lanes = repo::list_registry_entries(repo::LANES_DIR)?;
+    let named = |name: &str| {
+        lanes
+            .iter()
+            .find(|lane| lane.get("name").and_then(Value::as_str) == Some(name))
+    };
+    while let Some(entry) = named(&name) {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other(format!("the record of lane {name:?} has no id")))?;
+        let head = repo::load_lane_head(id)?
+            .map(|hex| to_io(parse_object_id_hex(&hex)))
+            .transpose()?;
+        let moves_forward = match head {
+            Some(head) => head == *theirs || to_io(is_descendant(store, head, *theirs))?,
+            None => true,
+        };
+        if moves_forward {
+            workspace::check_lane_writer(id)?;
+            let mut updated = entry.clone();
+            updated["headSnapshot"] = json!({ "kind": "Snapshot", "id": theirs_hex });
+            repo::write_registry_entry(repo::LANES_DIR, id, &updated)?;
+            repo::write_lane_head_action(id, &theirs_hex, "git sync")?;
+            return Ok((id.to_owned(), name));
         }
+        name = match name.strip_prefix(&format!("git/{branch}-")) {
+            None => format!("git/{branch}-{}", &theirs_hex[..12]),
+            Some(_) => {
+                return Err(io::Error::other(format!(
+                    "lane {name:?} holds other work; merge or rename it, then sync again"
+                )))
+            }
+        };
     }
 
     let mut options = LaneOptions::new(

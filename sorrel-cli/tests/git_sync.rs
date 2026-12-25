@@ -657,3 +657,71 @@ fn exporting_elsewhere_keeps_the_first_mirror_in_sync() {
     assert_eq!(git_stdout(other, &["rev-list", "--count", "main"]), "3\n");
     assert_eq!(git_stdout(source, &["rev-list", "--count", "main"]), "3\n");
 }
+
+#[test]
+fn a_mirror_that_fetched_another_ones_commits_still_fast_forwards() {
+    let source_temp = TempDir::new().expect("source temp");
+    let source = source_temp.path();
+    git(source, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(source.join("a.txt"), "one\n").unwrap();
+    git(source, &["add", "a.txt"]);
+    git(source, &["commit", "--quiet", "-m", "first", "-m", "body"]);
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let from = source.to_str().unwrap();
+    sorrel_json(root, &["init", "--json"]);
+    sorrel_json(root, &["git", "sync", from, "--json"]);
+    let other_temp = TempDir::new().expect("other temp");
+    let other = other_temp.path();
+    let to = other.to_str().unwrap();
+    sorrel_json(root, &["git", "export", to, "--branch", "main", "--json"]);
+    let first = git_stdout(other, &["rev-parse", "main"]);
+
+    // The second commit reaches `other` as an object before its own sync.
+    record(root, "a.txt", "two\n", "second");
+    sorrel_json(root, &["git", "sync", from, "--json"]);
+    git(other, &["fetch", "--quiet", from, "main:refs/heads/theirs"]);
+    let synced = sorrel_json(root, &["git", "sync", to, "--json"]);
+
+    assert_eq!(synced["status"], "pushed");
+    assert_eq!(git_stdout(other, &["rev-parse", "main~1"]), first);
+    assert_eq!(git_stdout(other, &["show", "main:a.txt"]), "two\n");
+    assert_eq!(
+        sorrel_json(root, &["git", "sync", from, "--json"])["status"],
+        "up-to-date"
+    );
+}
+
+#[test]
+fn parking_a_diverged_tip_keeps_a_lane_that_holds_other_work() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    colocated_workspace(root);
+    let lane = sorrel_json(root, &["lane", "create", "--name", "git/main", "--json"]);
+    let lane = lane["lane"]["id"]
+        .as_str()
+        .or_else(|| lane["object"]["id"].as_str())
+        .expect("lane id")
+        .to_owned();
+    sorrel_json(root, &["lane", "switch", &lane, "--json"]);
+    record(root, "mine.txt", "mine\n", "work on that lane");
+    let head = root.join(".sorrel/heads").join(&lane);
+    let mine = std::fs::read(&head).unwrap();
+    sorrel_json(root, &["lane", "switch", "lane_main", "--json"]);
+
+    record(root, "ours.txt", "ours\n", "ours");
+    std::fs::remove_file(root.join("ours.txt")).unwrap();
+    std::fs::write(root.join("b.txt"), "git\n").unwrap();
+    git(root, &["add", "b.txt"]);
+    git(root, &["commit", "--quiet", "-m", "git side"]);
+    std::fs::remove_file(root.join("b.txt")).unwrap();
+    std::fs::write(root.join("ours.txt"), "ours\n").unwrap();
+    for _ in 0..2 {
+        let synced = sorrel_json(root, &["git", "sync", "--json"]);
+        assert_eq!(synced["status"], "diverged");
+        assert_ne!(synced["lane"]["id"], lane.as_str());
+        let name = synced["lane"]["name"].as_str().unwrap();
+        assert!(name.starts_with("git/main-"), "{name}");
+        assert_eq!(std::fs::read(&head).unwrap(), mine);
+    }
+}

@@ -171,6 +171,9 @@ $SORREL merge <laneId>   # lane id from the sync output (`git/<branch>`)
 $SORREL git sync
 ```
 
+If a lane with that name already holds other work, it stays as it is and the Git
+tip is parked on `git/<branch>-<snapshot>` instead.
+
 Notes:
 
 - Sync is fast-forward only on each side; it never rewrites existing Git
