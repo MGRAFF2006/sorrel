@@ -3232,7 +3232,11 @@ fn git_sync_finish_pull(
         None,
     )?;
     let current = materialize_worktree(store, repo_id, None, &[], None)?;
-    let matches_target = to_io(snapshot_diff(store, &target, &current))?.is_empty();
+    let mut matches_target = to_io(snapshot_diff(store, &target, &current))?.is_empty();
+    if cfg!(not(unix)) && !matches_target {
+        // The files do not say whether they are executable. That comes from HEAD.
+        matches_target = to_io(sorrel_core::differ_only_in_modes(store, &target, &current))?;
+    }
     if !matches_target {
         let clean = match baseline {
             Some(base) => to_io(snapshot_diff(store, &base, &current))?.is_empty(),

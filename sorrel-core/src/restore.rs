@@ -151,7 +151,7 @@ pub fn record_originals(
             Found::File(content) => {
                 let id = blob_id(&content);
                 if !extra.contains_key(path)
-                    && new.files.get(path) == Some(&(id, file_mode(&target)?))
+                    && is_already(new.files.get(path), id, file_mode(&target)?)
                 {
                     continue;
                 }
@@ -170,6 +170,12 @@ pub fn record_originals(
         originals.insert(path.clone(), original);
     }
     Ok(originals)
+}
+
+/// Whether a file with this content and mode, if it has one, needs no change to
+/// become `new`.
+fn is_already(new: Option<&(ObjectId, EntryMode)>, id: ObjectId, mode: Option<EntryMode>) -> bool {
+    new.is_some_and(|(new, recorded)| *new == id && mode.is_none_or(|mode| mode == *recorded))
 }
 
 fn directory(path: &Path) -> SnapshotResult<Original> {
