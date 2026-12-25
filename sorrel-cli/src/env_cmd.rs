@@ -284,17 +284,13 @@ pub fn select_backend(cwd: &Path) -> RunnerBackendKind {
     }
 }
 
-/// Run a shell command through devenv when selected, else return None so callers
-/// can use LocalProcessRunner.
-pub fn try_devenv_run(
+/// Run a shell command through devenv, if [`select_backend`] chose it.
+pub fn devenv_run(
     cwd: &Path,
     shell_command: &str,
     redaction: &sorrel_runners::RedactionMetadata,
     observer: &mut dyn sorrel_runners::Observer,
-) -> io::Result<Option<DevenvRunOutcome>> {
-    if select_backend(cwd) != RunnerBackendKind::Devenv {
-        return Ok(None);
-    }
+) -> io::Result<DevenvRunOutcome> {
     let mut command = ProcessCommand::new("devenv");
     command
         .arg("shell")
@@ -304,12 +300,12 @@ pub fn try_devenv_run(
         .arg(shell_command)
         .current_dir(cwd);
     let output = sorrel_runners::run_observed(&mut command, redaction, observer)?;
-    Ok(Some(DevenvRunOutcome {
+    Ok(DevenvRunOutcome {
         exit_code: output.status.code(),
         stdout: output.stdout,
         stderr: output.stderr,
         success: output.status.success(),
-    }))
+    })
 }
 
 /// Its output is redacted.

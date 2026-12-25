@@ -198,3 +198,23 @@ fn a_job_that_ends_well_when_interrupted_is_cancelled() {
     assert_eq!(json["status"], "cancelled");
     assert_eq!(output.status.code(), Some(130));
 }
+
+/// The job ends by itself, but not what it left behind.
+#[test]
+fn what_a_finished_job_left_behind_is_stopped_too() {
+    let (dir, run, id) = start(
+        "sh -c 'echo $$ > pid; while :; do sleep 0.1; done' > out 2>&1 & \
+         while ! ls .sorrel/runs/*/cancel* > found 2>/dev/null; do :; done",
+    );
+    let root = dir.path();
+    let pid = wait_for("pid", || {
+        fs::read_to_string(root.join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    assert_eq!(ok(root, &["run", "cancel", &id])["status"], "cancelled");
+    result(run);
+    wait_for("end of the process", || {
+        (!is_alive(pid.trim())).then_some(())
+    });
+}

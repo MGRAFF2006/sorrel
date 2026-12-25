@@ -74,6 +74,14 @@ pub(crate) fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Group::prepare(command);
+    if observer.is_cancelled() {
+        let output = Output {
+            status: stopped_status(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        return Ok((output, true));
+    }
     let mut child = command.spawn()?;
     let group = Group::of(&child);
     let (sender, pieces) = mpsc::channel();
@@ -103,6 +111,11 @@ pub(crate) fn run(
         if closed {
             if ended.is_none() {
                 ended = child.try_wait()?;
+            }
+            // A last time, for what it leaves running.
+            if ended.is_some() && stopping.is_none() && observer.is_cancelled() {
+                group.stop(&mut child);
+                stopping = Some(Instant::now());
             }
             match ended {
                 // Others may still be cleaning up, or ignore the request.
@@ -138,9 +151,15 @@ pub(crate) fn run(
         stdout: stdout.all,
         stderr: stderr.all,
     };
-    // A request that came just before the end counts too.
-    let cancelled = stopping.is_some() || observer.is_cancelled();
-    Ok((output, cancelled))
+    Ok((output, stopping.is_some()))
+}
+
+/// Of a process that was not even started. It has no exit code of its own.
+fn stopped_status() -> ExitStatus {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::from_raw(15);
+    #[cfg(windows)]
+    return std::os::windows::process::ExitStatusExt::from_raw(1);
 }
 
 fn read_in_background(
@@ -294,6 +313,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hidden_text_is_found_whatever_else_is_hidden() {
+        let context = RedactionContext {
+            metadata: RedactionMetadata::default(),
+            terms: vec!["prefix-short-suffix".to_owned(), "secret_id".to_owned()],
+        };
+        let marker = "<secret_id>".to_owned();
+        let secrets = vec![
+            ("short".to_owned(), marker.clone()),
+            ("line\n".to_owned(), marker),
+        ];
+        let redactor = Redactor::new(context, secrets);
+        let text = "prefix-short-suffix short secret_id\nline\nMY_TOKEN=abcdef\n";
+        let shown = redactor.redact(text);
+        let mask = RedactionMetadata::default().mask;
+        assert_eq!(
+            shown,
+            format!("{mask} <secret_id> {mask}\n<secret_id>\nMY_TOKEN={mask}\n")
+        );
+    }
+
     /// However output arrives, secrets of several lines are never passed on in
     /// part, and the pieces are what redacting everything at once gives.
     #[test]
@@ -303,9 +343,7 @@ mod tests {
             metadata: RedactionMetadata::default(),
             terms: vec!["plainsecret".to_owned()],
         };
-        let mut redactor =
-            Redactor::new(context, vec![(secret.to_owned(), "<redacted>".to_owned())]);
-        redactor.whole.push(secret.to_owned());
+        let redactor = Redactor::new(context, vec![(secret.to_owned(), "<redacted>".to_owned())]);
         let text = format!(
             "a\n-----BEGIN\nabc\nno\nx{secret}\nMY_TOKEN=1234567890\nplainsecret ö\n\
              {secret}{secret}\nMY_TOKEN={secret}\n-----BEGIN\nabc\nlast"

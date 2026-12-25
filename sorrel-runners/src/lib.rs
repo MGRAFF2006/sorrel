@@ -1156,7 +1156,7 @@ fn result_from_output(
             format: LOG_ARTIFACT_FORMAT.to_owned(),
             records,
         },
-        redaction: redactor.context.metadata.clone(),
+        redaction: redactor.metadata.clone(),
     }
 }
 
@@ -1400,10 +1400,11 @@ fn build_redaction_context(bundle: &JobBundle, job: &Job) -> RedactionContext {
 
 /// Removes everything from output that must not be shown.
 struct Redactor {
-    context: RedactionContext,
-    /// Resolved values with what replaces them, longest first.
-    secrets: Vec<(String, String)>,
-    /// Texts of several lines that must not be cut before they are replaced.
+    metadata: RedactionMetadata,
+    /// Texts with what replaces them, longest first, so that no part of one is
+    /// taken for another.
+    hidden: Vec<(String, String)>,
+    /// Those of several lines, which must not be cut before they are replaced.
     whole: Vec<String>,
 }
 
@@ -1428,50 +1429,58 @@ impl Redactor {
                 secrets.push((value.clone(), format!("<sorrel:redacted {name}>")));
             }
         }
-        secrets.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
         Self::new(context, secrets)
     }
 
     fn inherited(metadata: &RedactionMetadata) -> Self {
-        let mut terms = inherited_env_terms(metadata);
-        terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
-        terms.dedup();
         let context = RedactionContext {
             metadata: metadata.clone(),
-            terms,
+            terms: inherited_env_terms(metadata),
         };
         Self::new(context, Vec::new())
     }
 
-    fn new(context: RedactionContext, secrets: Vec<(String, String)>) -> Self {
-        let whole = context
-            .terms
-            .iter()
-            .chain(secrets.iter().map(|(value, _)| value))
-            .filter(|text| text.contains('\n'))
-            .cloned()
-            .collect();
+    fn new(context: RedactionContext, mut hidden: Vec<(String, String)>) -> Self {
+        let RedactionContext { metadata, terms } = context;
+        // After the resolved values, whose markers say more about the same text.
+        for term in terms {
+            if term.len() >= metadata.min_secret_length {
+                let mask = redact_value(&term, &metadata);
+                hidden.push((term, mask));
+            }
+        }
+        // `$(cat …)` drops the end of the last line, and replacing it would join
+        // the next line to this one.
+        for (text, _) in &mut hidden {
+            *text = text.trim_matches(['\r', '\n']).to_owned();
+        }
+        hidden.retain(|(text, _)| !text.is_empty());
+        hidden.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
+        let several_lines = hidden.iter().filter(|(text, _)| text.contains('\n'));
         Self {
-            context,
-            secrets,
-            whole,
+            whole: several_lines.map(|(text, _)| text.clone()).collect(),
+            metadata,
+            hidden,
         }
     }
 
     fn redact(&self, text: &str) -> String {
-        // Resolved values first: hiding the rest of a line, as after `TOKEN=`,
-        // would leave the other lines of a value that has several. The markers
-        // come last, because they contain ids that are hidden otherwise.
+        // First what is known: hiding the rest of a line, as after `TOKEN=`, would
+        // leave the other lines of a text that has several. Only the end result
+        // gets the replacements, because these can contain hidden texts.
         let place = |index: usize| format!("\u{f0000}{index}\u{f0001}");
         let mut text = text.to_owned();
-        for (index, (value, _)) in self.secrets.iter().enumerate() {
-            text = text.replace(value, &place(index));
+        for (index, (hidden, _)) in self.hidden.iter().enumerate() {
+            text = text.replace(hidden, &place(index));
         }
-        text = redact_text(&text, &self.context);
-        for (index, (_, marker)) in self.secrets.iter().enumerate() {
-            text = text.replace(&place(index), marker);
-        }
-        text
+        let finish = |text: &str| {
+            let mut text = text.to_owned();
+            for (index, (_, shown)) in self.hidden.iter().enumerate() {
+                text = text.replace(&place(index), shown);
+            }
+            text
+        };
+        finish(&redact_env_assignments(&text, &self.metadata, &finish))
     }
 
     fn redact_command(&self, command: &CommandSpec) -> CommandSpec {
@@ -1527,20 +1536,12 @@ fn inherited_env_terms(metadata: &RedactionMetadata) -> Vec<String> {
         .collect()
 }
 
-fn redact_text(text: &str, redaction: &RedactionContext) -> String {
-    let mut redacted = text.to_owned();
-
-    for term in &redaction.terms {
-        if term.len() < redaction.metadata.min_secret_length {
-            continue;
-        }
-        redacted = redacted.replace(term, &redact_value(term, &redaction.metadata));
-    }
-
-    redact_env_assignments(&redacted, &redaction.metadata)
-}
-
-fn redact_env_assignments(text: &str, metadata: &RedactionMetadata) -> String {
+/// `finish` makes the text of a value that is shown in part.
+fn redact_env_assignments(
+    text: &str,
+    metadata: &RedactionMetadata,
+    finish: &dyn Fn(&str) -> String,
+) -> String {
     text.split_inclusive('\n')
         .map(|line| {
             let (line, ending) = if let Some(content) = line.strip_suffix("\r\n") {
@@ -1562,7 +1563,7 @@ fn redact_env_assignments(text: &str, metadata: &RedactionMetadata) -> String {
                     .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
                 && should_redact_env_key(key, metadata)
             {
-                format!("{key}={}{ending}", redact_value(value, metadata))
+                format!("{key}={}{ending}", redact_value(&finish(value), metadata))
             } else {
                 format!("{line}{ending}")
             }

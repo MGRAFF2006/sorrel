@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::cli_policy::{Grant, PolicyContext, PrincipalId, ResourceScope};
 use crate::cli_runner::{parse_workflow_file_selected, ParsedWorkflow, RunError, WorkflowError};
 use crate::cli_runner::{CorePermissionEvaluator, JobBundle, LocalProcessRunner, RunStatus};
-use crate::env_cmd::{select_backend, try_devenv_run, RunnerBackendKind};
+use crate::env_cmd::{devenv_run, select_backend, RunnerBackendKind};
 use crate::preview;
 use crate::run_log::{self, Recorder, RunManifest, Tested};
 use crate::secretspec_bridge::{
@@ -129,11 +129,9 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
     };
 
     let redact = |text: &str| redact_text(text, &secret_env);
-    let mut recorder = Recorder::begin(
-        new_run(&workflow, &bundle, backend_for(&bundle, &secret_env)),
-        &redact,
-    );
-    match run_job_with_backend(&bundle, &evaluator, &secret_env, &mut recorder) {
+    let backend = backend_for(&bundle, &secret_env);
+    let mut recorder = Recorder::begin(new_run(&workflow, &bundle, backend), &redact);
+    match run_job_with_backend(backend, &bundle, &evaluator, &secret_env, &mut recorder) {
         Ok(mut outcome) => {
             let stopped = recorder.stopped();
             if stopped {
@@ -279,6 +277,7 @@ fn backend_for(
 }
 
 fn run_job_with_backend(
+    backend: RunnerBackendKind,
     bundle: &JobBundle,
     evaluator: &CorePermissionEvaluator<'_>,
     secret_env: &crate::secretspec_bridge::ResolvedSecrets,
@@ -288,14 +287,14 @@ fn run_job_with_backend(
         message: error.to_string(),
     })?;
 
-    if backend_for(bundle, secret_env) == RunnerBackendKind::Devenv {
+    if backend == RunnerBackendKind::Devenv {
         let redaction = bundle
             .native
             .as_ref()
             .map(|native| native.redaction.clone())
             .unwrap_or_default();
-        match try_devenv_run(&cwd, &bundle.command, &redaction, recorder) {
-            Ok(Some(devenv)) => {
+        match devenv_run(&cwd, &bundle.command, &redaction, recorder) {
+            Ok(devenv) => {
                 return Ok(crate::cli_runner::RunOutcome {
                     status: if devenv.success {
                         RunStatus::Completed
@@ -309,7 +308,6 @@ fn run_job_with_backend(
                     injected_secrets: vec![],
                 });
             }
-            Ok(None) => {}
             Err(error) => {
                 // Fall through to local with a stderr note via local runner.
                 let note = format!(

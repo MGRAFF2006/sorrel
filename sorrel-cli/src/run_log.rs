@@ -307,8 +307,11 @@ fn find_run(run_id: Option<&str>) -> io::Result<PathBuf> {
         let mut latest = None;
         if runs_dir().is_dir() {
             for entry in fs::read_dir(runs_dir())? {
-                // Ids are the time in nanoseconds.
-                latest = latest.max(Some(entry?.path()));
+                let dir = entry?.path();
+                if dir.join(MANIFEST_FILE).is_file() {
+                    // Ids are the time in nanoseconds.
+                    latest = latest.max(Some(dir));
+                }
             }
         }
         return latest.ok_or_else(|| not_found("there are no local runs".to_owned()));
@@ -327,7 +330,6 @@ fn begin_run(manifest: &RunManifest) -> io::Result<Recording> {
     fs::create_dir_all(&dir)?;
     let lock = File::create(dir.join(LOCK_FILE))?;
     lock.lock()?;
-    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(manifest)?)?;
     append_event(
         &dir,
         &LogEvent::Started {
@@ -338,6 +340,8 @@ fn begin_run(manifest: &RunManifest) -> io::Result<Recording> {
             job_name: manifest.job_name.clone(),
         },
     )?;
+    // Last, because it makes the run visible to others.
+    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(manifest)?)?;
     Ok(Recording { dir, _lock: lock })
 }
 
