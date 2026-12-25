@@ -259,7 +259,8 @@ const TOOLS: &[Tool] = &[
         name: "run_list",
         command: &["run", "list"],
         effect: Effect::Reads,
-        description: "Earlier workflow runs with their results.",
+        description: "Earlier workflow runs with their results. testedHead tells whether a run \
+                      tested exactly the files that are recorded now.",
         arguments: &[],
     },
     Tool {

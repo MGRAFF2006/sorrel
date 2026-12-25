@@ -30,6 +30,7 @@ build of `main`.
 | Integrity check and storage accounting (`doctor`) | — | ✓ |
 | Previews (`--dry-run`) of `lane switch`, `merge`, `undo` and `checkpoint restore` | — | ✓ |
 | MCP tools for agents (`sorrel mcp`) | — | ✓ |
+| Workflow runs name the snapshot they tested; secret denials name the missing approval | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |

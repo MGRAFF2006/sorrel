@@ -11,6 +11,7 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::preview::{self, Contents};
 use crate::repo;
 use crate::CommandOutput;
 
@@ -46,6 +47,36 @@ pub struct RunManifest {
     pub status: String,
     pub exit_code: Option<i32>,
     pub injected_secrets: Vec<String>,
+    /// Missing in runs of older versions, and if the files could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<Tested>,
+}
+
+/// The files a run worked on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tested {
+    /// Root tree of the working files when the run began.
+    pub tree: String,
+    /// The snapshot that records exactly these files, if it was HEAD and they
+    /// were the same at the end.
+    pub snapshot: Option<String>,
+    /// Whether the job or someone else changed files that a snapshot includes.
+    /// The result then belongs to no single state.
+    pub changed_during_run: bool,
+}
+
+impl Tested {
+    #[must_use]
+    pub fn new(before: &Contents, after: &Contents) -> Self {
+        let changed_during_run = before.tree != after.tree;
+        let snapshot = before.snapshot.filter(|_| !changed_during_run);
+        Self {
+            tree: before.tree.to_hex(),
+            snapshot: snapshot.map(|id| id.to_hex()),
+            changed_during_run,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +213,8 @@ pub fn now_rfc3339() -> String {
 fn list_output() -> io::Result<CommandOutput> {
     let dir = runs_dir();
     let mut runs = Vec::new();
+    // Without it the list is still useful.
+    let head_tree = preview::head_tree().ok().flatten().map(|id| id.to_hex());
     if dir.is_dir() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -190,7 +223,13 @@ fn list_output() -> io::Result<CommandOutput> {
                 continue;
             }
             let text = fs::read_to_string(manifest_path)?;
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+                if value["tested"].is_object() {
+                    let tested = &value["tested"];
+                    let is_head = tested["changedDuringRun"] == false
+                        && tested["tree"].as_str() == head_tree.as_deref();
+                    value["testedHead"] = is_head.into();
+                }
                 runs.push(value);
             }
         }
@@ -214,8 +253,13 @@ fn list_output() -> io::Result<CommandOutput> {
         } else {
             runs.iter()
                 .filter_map(|run| {
+                    let head = if run["testedHead"] == true {
+                        "  HEAD"
+                    } else {
+                        ""
+                    };
                     Some(format!(
-                        "{}  {}  {}",
+                        "{}  {}  {}{head}",
                         run.get("id")?.as_str()?,
                         run.get("status")?.as_str().unwrap_or("?"),
                         run.get("backend")?.as_str().unwrap_or("?")

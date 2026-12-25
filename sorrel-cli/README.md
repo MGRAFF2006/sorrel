@@ -373,6 +373,18 @@ sorrel workflow run test
 sorrel workflow run test --json
 ```
 
+A run also says which files it tested (`tested` in JSON, kept in `.sorrel/runs`):
+
+| Field | Meaning |
+| --- | --- |
+| `snapshot` | The recorded snapshot whose files these were, or null if they were not all recorded |
+| `tree` | The content of all files a snapshot would include; equal content has an equal id |
+| `changedDuringRun` | Files changed before the job ended, so the result belongs to no single state |
+
+`sorrel run list` marks runs that tested exactly what HEAD records with `HEAD`
+(`testedHead`). That includes runs from just before the files were recorded.
+Ignored files such as dependencies and build output are not compared.
+
 Policy gates still apply to workflow execution. A run is denied when the CLI
 agent principal lacks grants for `workflow.run`, `runner.use`, or any declared
 secret permissions. Workflow parsing only records `secretRefs`; it does not
@@ -382,6 +394,11 @@ the persisted run output. Workflow grant scopes enforce exact `ref`/`path`
 identifiers (or `*`) and the selected `environment`. Unsupported scope fields or
 patterns are rejected; narrow existing grants to these supported constraints.
 Core deny decisions take precedence over allow grants.
+
+When a secret is denied, the message lists the stored grants for that secret with
+the reason each does not apply, such as another workflow or environment, and the
+`sorrel grant create --request-only` command that prepares the missing approval
+for an operator (`decision.explanation` in JSON). Explaining grants nothing.
 
 ## Examples
 

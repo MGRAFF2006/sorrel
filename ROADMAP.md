@@ -52,13 +52,11 @@ separate from receipt-backed integration.
 Extend the MCP adapter (`sorrel mcp`), which covers local work, submission and run
 results, with the state of proposals and checks. Add handoff bundles pinned to a
 base snapshot, with task context, paths, open questions and verification results.
-Explain policy denials with effective scope, expiry and the next approval step;
-explanations never grant access.
 
 Then add stacked-change append/amend/restack/submit and show affected dependent
 reviews. Materialize inspectable context slices pinned to snapshots, reporting
-unresolved imports and exclusions before bidirectional slice sync. Tie workflow
-results to tested snapshots; add log following, authorized streaming and cancellation.
+unresolved imports and exclusions before bidirectional slice sync. Add log
+following, authorized streaming and cancellation.
 
 ## 5. Expand into a dependable team product
 

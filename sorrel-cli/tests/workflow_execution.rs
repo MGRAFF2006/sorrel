@@ -15,6 +15,55 @@ fn run(root: &Path, args: &[&str]) -> (std::process::Output, Value) {
     (output, json)
 }
 
+/// A result counts for a snapshot only if the run saw exactly its files.
+#[test]
+fn a_run_names_the_snapshot_it_tested() {
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let ok = |args: &[&str]| {
+        let (output, json) = run(root, args);
+        assert!(output.status.success(), "{args:?}: {json}");
+        json
+    };
+    fs::write(
+        root.join("sorrel.workflow.yml"),
+        "jobs:\n  test:\n    command: touch build.log\n  format:\n    command: echo changed > a.txt\n",
+    )
+    .unwrap();
+    fs::write(root.join(".sorrelignore"), "*.log\n").unwrap();
+    fs::write(root.join("a.txt"), "one\n").unwrap();
+    ok(&["init", "--json"]);
+    let test = ["workflow", "run", "test", "--json"];
+    let unrecorded = ok(&test)["tested"].clone();
+    assert_eq!(unrecorded["snapshot"], Value::Null);
+    assert_eq!(unrecorded["changedDuringRun"], false);
+
+    let recorded = ok(&["change", "create", "-m", "one", "--json"]);
+    let snapshot = ok(&["status", "--json"])["headSnapshot"]["id"].clone();
+    let tested = ok(&test)["tested"].clone();
+    assert_eq!(tested["snapshot"], snapshot, "{recorded}");
+    // The files were the same before they were recorded.
+    assert_eq!(tested["tree"], unrecorded["tree"]);
+    let runs = ok(&["run", "list", "--json"])["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 2);
+    assert!(runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|run| run["testedHead"] == true));
+
+    let changed = ok(&["workflow", "run", "format", "--json"])["tested"].clone();
+    assert_eq!(changed["changedDuringRun"], true);
+    assert_eq!(changed["snapshot"], Value::Null);
+    ok(&["change", "create", "-m", "changed", "--json"]);
+    let runs = ok(&["run", "list", "--json"])["runs"].clone();
+    assert!(runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|run| run["testedHead"] == false));
+}
+
 #[test]
 fn named_workflow_runs_only_selected_job_dependencies_and_literal_environment() {
     let root = TempDir::new().unwrap();

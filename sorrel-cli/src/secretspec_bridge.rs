@@ -63,6 +63,7 @@ pub enum BridgeError {
     Policy {
         action: String,
         secret_id: String,
+        environment: Option<String>,
         reason: String,
         result: String,
     },
@@ -645,6 +646,7 @@ pub fn authorize_secret(
     Err(BridgeError::Policy {
         action: action.to_owned(),
         secret_id: secret_id.to_owned(),
+        environment: environment.map(str::to_owned),
         reason: decision.reason,
         result: decision.decision.as_str().to_owned(),
     })
