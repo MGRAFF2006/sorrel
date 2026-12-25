@@ -184,6 +184,48 @@ pub fn validate_workspace_snapshot_secrets(
     .validate_tracked_paths()
 }
 
+/// Like [`validate_workspace_snapshot_secrets`], for undoing a merge that left
+/// provider configuration unparseable: such a file is replaced by its version
+/// in the `recorded` snapshot, or ignored if that has none.
+pub fn validate_workspace_snapshot_secrets_during_merge(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    secret_registry: &Path,
+    recorded: &ObjectId,
+) -> SnapshotResult<()> {
+    let root = root.as_ref();
+    let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
+    let mut selection = WorkspaceSelection::empty(&root);
+    for name in PROVIDER_CONFIGS {
+        let Some(bytes) = read_optional(&root.join(name))? else {
+            continue;
+        };
+        match selection.add_provider_config(Path::new(name), &bytes) {
+            Err(SnapshotError::WorkspaceConfiguration { .. }) => {
+                let tree = read_snapshot(store, recorded)?.root_tree.id;
+                let entry = read_tree(store, &tree)?.entries.into_iter().find(|entry| {
+                    entry.entry_type == EntryType::File && entry.path == Path::new(name)
+                });
+                if let Some(entry) = entry {
+                    let blob = crate::read_blob(store, &entry.object.id)?;
+                    selection.add_provider_config(Path::new(name), &blob.content)?;
+                }
+            }
+            result => result?,
+        }
+    }
+    selection.load_provider_registry(secret_registry)?;
+    let tree = read_snapshot(store, snapshot)?.root_tree.id;
+    collect_tracked(
+        store,
+        &tree,
+        &mut selection.tracked,
+        &mut selection.tracked_directories,
+    )?;
+    selection.validate_tracked_paths()
+}
+
 /// Check a prospective checkout's recorded configuration and shared provider paths
 /// in destination coordinates, without creating the directory or copying file values.
 /// `destination` must be an absolute normalized path with an existing canonical parent.
@@ -217,7 +259,7 @@ pub fn validate_workspace_snapshot_secrets_at(
     for entry in read_tree(store, &snapshot.root_tree.id)?.entries {
         if matches!(
             entry.path.to_str(),
-            Some("sorrel.secrets.yml" | "secretspec.toml")
+            Some(name) if PROVIDER_CONFIGS.contains(&name)
         ) {
             if entry.entry_type != EntryType::File {
                 return Err(config_error(
@@ -411,6 +453,9 @@ fn explain_path(
         supported_type: Some(supported_type),
     })
 }
+
+/// Files at the workspace root that name secret providers.
+const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
 
 pub(crate) struct WorkspaceSelection {
     root: PathBuf,

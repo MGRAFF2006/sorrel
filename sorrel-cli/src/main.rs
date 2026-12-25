@@ -17,11 +17,11 @@ use sorrel_core::{
     materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
     parse_object_id_hex, read_conflict, read_merge_result, read_snapshot, read_snapshot_files,
     read_stack, read_tree, restore_snapshot_to_directory, snapshot_diff, validate_snapshot_restore,
-    validate_workspace_snapshot_secrets, write_snapshot, write_tree, ChangeOptions, ConflictType,
-    EntryMode, ExportResult, FileObjectStore, GitExportOptions, GitImportOptions, ImportResult,
-    ImportedCommit, LaneOptions, MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore,
-    ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions, StackOptions,
-    StatCache, Visibility,
+    validate_workspace_snapshot_secrets_during_merge, write_snapshot, write_tree, ChangeOptions,
+    ConflictType, EntryMode, ExportResult, FileObjectStore, GitExportOptions, GitImportOptions,
+    ImportResult, ImportedCommit, LaneOptions, MergeOptions, ObjectId, ObjectKind, ObjectRef,
+    ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions,
+    StackOptions, StatCache, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -2909,12 +2909,14 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         } => (from, left_in_place),
     };
     // Removing merge-added paths must not delete a file that is now a
-    // protected secret provider.
-    to_io(validate_workspace_snapshot_secrets(
+    // protected secret provider. The provider configuration may itself be
+    // conflicted; HEAD's version then says what is protected.
+    to_io(validate_workspace_snapshot_secrets_during_merge(
         &store,
         Path::new("."),
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
+        &head_snapshot,
     ))?;
     restore_worktree_to_snapshot(&store, &merge_snapshot, &head_snapshot)?;
     repo::clear_merge_state()?;
@@ -3137,6 +3139,38 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     let head_id =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
     if head_id != ours_id {
+        // Recording the merge moves HEAD before it removes MERGE_STATE. If
+        // that removal failed, HEAD already is this merge.
+        let head_parents = to_io(read_snapshot(&store, &head_id))?.parents;
+        if head_parents
+            .iter()
+            .map(|parent| parent.id)
+            .eq([ours_id, theirs_id])
+        {
+            clear_recorded_merge()?;
+            return Ok(CommandOutput {
+                json: json!({
+                    "command": "merge",
+                    "mocked": false,
+                    "status": "merged",
+                    "fastForward": false,
+                    "continued": true,
+                    "alreadyRecorded": true,
+                    "repoId": repo_id,
+                    "lane": { "kind": "Lane", "id": merged_lane_id(&state) },
+                    "baseSnapshot": { "kind": "Snapshot", "id": state.base_snapshot },
+                    "oursSnapshot": { "kind": "Snapshot", "id": state.ours_snapshot },
+                    "theirsSnapshot": { "kind": "Snapshot", "id": state.theirs_snapshot },
+                    "headSnapshot": { "kind": "Snapshot", "id": head_id.to_hex() },
+                    "mergeResult": { "kind": "MergeResult", "id": state.merge_result },
+                }),
+                human: format!(
+                    "Merge of {} was already recorded in HEAD ({}); cleared the leftover merge state",
+                    merged_lane_id(&state),
+                    &head_id.to_hex()[..12]
+                ),
+            });
+        }
         return Err(io::Error::other(
             "HEAD moved since the conflicted merge started; abort and re-merge",
         ));
@@ -3240,14 +3274,10 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
         },
         "merge continue",
     )?;
-    repo::clear_merge_state()?;
+    clear_recorded_merge()?;
 
     let (changes, total) = diff_json(&change.diff);
-    let lane_id = if state.lane.is_empty() {
-        "unknown".to_owned()
-    } else {
-        state.lane.clone()
-    };
+    let lane_id = merged_lane_id(&state);
 
     Ok(CommandOutput {
         json: json!({
@@ -3274,6 +3304,25 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
             },
         }),
         human: format!("Continued merge of {lane_id} ({change_id}; {total} path(s))"),
+    })
+}
+
+fn merged_lane_id(state: &repo::MergeState) -> &str {
+    if state.lane.is_empty() {
+        "unknown"
+    } else {
+        &state.lane
+    }
+}
+
+fn clear_recorded_merge() -> io::Result<()> {
+    repo::clear_merge_state().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "the merge is recorded, but its state could not be removed ({error}); run `sorrel merge --continue` again to finish"
+            ),
+        )
     })
 }
 

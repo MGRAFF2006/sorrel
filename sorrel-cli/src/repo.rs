@@ -908,10 +908,9 @@ pub fn heads_dir() -> PathBuf {
     crate::workspace::common_dir().join(HEADS_DIR)
 }
 
-/// Path to the per-lane head file for `lane_id`.
-#[must_use]
-pub fn lane_head_path(lane_id: &str) -> PathBuf {
-    heads_dir().join(sanitize_id(lane_id))
+/// Path to the per-lane head file for `lane_id`, which must be a lane id.
+pub fn lane_head_path(lane_id: &str) -> io::Result<PathBuf> {
+    Ok(heads_dir().join(require_lane_id(lane_id)?))
 }
 
 /// Path to the remotes configuration file.
@@ -1816,7 +1815,7 @@ fn prepare_transition(
                 .as_ref()
                 .ok_or_else(|| invalid_record("lane removal is unsupported"))?;
             updates.push((
-                lane_head_path(lane),
+                lane_head_path(lane)?,
                 serde_json::to_vec(&json!({"snapshot": snapshot}))?,
             ));
         }
@@ -2019,11 +2018,8 @@ pub fn create_checkpoint(name: &str, head: &Head) -> io::Result<Checkpoint> {
 /// missing on an already-initialized workspace.
 pub fn load_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     ensure_heads_migrated()?;
-    let path = lane_head_path(lane_id);
+    let path = lane_head_path(lane_id)?;
     if crate::workspace::current().is_some() {
-        if !valid_component(lane_id) {
-            return Err(invalid_record("invalid shared lane identifier"));
-        }
         let relative = Path::new(HEADS_DIR).join(lane_id);
         validate_metadata_path(&crate::workspace::common_dir(), &relative)?;
         let bytes = match fs::read(&path) {
@@ -2102,6 +2098,13 @@ fn load_head_raw() -> io::Result<Option<Head>> {
         .and_then(Value::as_str)
         .unwrap_or(DEFAULT_LANE_ID)
         .to_owned();
+    if !is_lane_id_syntax(&lane) {
+        return Err(invalid_record(&format!(
+            "`{}` names lane {lane:?}, which is not a lane id; set its \"lane\" to {DEFAULT_LANE_ID:?} or to an id from `{}`",
+            path.display(),
+            registry_dir(LANES_DIR).display()
+        )));
+    }
     let snapshot = value
         .get("snapshot")
         .and_then(Value::as_str)
@@ -2114,6 +2117,16 @@ fn load_head_raw() -> io::Result<Option<Head>> {
 /// lane's `lane_main`, or a lane object id as 64 lowercase hex characters.
 fn is_lane_id_syntax(selector: &str) -> bool {
     selector == DEFAULT_LANE_ID || valid_digest(selector)
+}
+
+/// Lane ids name files, so anything else must not reach a path: mapping it to a
+/// valid filename could select another lane's record.
+fn require_lane_id(lane_id: &str) -> io::Result<&str> {
+    if is_lane_id_syntax(lane_id) {
+        Ok(lane_id)
+    } else {
+        Err(invalid_record(&format!("{lane_id:?} is not a lane id")))
+    }
 }
 
 /// A lane registry record lookup. `Absent` means the record path had no
@@ -2190,8 +2203,7 @@ fn lane_record_from_probe(path: &Path, probe: io::Result<fs::Metadata>) -> io::R
 /// lane with the same name. It fails, naming the record, when one cannot be
 /// read, or when a record with that name has no id, an id without lane id
 /// syntax, or an id other than its filename stem. Skipping or trusting such a record could
-/// resolve the name to the wrong lane: later lookups sanitize the id into a
-/// filename, so a hand-written `lane+main` would act on `lane_main`'s head.
+/// resolve the name to the wrong lane.
 pub fn resolve_lane(selector: &str) -> io::Result<String> {
     let dir = registry_dir(LANES_DIR);
     if is_lane_id_syntax(selector) {
@@ -2317,10 +2329,9 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 }
 
 /// The registered name of a lane for human-facing text, falling back to its id
-/// unless the id is canonical (a legacy alpha `HEAD` may hold a noncanonical
-/// selector whose sanitized filename names another lane's record) and its
-/// registry record is a readable regular file (so a FIFO cannot block) holding
-/// JSON whose `id` equals `lane_id` and whose `name` is non-empty.
+/// unless its registry record is a readable regular file (so a FIFO cannot
+/// block) holding JSON whose `id` equals `lane_id` and whose `name` is
+/// non-empty.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
     if !is_lane_id_syntax(lane_id) {
@@ -2340,9 +2351,10 @@ pub fn lane_display_name(lane_id: &str) -> String {
 /// Returns true when a lane registry entry exists for `lane_id`.
 #[must_use]
 pub fn lane_exists(lane_id: &str) -> bool {
-    registry_dir(LANES_DIR)
-        .join(format!("{}.json", sanitize_id(lane_id)))
-        .is_file()
+    is_lane_id_syntax(lane_id)
+        && registry_dir(LANES_DIR)
+            .join(format!("{lane_id}.json"))
+            .is_file()
 }
 
 /// Persisted remote endpoint configuration.
@@ -2441,8 +2453,17 @@ pub fn registry_dir(name: &str) -> PathBuf {
 }
 
 /// Writes a JSON registry entry atomically at `.sorrel/<dir>/<id>.json`.
+/// Refuses an id that cannot be a filename as it is.
 pub fn write_registry_entry(dir: &str, id: &str, value: &Value) -> io::Result<()> {
-    let path = registry_dir(dir).join(format!("{}.json", sanitize_id(id)));
+    if dir == LANES_DIR {
+        require_lane_id(id)?;
+    } else if !valid_component(id) {
+        return Err(invalid_record(&format!(
+            "{id:?} cannot name a record in `{}`; use only ASCII letters, digits, `.`, `_` and `-`",
+            registry_dir(dir).display()
+        )));
+    }
+    let path = registry_dir(dir).join(format!("{id}.json"));
     write_json_atomic(&path, value)
 }
 
@@ -2465,20 +2486,6 @@ pub fn list_registry_entries(dir: &str) -> io::Result<Vec<Value>> {
         entries.push(serde_json::from_slice(&bytes)?);
     }
     Ok(entries)
-}
-
-/// Sanitizes an id into a filesystem-safe registry filename stem.
-#[must_use]
-fn sanitize_id(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]
