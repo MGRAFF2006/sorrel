@@ -310,8 +310,44 @@ fn a_secret_of_the_recorded_configuration_is_not_recorded_without_it() {
         message.contains("src/.env.dev.example is a secret"),
         "{message}"
     );
+    assert!(!is_stored());
 
     // With the configuration it is an ordinary file.
     json(root, &["change", "create", "-m", "x", "--path", "."]);
     assert!(hunks(root).is_empty());
+}
+
+/// A part of a change can make the recorded configuration name a secret that
+/// the complete change does not name.
+#[test]
+fn a_part_of_the_configuration_is_checked_with_the_files_it_names() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    json(root, &["init"]);
+    let config = |section: &str, file: &str| {
+        let between = "# unchanged\n".repeat(12);
+        let text = format!("{section}:\n  import:\n{between}    envFiles:\n      - path: {file}\n");
+        fs::write(root.join("sorrel.secrets.yml"), text).unwrap();
+    };
+    config("localDev", ".env.old.example");
+    json(root, &["change", "create", "-m", "base"]);
+    config("disabled", ".env.dev.example");
+    fs::write(root.join(".env.dev.example"), "TOKEN=REAL_SECRET\n").unwrap();
+
+    let path = id_of(root, "sorrel.secrets.yml", ".env.dev.example");
+    let secret = id_of(root, ".env.dev.example", "REAL_SECRET");
+    let message = error(
+        root,
+        &[
+            "change", "create", "-m", "x", "--hunk", &path, "--hunk", &secret,
+        ],
+    );
+    assert!(
+        message.contains(".env.dev.example is a secret"),
+        "{message}"
+    );
+    let store = sorrel_core::FileObjectStore::new(root.join(".sorrel")).unwrap();
+    let id = sorrel_core::ObjectId::for_bytes(b"sorrel.blob.v0\nTOKEN=REAL_SECRET\n");
+    assert!(!sorrel_core::ObjectStore::has(&store, &id).unwrap());
+    json(root, &["change", "create", "-m", "x", "--hunk", &path]);
 }

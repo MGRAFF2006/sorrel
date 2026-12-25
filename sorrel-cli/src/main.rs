@@ -1572,7 +1572,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         if let Some((preview, hunks)) = hunks {
             // Exactly what was compared: the files may have changed since.
             if !hunks.whole.is_empty() {
-                let selected = to_io(sorrel_core::record_selected_paths(
+                snapshot = to_io(sorrel_core::record_selected_paths(
                     &preview,
                     &preview,
                     &snapshot,
@@ -1581,33 +1581,32 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                     options.clone(),
                 ))?
                 .id;
-                // The recorded configuration may name secrets that the one in the
-                // working directory does not name any more.
-                sorrel_core::validate_workspace_snapshot_secrets_at(
-                    &preview,
-                    &fs::canonicalize(".")?,
-                    &selected,
-                    &repo::registry_dir(repo::SECRETS_DIR),
-                )
-                .map_err(|error| match error {
-                    SnapshotError::TrackedSecret { path } => io::Error::other(format!(
-                        "{} is a secret according to the recorded secret configuration; to record it, select the change of that configuration too, with --path",
-                        repo::display_path(&path)
-                    )),
-                    error => io::Error::other(error),
-                })?;
-                to_io(sorrel_core::copy_snapshot(&preview, &store, &selected))?;
-                snapshot = selected;
             }
             if !hunks.partial.is_empty() {
                 snapshot = to_io(replace_snapshot_files(
-                    &store,
+                    &preview,
                     &snapshot,
                     &hunks.partial,
                     options,
                 ))?
                 .id;
             }
+            // The configuration this records may name secrets that the one in the
+            // working directory does not name.
+            sorrel_core::validate_workspace_snapshot_secrets_at(
+                &preview,
+                &fs::canonicalize(".")?,
+                &snapshot,
+                &repo::registry_dir(repo::SECRETS_DIR),
+            )
+            .map_err(|error| match error {
+                SnapshotError::TrackedSecret { path } => io::Error::other(format!(
+                    "{} is a secret according to the secret configuration this would record; to record it, select the whole change of that configuration too, with --path",
+                    repo::display_path(&path)
+                )),
+                error => io::Error::other(error),
+            })?;
+            to_io(sorrel_core::copy_snapshot(&preview, &store, &snapshot))?;
             preview.close()?;
         }
         snapshot
@@ -1850,14 +1849,16 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
     // Snapshot the current working tree (minus `.sorrel/`) and diff vs HEAD.
-    // Diff is a read-only view and does not persist the stat cache.
-    let (current, unrecordable) = preview_worktree(&store, &repo_id, None, &[], None)?;
-    let diff = to_io(snapshot_diff(&store, &base_id, &current))?;
+    // Diff is a read-only view: it stores neither contents nor the stat cache.
+    let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
+    let (current, unrecordable) = preview_worktree(&preview, &repo_id, None, &[], None)?;
+    let diff = to_io(snapshot_diff(&preview, &base_id, &current))?;
 
-    let base_files = to_io(read_snapshot_files(&store, &base_id))?;
-    let current_files = to_io(read_snapshot_files(&store, &current))?;
-    let base_modes = snapshot_modes(&store, &base_id)?;
-    let current_modes = snapshot_modes(&store, &current)?;
+    let base_files = to_io(read_snapshot_files(&preview, &base_id))?;
+    let current_files = to_io(read_snapshot_files(&preview, &current))?;
+    let base_modes = snapshot_modes(&preview, &base_id)?;
+    let current_modes = snapshot_modes(&preview, &current)?;
+    preview.close()?;
 
     let mut files_json = Vec::new();
     let mut human = String::new();
