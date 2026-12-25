@@ -177,6 +177,32 @@ fn merge_conflicts_cache_checkpoints_and_undo_are_directory_local() {
 }
 
 #[test]
+fn a_conflicted_provider_configuration_does_not_block_abort() {
+    let configs = [
+        ("sorrel.secrets.yml", "secretRefs:\n  - id: ", "\n"),
+        ("secretspec.toml", "[project]\nname = \"", "\"\n"),
+    ];
+    for (file, before, after) in configs {
+        let f = Fixture::new();
+        let write_config = |root: &Path, id: &str| {
+            fs::write(root.join(file), format!("{before}{id}{after}")).unwrap();
+            ok(root, &["change", "create", "-m", id]);
+        };
+        write_config(&f.main, "main");
+        write_config(&f.other, "other");
+        assert!(!run(&f.other, &["merge", "lane_main"]).status.success());
+        assert!(fs::read_to_string(f.other.join(file))
+            .unwrap()
+            .contains("<<<<<<< ours"));
+        ok(&f.other, &["merge", "--abort"]);
+        assert_eq!(
+            fs::read_to_string(f.other.join(file)).unwrap(),
+            format!("{before}other{after}")
+        );
+    }
+}
+
+#[test]
 fn merging_recorded_work_leaves_other_dirty_checkout_untouched() {
     let f = Fixture::new();
     fs::write(f.main.join("a.txt"), "a\n").unwrap();

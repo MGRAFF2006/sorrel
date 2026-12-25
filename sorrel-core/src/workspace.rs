@@ -41,6 +41,31 @@ pub fn materialize_workspace_snapshot_with_registry(
     options: SnapshotOptions,
     secret_registry: Option<&Path>,
 ) -> SnapshotResult<Snapshot> {
+    let (snapshot, unrecordable) =
+        preview_workspace_snapshot(store, root, baseline, stat_cache, options, secret_registry)?;
+    refuse_unrecordable(unrecordable)?;
+    Ok(snapshot)
+}
+
+fn refuse_unrecordable(paths: Vec<crate::UnrecordablePath>) -> SnapshotResult<()> {
+    if paths.is_empty() {
+        Ok(())
+    } else {
+        Err(SnapshotError::Unrecordable { paths })
+    }
+}
+
+/// Like [`materialize_workspace_snapshot_with_registry`], for showing the state
+/// of a workspace: paths a snapshot cannot represent are left out and returned
+/// instead of failing. Do not record the result as the workspace's content.
+pub fn preview_workspace_snapshot(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    baseline: Option<&ObjectId>,
+    stat_cache: Option<&mut StatCache>,
+    options: SnapshotOptions,
+    secret_registry: Option<&Path>,
+) -> SnapshotResult<(Snapshot, Vec<crate::UnrecordablePath>)> {
     let root = root.as_ref();
     let mut selection =
         WorkspaceSelection::load_with_registry(store, root, baseline, secret_registry)?;
@@ -60,7 +85,8 @@ pub fn materialize_workspace_snapshot_with_registry(
     if let Some(cache) = stat_cache {
         cache.retain(&paths_seen);
     }
-    write_snapshot(store, tree.id, options)
+    let snapshot = write_snapshot(store, tree.id, options)?;
+    Ok((snapshot, selection.unrecordable))
 }
 
 /// Records literal files or directory subtrees over `baseline`, preserving every
@@ -153,6 +179,7 @@ pub fn materialize_workspace_snapshot_paths_with_registry(
         Some(&mut paths_seen),
         Some(&mut selection),
     )?;
+    refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
     let base = read_snapshot(store, baseline)?;
     let tree = overlay_selected_tree(
         store,
@@ -182,6 +209,51 @@ pub fn validate_workspace_snapshot_secrets(
         Some(secret_registry),
     )?
     .validate_tracked_paths()
+}
+
+/// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
+/// removes files of the tentative `snapshot`. The merge may have changed the
+/// provider configuration, so what `recorded`, the snapshot to return to, names
+/// as protected counts as well. `conflicted` holds the content with conflict
+/// markers the merge wrote. While a configuration is still exactly that, it says
+/// nothing by itself, and what `incoming` names counts instead. Any other must
+/// be readable, since it could hide a protected file. Only files that exist can
+/// be lost; the others do not matter.
+pub fn validate_workspace_snapshot_secrets_during_merge(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    secret_registry: &Path,
+    recorded: &ObjectId,
+    incoming: &ObjectId,
+    conflicted: &BTreeMap<PathBuf, Vec<u8>>,
+) -> SnapshotResult<()> {
+    let root = root.as_ref();
+    let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
+    let mut selection = WorkspaceSelection::empty(&root);
+    for name in PROVIDER_CONFIGS {
+        if let Some(bytes) = read_optional(&root.join(name))? {
+            // Not even a successful parse means anything with markers in it.
+            if conflicted.get(Path::new(name)) == Some(&bytes) {
+                selection.add_recorded_provider_config(store, incoming, name)?;
+            } else {
+                selection.add_provider_config(Path::new(name), &bytes)?;
+            }
+        }
+        selection.add_recorded_provider_config(store, recorded, name)?;
+    }
+    selection.load_provider_registry(secret_registry)?;
+    let tree = read_snapshot(store, snapshot)?.root_tree.id;
+    collect_tracked(
+        store,
+        &tree,
+        &mut selection.tracked,
+        &mut selection.tracked_directories,
+    )?;
+    selection
+        .tracked
+        .retain(|path| fs::symlink_metadata(root.join(path)).is_ok());
+    selection.validate_tracked_paths()
 }
 
 /// Check a prospective checkout's recorded configuration and shared provider paths
@@ -217,7 +289,7 @@ pub fn validate_workspace_snapshot_secrets_at(
     for entry in read_tree(store, &snapshot.root_tree.id)?.entries {
         if matches!(
             entry.path.to_str(),
-            Some("sorrel.secrets.yml" | "secretspec.toml")
+            Some(name) if PROVIDER_CONFIGS.contains(&name)
         ) {
             if entry.entry_type != EntryType::File {
                 return Err(config_error(
@@ -378,7 +450,8 @@ fn explain_path(
     let is_directory = info.as_ref().is_some_and(|info| info.is_dir());
     let supported_type = info
         .as_ref()
-        .is_none_or(|info| info.is_dir() || info.is_file());
+        .is_none_or(|info| info.is_dir() || info.is_file())
+        && relative.to_str().is_some();
     // Missing tracked directories still need directory-only ignore rules. Keep
     // is_directory below as an observation of the current filesystem.
     let rule_is_directory =
@@ -412,6 +485,9 @@ fn explain_path(
     })
 }
 
+/// Files at the workspace root that name secret providers.
+const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
+
 pub(crate) struct WorkspaceSelection {
     root: PathBuf,
     selectors: Option<BTreeSet<PathBuf>>,
@@ -420,6 +496,8 @@ pub(crate) struct WorkspaceSelection {
     protected: BTreeSet<PathBuf>,
     rules: BTreeMap<PathBuf, Gitignore>,
     ignored_directories: BTreeSet<PathBuf>,
+    /// Visible paths the walk skipped because a snapshot cannot hold them.
+    pub(crate) unrecordable: Vec<crate::UnrecordablePath>,
 }
 
 impl WorkspaceSelection {
@@ -446,6 +524,7 @@ impl WorkspaceSelection {
             protected: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
+            unrecordable: Vec::new(),
         };
         selection.load_providers(secret_registry)?;
         if let Some(id) = baseline {
@@ -585,18 +664,39 @@ impl WorkspaceSelection {
             protected: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
+            unrecordable: Vec::new(),
         }
     }
 
     pub(crate) fn add_provider_config(&mut self, path: &Path, bytes: &[u8]) -> SnapshotResult<()> {
+        let config = parse_provider_config(&self.root.join(path), bytes)?;
+        self.protect_providers(path, &config)
+    }
+
+    /// Adds the configuration `name` that `snapshot` records, if any.
+    fn add_recorded_provider_config(
+        &mut self,
+        store: &impl ObjectStore,
+        snapshot: &ObjectId,
+        name: &str,
+    ) -> SnapshotResult<()> {
+        let tree = read_tree(store, &read_snapshot(store, snapshot)?.root_tree.id)?;
+        let entry = tree
+            .entries
+            .iter()
+            .find(|entry| entry.entry_type == EntryType::File && entry.path == Path::new(name));
+        match entry {
+            Some(entry) => {
+                let blob = crate::read_blob(store, &entry.object.id)?;
+                self.add_provider_config(Path::new(name), &blob.content)
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn protect_providers(&mut self, path: &Path, config: &Value) -> SnapshotResult<()> {
         let file = self.root.join(path);
-        let config: Value = if path == Path::new("secretspec.toml") {
-            let text = std::str::from_utf8(bytes).map_err(|error| config_error(&file, error))?;
-            toml::from_str(text).map_err(|error| config_error(&file, error))?
-        } else {
-            serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(&file, error))?
-        };
-        self.json_providers(&config)?;
+        self.json_providers(config)?;
         if let Some(imports) = config.pointer("/localDev/import/envFiles") {
             let imports = imports
                 .as_array()
@@ -734,7 +834,20 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
+fn parse_provider_config(file: &Path, bytes: &[u8]) -> SnapshotResult<Value> {
+    if file.file_name() == Some("secretspec.toml".as_ref()) {
+        let text = std::str::from_utf8(bytes).map_err(|error| config_error(file, error))?;
+        toml::from_str(text).map_err(|error| config_error(file, error))
+    } else {
+        serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(file, error))
+    }
+}
+
 fn read_optional(path: &Path) -> SnapshotResult<Option<Vec<u8>>> {
+    // Opening a FIFO would wait for a writer.
+    if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
+        return Err(config_error(path, "must be a regular file"));
+    }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -753,5 +866,83 @@ fn config_error(path: &Path, message: impl std::fmt::Display) -> SnapshotError {
     SnapshotError::WorkspaceConfiguration {
         path: path.to_owned(),
         message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{materialize_snapshot, InMemoryObjectStore, SnapshotOptions};
+
+    /// Two clean text merges can record a configuration that does not parse.
+    /// Deleting it on the other side leaves it in place without markers.
+    #[test]
+    fn an_incoming_configuration_that_cannot_be_read_stops_an_abort() {
+        let store = InMemoryObjectStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let snapshot = || {
+            materialize_snapshot(&store, root, SnapshotOptions::new("repo"))
+                .unwrap()
+                .id
+        };
+        let recorded = snapshot();
+        let broken = b"[project]\nname = \"a\"\nname = \"b\"\n".to_vec();
+        fs::write(root.join("secretspec.toml"), &broken).unwrap();
+        let incoming = snapshot();
+        let conflicted = BTreeMap::from([(PathBuf::from("secretspec.toml"), broken)]);
+        let check = || {
+            validate_workspace_snapshot_secrets_during_merge(
+                &store,
+                root,
+                &incoming,
+                &root.join("no-registry"),
+                &recorded,
+                &incoming,
+                &conflicted,
+            )
+        };
+        assert!(matches!(
+            check(),
+            Err(SnapshotError::WorkspaceConfiguration { .. })
+        ));
+        fs::remove_file(root.join("secretspec.toml")).unwrap();
+        check().unwrap();
+    }
+
+    /// YAML reads some conflicted files as one long text.
+    #[test]
+    fn conflict_markers_that_parse_do_not_hide_an_incoming_provider() {
+        let store = InMemoryObjectStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let snapshot = || {
+            materialize_snapshot(&store, root, SnapshotOptions::new("repo"))
+                .unwrap()
+                .id
+        };
+        fs::write(root.join("local-secrets"), "placeholder\n").unwrap();
+        let recorded = snapshot();
+        let config = root.join("sorrel.secrets.yml");
+        let declared = "secretRefs:\n  - id: a\n    provider: dotenv:local-secrets\n";
+        fs::write(&config, declared).unwrap();
+        let incoming = snapshot();
+        let markers = b"<<<<<<< ours\n{\"a\":1}\n=======\n{\"b\":2}\n>>>>>>> theirs\n";
+        parse_provider_config(&config, markers).unwrap();
+        fs::write(&config, markers).unwrap();
+        let conflicted = BTreeMap::from([(PathBuf::from("sorrel.secrets.yml"), markers.to_vec())]);
+        let result = validate_workspace_snapshot_secrets_during_merge(
+            &store,
+            root,
+            &recorded,
+            &root.join("no-registry"),
+            &recorded,
+            &incoming,
+            &conflicted,
+        );
+        assert!(
+            matches!(result, Err(SnapshotError::TrackedSecret { .. })),
+            "{result:?}"
+        );
     }
 }

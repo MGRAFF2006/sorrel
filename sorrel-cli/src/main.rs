@@ -12,15 +12,17 @@ use cli_policy::{
 use serde_json::{json, Value};
 use sorrel_core::merge3::{merge3, MergeOutcome};
 use sorrel_core::{
-    create_change, create_lane, create_stack, git_export, git_export_with_force, git_import,
-    is_descendant, materialize_workspace_snapshot_with_registry, merge_base,
-    merge_snapshots_with_worktree, parse_object_id_hex, read_conflict, read_merge_result,
+    create_change, create_lane, create_stack, git_branch_tip, git_checkout_root,
+    git_current_branch, git_export_recorded, git_import, git_recover_export, is_descendant,
+    materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
+    parse_object_id_hex, preview_workspace_snapshot, read_conflict, read_merge_result,
     read_snapshot, read_snapshot_files, read_stack, read_tree, restore_snapshot_to_directory,
-    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets, write_snapshot,
-    write_tree, ChangeOptions, ConflictType, EntryMode, FileObjectStore, GitExportOptions,
-    GitImportOptions, ImportResult, ImportedCommit, LaneOptions, MergeOptions, ObjectId,
-    ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind,
-    Principal, SnapshotOptions, StackOptions, StatCache, Visibility,
+    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
+    write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
+    FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, ObjectStoreError,
+    ObjectStoreResult, PathChangeKind, Principal, SnapshotError, SnapshotOptions, StackOptions,
+    StatCache, UnrecordablePath, UnrecordableReason, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -219,9 +221,10 @@ struct GitSyncArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Git branch to keep in sync.
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Git branch to keep in sync (default: the branch checked out in that
+    /// repository, or `main` when it does not exist yet).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Restore the working tree even when it has uncommitted changes.
     #[arg(long)]
@@ -234,9 +237,10 @@ struct GitExportArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Branch to update (created if missing).
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Branch to update, created if missing (default: the branch checked out
+    /// in that repository, or `main` when it does not exist yet).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Snapshot id to export (defaults to HEAD).
     #[arg(long)]
@@ -591,10 +595,25 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("sorrel: {error}");
+            eprintln!("sorrel: {}", neutralize_message(&error.to_string()));
             ExitCode::FAILURE
         }
     }
+}
+
+/// Escapes characters in an error, such as those of a file name it quotes, that
+/// a terminal would act on. Line breaks belong to the message.
+fn neutralize_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| {
+            if c != '\n' && c != '\t' && repo::is_unsafe_display_char(c) {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn run(cli: Cli) -> io::Result<ExitCode> {
@@ -654,6 +673,13 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     }
 
     let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
+    // Prints the value itself.
+    let reveals_secret = matches!(
+        &cli.command,
+        Commands::Secret {
+            command: sorrel_cli::secret_cmd::SecretCommand::Get(args)
+        } if args.reveal
+    );
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
@@ -665,7 +691,11 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         write_json(io::stdout().lock(), &output.json)?;
     } else {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{}", output.human)?;
+        if reveals_secret {
+            writeln!(stdout, "{}", output.human)?;
+        } else {
+            writeln!(stdout, "{}", neutralize_message(&output.human))?;
+        }
     }
     Ok(ExitCode::from(code))
 }
@@ -1060,6 +1090,8 @@ fn status_output() -> io::Result<CommandOutput> {
         0
     };
 
+    let mut unrecordable = Vec::new();
+    let mut only_unrecordable = false;
     let (mut worktree_json, dirty, status_label) = match head.as_ref().and_then(|head| {
         head_snapshot_id(head)
             .transpose()
@@ -1069,8 +1101,9 @@ fn status_output() -> io::Result<CommandOutput> {
             let (_, base_id) = result?;
             let mut stat_cache = repo::load_stat_cache();
             let preview = StatusPreview::new(&store)?;
-            let current =
-                materialize_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
+            let (current, skipped) =
+                preview_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
+            unrecordable = skipped;
             let diff = to_io(snapshot_diff(&preview, &base_id, &current))?;
             // Changed paths may reference preview-only blobs. Keep cache entries
             // only for unchanged files whose content remains in the durable store.
@@ -1086,7 +1119,8 @@ fn status_output() -> io::Result<CommandOutput> {
             preview.close()?;
             repo::save_stat_cache(&stat_cache)?;
             let (changes, total) = diff_json(&diff);
-            let dirty = total > 0;
+            only_unrecordable = total == 0;
+            let dirty = total > 0 || !unrecordable.is_empty();
             (
                 json!({ "dirty": dirty, "changes": changes, "conflicts": conflicts, "mergeInProgress": merge_in_progress }),
                 dirty,
@@ -1113,7 +1147,11 @@ fn status_output() -> io::Result<CommandOutput> {
             "; merge in progress ({conflicts} pending conflict(s)); use `sorrel merge --continue` or `sorrel merge --abort`"
         ));
     }
-    if dirty {
+    worktree_json["unrecordable"] = unrecordable_json(&unrecordable);
+    if !unrecordable.is_empty() {
+        human.push_str(&format!("\n\n{}", unrecordable_human(&unrecordable)));
+    }
+    if dirty && !only_unrecordable {
         human.push_str(&status_changes_human(
             &worktree_json["changes"],
             merge_in_progress,
@@ -1311,7 +1349,7 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
     };
     let fact =
         |value: Option<bool>| value.map_or("unknown", |value| if value { "true" } else { "false" });
-    let human = format!("{state}: {}\ntracked={} ignored={} protected={} metadata={} exists={} directory={} supportedType={}", explanation.path.display(), explanation.tracked, explanation.ignored, explanation.protected, explanation.metadata, fact(explanation.exists), fact(explanation.is_directory), fact(explanation.supported_type));
+    let human = format!("{state}: {}\ntracked={} ignored={} protected={} metadata={} exists={} directory={} supportedType={}", repo::display_path(&explanation.path), explanation.tracked, explanation.ignored, explanation.protected, explanation.metadata, fact(explanation.exists), fact(explanation.is_directory), fact(explanation.supported_type));
     let mut json = serde_json::to_value(&explanation)?;
     json["command"] = json!("path explain");
     json["mocked"] = json!(false);
@@ -1330,7 +1368,7 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
 
     // Snapshot the current working tree (minus `.sorrel/`) and diff vs HEAD.
     // Diff is a read-only view and does not persist the stat cache.
-    let current = materialize_worktree(&store, &repo_id, None, &[], None)?;
+    let (current, unrecordable) = preview_worktree(&store, &repo_id, None, &[], None)?;
     let diff = to_io(snapshot_diff(&store, &base_id, &current))?;
 
     let base_files = to_io(read_snapshot_files(&store, &base_id))?;
@@ -1352,7 +1390,10 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         let old_bytes = base_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = current_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
 
-        let header = format!("diff --sorrel {path_str} ({kind})\n");
+        let header = format!(
+            "diff --sorrel {} ({kind})\n",
+            repo::quote_path_for_terminal(&path_str)
+        );
         let (mut file_json, mut file_human) = match (
             std::str::from_utf8(old_bytes),
             std::str::from_utf8(new_bytes),
@@ -1423,8 +1464,11 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         human.push_str(&file_human);
     }
 
-    if files_json.is_empty() {
+    if files_json.is_empty() && unrecordable.is_empty() {
         human = "No changes against HEAD".to_owned();
+    }
+    if !unrecordable.is_empty() {
+        human.push_str(&unrecordable_human(&unrecordable));
     }
 
     Ok(CommandOutput {
@@ -1433,7 +1477,8 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
             "mocked": false,
             "repoId": repo_id,
             "baseSnapshot": { "kind": "Snapshot", "id": base_id.to_hex() },
-            "files": files_json
+            "files": files_json,
+            "unrecordable": unrecordable_json(&unrecordable)
         }),
         human: human.trim_end().to_owned(),
     })
@@ -2276,65 +2321,18 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
             .ok_or_else(|| io::Error::other("HEAD has no snapshot to export"))?
     };
 
-    let mut snapshot_to_git: std::collections::BTreeMap<ObjectId, String> =
-        std::collections::BTreeMap::new();
-    if let Some(map) = load_git_map_fields()? {
-        if let Some(obj) = map.git_to_snapshot.as_object() {
-            for (sha, snap) in obj {
-                if let Some(hex) = snap.as_str() {
-                    if let Ok(id) = parse_object_id_hex(hex) {
-                        snapshot_to_git.insert(id, sha.clone());
-                    }
-                }
-            }
-        }
-        if let Some(commits) = map.commits.as_array() {
-            for commit in commits {
-                let sha = commit.get("gitSha").and_then(Value::as_str);
-                let snap = commit.get("snapshot").and_then(Value::as_str);
-                if let (Some(sha), Some(hex)) = (sha, snap) {
-                    if let Ok(id) = parse_object_id_hex(hex) {
-                        snapshot_to_git.insert(id, sha.to_owned());
-                    }
-                }
-            }
-        }
-    }
-
+    refuse_pending_merge_at_destination(&git_path)?;
     let mut options = GitExportOptions::new(&git_path, tip);
-    options.branch = args.branch;
-    options.snapshot_to_git = snapshot_to_git;
+    options.branch = git_branch_or_current(&git_path, args.branch)?;
+    options.known_commits = load_git_sha_map()?;
 
-    let exported = to_io(git_export_with_force(&store, options, args.force))?;
+    let exported = to_io(git_export_recorded(
+        &store,
+        options,
+        args.force,
+        write_git_export_map,
+    ))?;
     let created = exported.commits.iter().filter(|c| c.created).count();
-
-    let commits_json: Vec<Value> = exported
-        .commits
-        .iter()
-        .map(|c| {
-            json!({
-                "gitSha": c.git_sha,
-                "snapshot": c.snapshot_id.to_hex(),
-                "message": c.message,
-                "created": c.created,
-            })
-        })
-        .collect();
-
-    let git_to_snapshot: serde_json::Map<String, Value> = exported
-        .snapshot_to_git
-        .iter()
-        .map(|(id, sha)| (sha.clone(), Value::String(id.to_hex())))
-        .collect();
-
-    let map_value = json!({
-        "schemaVersion": PROTOCOL_VERSION,
-        "kind": "GitExportMap",
-        "branch": exported.branch,
-        "commits": commits_json,
-        "gitToSnapshot": git_to_snapshot,
-    });
-    repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
 
     Ok(CommandOutput {
         json: json!({
@@ -2367,6 +2365,71 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     })
 }
 
+/// Writes `.sorrel/git-map.json` for a finished export. It keeps the commits
+/// known from other repositories, whose next sync needs them.
+fn write_git_export_map(exported: &ExportResult) -> io::Result<()> {
+    let commits_json: Vec<Value> = exported
+        .commits
+        .iter()
+        .map(|c| {
+            json!({
+                "gitSha": c.git_sha,
+                "snapshot": c.snapshot_id.to_hex(),
+                "message": c.message,
+                "created": c.created,
+            })
+        })
+        .collect();
+
+    let git_to_snapshot: serde_json::Map<String, Value> = exported
+        .git_to_snapshot
+        .iter()
+        .map(|(sha, id)| (sha.clone(), Value::String(id.to_hex())))
+        .collect();
+
+    let map_value = json!({
+        "schemaVersion": PROTOCOL_VERSION,
+        "kind": "GitExportMap",
+        "branch": exported.branch,
+        "commits": commits_json,
+        "gitToSnapshot": git_to_snapshot,
+    });
+    repo::write_json_atomic(&repo::git_map_path(), &map_value)
+}
+
+/// The branch given with `--branch`, or the one checked out at `git_path`.
+fn git_branch_or_current(git_path: &Path, branch: Option<String>) -> io::Result<String> {
+    match branch {
+        Some(branch) => Ok(branch),
+        None => to_io(git_current_branch(git_path)),
+    }
+}
+
+/// Refuses to export into another Sorrel workspace that has a pending merge:
+/// a first Git checkout there writes files a resolution may have deleted.
+fn refuse_pending_merge_at_destination(git_path: &Path) -> io::Result<()> {
+    // The path itself too: Git may not be initialized there yet.
+    let checkout = to_io(git_checkout_root(git_path))?;
+    for root in std::iter::once(git_path).chain(checkout.as_deref()) {
+        let pending = repo::merge_in_progress_at(root).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot tell whether a merge is in progress in {}: {error}",
+                    root.display()
+                ),
+            )
+        })?;
+        if pending {
+            return Err(io::Error::other(format!(
+                "a merge is in progress in {}; finish it there with `sorrel merge --continue` or `sorrel merge --abort` before exporting to it",
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Bidirectional fast-forward sync between the workspace and a mirrored Git
 /// branch (colocated `.git` or a separate mirror directory).
 ///
@@ -2387,24 +2450,24 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         head,
     } = open_repo()?;
     refuse_during_pending_merge("syncing with Git")?;
+    let branch = git_branch_or_current(&git_path, args.branch)?;
+    to_io(git_recover_export(&git_path))?;
+    let git_tip = to_io(git_branch_tip(&git_path, &branch))?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
 
     let sha_map = load_git_sha_map()?;
-    let git_tip = git_branch_tip(&git_path, &args.branch);
 
     match (git_tip.as_deref(), head_id) {
         (None, None) => Err(io::Error::other(
             "nothing to sync: the Git branch does not exist and Sorrel HEAD is unborn",
         )),
         // Sorrel has history, the Git branch does not exist yet → bootstrap/push.
-        (None, Some(tip)) => {
-            git_sync_push(&store, &repo_id, &git_path, &args.branch, tip, &sha_map)
-        }
+        (None, Some(tip)) => git_sync_push(&store, &repo_id, &git_path, &branch, tip, &sha_map),
         // Git has history, Sorrel HEAD is unborn → pull everything.
         (Some(tip_sha), None) => {
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, tip_sha, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             git_sync_finish_pull(
                 &store,
                 &repo_id,
@@ -2416,7 +2479,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             Ok(git_sync_pulled_output(
                 &repo_id,
                 &git_path,
-                &args.branch,
+                &branch,
                 tip_sha,
                 &imported.head_snapshot.to_hex(),
                 &imported.commits,
@@ -2432,13 +2495,13 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                             "status": "up-to-date",
                             "repoId": repo_id,
                             "gitPath": git_path,
-                            "branch": args.branch,
+                            "branch": branch,
                             "headSnapshot": { "kind": "Snapshot", "id": head_snapshot.to_hex() },
                             "headGitSha": tip_sha,
                         }),
                         human: format!(
                             "Git mirror up to date (branch '{}' at {})",
-                            args.branch,
+                            branch,
                             &tip_sha[..12.min(tip_sha.len())]
                         ),
                     });
@@ -2449,7 +2512,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                         &store,
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         head_snapshot,
                         &sha_map,
                     );
@@ -2471,17 +2534,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                     return Ok(git_sync_pulled_output(
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         tip_sha,
                         &mapped.to_hex(),
                         &[],
                     ));
                 }
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &mapped)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &mapped)?;
                 return Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &mapped,
                     &lane_id,
@@ -2491,8 +2554,8 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             }
 
             // The Git tip is unmapped → Git gained new commits; import them.
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, tip_sha, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             let theirs = imported.head_snapshot;
             if to_io(is_descendant(&store, head_snapshot, theirs))?
                 || snapshot_is_empty_root(&store, &head_snapshot)?
@@ -2508,17 +2571,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                 Ok(git_sync_pulled_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     tip_sha,
                     &theirs.to_hex(),
                     &imported.commits,
                 ))
             } else {
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &theirs)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &theirs)?;
                 Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &theirs,
                     &lane_id,
@@ -2548,11 +2611,13 @@ fn git_sync_import(
     store: &FileObjectStore,
     repo_id: &str,
     git_path: &Path,
-    branch: &str,
+    tip: &str,
     sha_map: &std::collections::BTreeMap<String, ObjectId>,
 ) -> io::Result<ImportResult> {
     let mut options = GitImportOptions::new(git_path, repo_id.to_owned());
-    options.git_ref = format!("refs/heads/{branch}");
+    // The commit that was compared, from the same repository.
+    options.git_ref = tip.to_owned();
+    options.exact_path = true;
     options.known_commits = sha_map.clone();
     let imported = to_io(git_import(store, options))?;
     for commit in &imported.commits {
@@ -2613,25 +2678,13 @@ fn git_sync_push(
     tip: ObjectId,
     sha_map: &std::collections::BTreeMap<String, ObjectId>,
 ) -> io::Result<CommandOutput> {
-    let snapshot_to_git: std::collections::BTreeMap<ObjectId, String> =
-        sha_map.iter().map(|(sha, id)| (*id, sha.clone())).collect();
+    refuse_pending_merge_at_destination(git_path)?;
     let mut options = GitExportOptions::new(git_path, tip);
     options.branch = branch.to_owned();
-    options.snapshot_to_git = snapshot_to_git;
-    let exported = to_io(git_export(store, options))?;
-
-    let mut merged = sha_map.clone();
-    for (id, sha) in &exported.snapshot_to_git {
-        merged.insert(sha.clone(), *id);
-    }
-    write_git_sync_map(branch, &merged)?;
-
-    // Colocated checkouts keep the synced branch checked out; refresh the Git
-    // index so `git status` stays clean after the ref moved (worktree already
-    // matches the exported content).
-    if git_checked_out_branch(git_path).as_deref() == Some(branch) {
-        git_reset_index(git_path, &exported.head_git_sha);
-    }
+    options.known_commits = sha_map.clone();
+    let exported = to_io(git_export_recorded(store, options, false, |exported| {
+        write_git_sync_map(branch, &exported.git_to_snapshot)
+    }))?;
 
     let created = exported.commits.iter().filter(|c| c.created).count();
     let sha = exported.head_git_sha.clone();
@@ -2724,27 +2777,52 @@ fn git_sync_diverged_output(
 }
 
 /// Parks the imported Git tip on lane `git/<branch>` so a divergent mirror can
-/// be resolved with a normal `sorrel merge`. Reuses the lane when it exists.
+/// be resolved with a normal `sorrel merge`. Moves that lane forward when it
+/// exists; if it holds anything else, such as work recorded there, that stays
+/// and the tip gets a lane of its own.
 fn park_git_lane(
     store: &FileObjectStore,
     branch: &str,
     theirs: &ObjectId,
 ) -> io::Result<(String, String)> {
-    let name = format!("git/{branch}");
+    let mut name = format!("git/{branch}");
     let theirs_hex = theirs.to_hex();
     repo::ensure_heads_migrated()?;
 
-    for entry in repo::list_registry_entries(repo::LANES_DIR)? {
-        if entry.get("name").and_then(Value::as_str) == Some(name.as_str()) {
-            if let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) {
-                workspace::check_lane_writer(&id)?;
-                let mut updated = entry;
-                updated["headSnapshot"] = json!({ "kind": "Snapshot", "id": theirs_hex });
-                repo::write_registry_entry(repo::LANES_DIR, &id, &updated)?;
-                repo::write_lane_head_action(&id, &theirs_hex, "git sync")?;
-                return Ok((id, name));
-            }
+    let lanes = repo::list_registry_entries(repo::LANES_DIR)?;
+    let field =
+        |lane: &Value, key: &str, value: &str| lane.get(key).and_then(Value::as_str) == Some(value);
+    while lanes.iter().any(|lane| field(lane, "name", &name)) {
+        // Refuses a damaged or ambiguous record, which could name another lane.
+        let id = repo::resolve_lane(&name)?;
+        let id = id.as_str();
+        let entry = lanes
+            .iter()
+            .find(|lane| field(lane, "id", id) && field(lane, "name", &name))
+            .ok_or_else(|| io::Error::other(format!("lane {name:?} has no record")))?;
+        let head = repo::load_lane_head(id)?
+            .map(|hex| to_io(parse_object_id_hex(&hex)))
+            .transpose()?;
+        let moves_forward = match head {
+            Some(head) => head == *theirs || to_io(is_descendant(store, head, *theirs))?,
+            None => true,
+        };
+        if moves_forward {
+            workspace::check_lane_writer(id)?;
+            let mut updated = entry.clone();
+            updated["headSnapshot"] = json!({ "kind": "Snapshot", "id": theirs_hex });
+            repo::write_registry_entry(repo::LANES_DIR, id, &updated)?;
+            repo::write_lane_head_action(id, &theirs_hex, "git sync")?;
+            return Ok((id.to_owned(), name));
         }
+        name = match name.strip_prefix(&format!("git/{branch}-")) {
+            None => format!("git/{branch}-{}", &theirs_hex[..12]),
+            Some(_) => {
+                return Err(io::Error::other(format!(
+                    "lane {name:?} holds other work; merge or rename it, then sync again"
+                )))
+            }
+        };
     }
 
     let mut options = LaneOptions::new(
@@ -2837,54 +2915,6 @@ fn write_git_sync_map(
     repo::write_json_atomic(&repo::git_map_path(), &value)
 }
 
-/// Resolves the full SHA of `refs/heads/<branch>`, or `None` when the branch
-/// (or repository) does not exist.
-fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .current_dir(git_path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if sha.is_empty() {
-        None
-    } else {
-        Some(sha)
-    }
-}
-
-/// Returns the branch checked out at `git_path`, if HEAD is a symbolic ref.
-fn git_checked_out_branch(git_path: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(git_path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
-    }
-}
-
-/// Best-effort `git reset --mixed <sha>` to refresh a colocated index after the
-/// checked-out branch ref moved (the worktree already matches the new commit).
-fn git_reset_index(git_path: &Path, sha: &str) {
-    let _ = std::process::Command::new("git")
-        .args(["reset", "--quiet", "--mixed", sha])
-        .current_dir(git_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
 fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {
     match (args.abort, args.r#continue, args.lane_id.as_deref()) {
         (true, true, _) => Err(io::Error::new(
@@ -2926,7 +2956,10 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    let (merge_snapshot, left_in_place) = match plan_merge_abort(&store, &head_snapshot)? {
+    let (merge_snapshot, left_in_place, incoming, conflicted) = match plan_merge_abort(
+        &store,
+        &head_snapshot,
+    )? {
         AbortPlan::HeadMoved { ours } => {
             // Recording or switching lanes moved HEAD after the merge started;
             // the working tree now belongs to that HEAD, so only drop the
@@ -2952,17 +2985,35 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         AbortPlan::Restore {
             from,
             left_in_place,
-        } => (from, left_in_place),
+            incoming,
+            conflicted,
+        } => (from, left_in_place, incoming, conflicted),
     };
     // Removing merge-added paths must not delete a file that is now a
     // protected secret provider.
-    to_io(validate_workspace_snapshot_secrets(
+    validate_workspace_snapshot_secrets_during_merge(
         &store,
         Path::new("."),
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
-    ))?;
-    restore_worktree_to_snapshot(&store, &merge_snapshot, &head_snapshot)?;
+        &head_snapshot,
+        &incoming,
+        &conflicted,
+    )
+    .map_err(|error| match error {
+        SnapshotError::WorkspaceConfiguration { .. } => io::Error::other(format!(
+            "{error}; it could name a secret file that aborting would delete, so correct that and abort again"
+        )),
+        SnapshotError::TrackedSecret { path } => io::Error::other(format!(
+            "aborting would delete {}, which is now a protected secret file; move it out of the workspace, abort again and put it back",
+            repo::display_path(&path)
+        )),
+        error => io::Error::other(error.to_string()),
+    })?;
+    if let Some(layout) = workspace::current() {
+        workspace::validate_recorded_secrets(layout, &store, &head_snapshot)?;
+    }
+    replace_worktree(&store, &merge_snapshot, &head_snapshot)?;
     repo::clear_merge_state()?;
 
     let mut human = format!(
@@ -2972,7 +3023,7 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     if !left_in_place.is_empty() {
         human.push_str(&format!(
             "; this merge was started by an older Sorrel that did not record which files it wrote, so these incoming paths were left in place for review: {}",
-            left_in_place.join(", ")
+            display_paths(&left_in_place)
         ));
     }
     Ok(CommandOutput {
@@ -2998,6 +3049,9 @@ enum AbortPlan {
     Restore {
         from: ObjectId,
         left_in_place: Vec<String>,
+        incoming: ObjectId,
+        /// What the merge wrote for conflicted paths.
+        conflicted: Contents,
     },
 }
 
@@ -3060,10 +3114,13 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     if ours != *head_snapshot {
         return Ok(AbortPlan::HeadMoved { ours });
     }
+    let (_, conflicted) = conflict_files(store, &result)?;
     if let Some(working) = working {
         return Ok(AbortPlan::Restore {
             from: working,
             left_in_place: Vec::new(),
+            incoming: theirs,
+            conflicted,
         });
     }
 
@@ -3103,7 +3160,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     if !ambiguous.is_empty() {
         return Err(io::Error::other(format!(
             "cannot abort: this merge was started by an older Sorrel that did not record which files it deleted, and these paths the incoming lane deletes now differ from HEAD, so they may be files you created: {}; move them aside and run `sorrel merge --abort` again (the working tree and merge state were left unchanged)",
-            ambiguous.join(", ")
+            display_paths(&ambiguous)
         )));
     }
     // Use the snapshot diff so mode-only changes (for example `chmod +x`)
@@ -3129,6 +3186,8 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     Ok(AbortPlan::Restore {
         from: *head_snapshot,
         left_in_place,
+        incoming: theirs,
+        conflicted,
     })
 }
 
@@ -3183,6 +3242,38 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     let head_id =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
     if head_id != ours_id {
+        // Recording the merge moves HEAD before it removes MERGE_STATE. If
+        // that removal failed, HEAD already is this merge.
+        let head_parents = to_io(read_snapshot(&store, &head_id))?.parents;
+        if head_parents
+            .iter()
+            .map(|parent| parent.id)
+            .eq([ours_id, theirs_id])
+        {
+            clear_recorded_merge()?;
+            return Ok(CommandOutput {
+                json: json!({
+                    "command": "merge",
+                    "mocked": false,
+                    "status": "merged",
+                    "fastForward": false,
+                    "continued": true,
+                    "alreadyRecorded": true,
+                    "repoId": repo_id,
+                    "lane": { "kind": "Lane", "id": merged_lane_id(&state) },
+                    "baseSnapshot": { "kind": "Snapshot", "id": state.base_snapshot },
+                    "oursSnapshot": { "kind": "Snapshot", "id": state.ours_snapshot },
+                    "theirsSnapshot": { "kind": "Snapshot", "id": state.theirs_snapshot },
+                    "headSnapshot": { "kind": "Snapshot", "id": head_id.to_hex() },
+                    "mergeResult": { "kind": "MergeResult", "id": state.merge_result },
+                }),
+                human: format!(
+                    "Merge of {} was already recorded in HEAD ({}); cleared the leftover merge state",
+                    merged_lane_id(&state),
+                    &head_id.to_hex()[..12]
+                ),
+            });
+        }
         return Err(io::Error::other(
             "HEAD moved since the conflicted merge started; abort and re-merge",
         ));
@@ -3230,7 +3321,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
                 io::ErrorKind::InvalidInput,
                 format!(
                     "--resolved path is not a pending conflict: {}",
-                    path.display()
+                    repo::display_path(path)
                 ),
             ));
         }
@@ -3238,7 +3329,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     }
     let missing: Vec<_> = nontext_paths
         .difference(&acknowledged)
-        .map(|path| path.display().to_string())
+        .map(|path| repo::display_path(path))
         .collect();
     if !missing.is_empty() {
         return Err(io::Error::other(format!("non-text conflicts need explicit acknowledgment: {}; choose each file's contents or deletion, then repeat --resolved <path> for every listed path with --continue", missing.join(", "))));
@@ -3248,7 +3339,7 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     if !remaining.is_empty() {
         return Err(io::Error::other(format!(
             "unresolved conflict markers in: {}; remove markers before --continue",
-            remaining.join(", ")
+            display_paths(&remaining)
         )));
     }
 
@@ -3286,14 +3377,10 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
         },
         "merge continue",
     )?;
-    repo::clear_merge_state()?;
+    clear_recorded_merge()?;
 
     let (changes, total) = diff_json(&change.diff);
-    let lane_id = if state.lane.is_empty() {
-        "unknown".to_owned()
-    } else {
-        state.lane.clone()
-    };
+    let lane_id = merged_lane_id(&state);
 
     Ok(CommandOutput {
         json: json!({
@@ -3323,6 +3410,25 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
     })
 }
 
+fn merged_lane_id(state: &repo::MergeState) -> &str {
+    if state.lane.is_empty() {
+        "unknown"
+    } else {
+        &state.lane
+    }
+}
+
+fn clear_recorded_merge() -> io::Result<()> {
+    repo::clear_merge_state().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "the merge is recorded, but its state could not be removed ({error}); run `sorrel merge --continue` again to finish"
+            ),
+        )
+    })
+}
+
 /// Returns sorted worktree paths that still contain Git-style conflict markers.
 fn conflict_marker_paths() -> io::Result<Vec<String>> {
     let mut paths = Vec::new();
@@ -3334,8 +3440,13 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
             if name == repo::SORREL_DIR || name == ".git" {
                 continue;
             }
-            if path.is_dir() {
+            // Not through links, and never a FIFO, which would block.
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
                 walk(&path, out)?;
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else {
@@ -3465,7 +3576,10 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let Some(result_snapshot) = merge_result.merged_snapshot else {
         // Apply clean changes before overlaying conflict markers; HEAD stays at ours.
         restore_worktree_to_snapshot(&store, &ours_id, &working_snapshot)?;
-        let paths = write_conflict_markers(&store, &merge_result, &base_id, &ours_id, &theirs_id)?;
+        let (paths, files) = conflict_files(&store, &merge_result)?;
+        for (path, content) in &files {
+            write_worktree_file(path, content)?;
+        }
         repo::write_merge_state_record(&repo::MergeState {
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
@@ -3476,7 +3590,7 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             message,
         })?;
 
-        let listed = paths.join(", ");
+        let listed = display_paths(&paths);
         return Err(io::Error::other(format!(
             "merge conflicts in: {listed}; fix text markers and acknowledge every binary or modify/delete path with `sorrel merge --continue --resolved <path>` (repeat --resolved), or `sorrel merge --abort`"
         )));
@@ -3539,26 +3653,25 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     })
 }
 
-/// Writes marker-annotated content into the working tree for every conflicted
-/// path of `merge_result` and returns the sorted list of those paths.
+/// File contents by workspace-relative path.
+type Contents = BTreeMap<PathBuf, Vec<u8>>;
+
+/// Returns the sorted conflicted paths of `merge_result` and the content to
+/// write for them into a working tree that has the clean merged changes.
 ///
-/// The working tree already contains clean merged changes, so only conflicted
-/// paths are touched: content/add-add conflicts get
-/// `merge3` marker output, modify/delete keeps whichever side still has the
-/// file, and binary conflicts keep ours untouched.
-fn write_conflict_markers(
+/// Content/add-add conflicts get `merge3` marker output, modify/delete keeps
+/// whichever side still has the file, and binary conflicts keep ours untouched.
+fn conflict_files(
     store: &FileObjectStore,
     merge_result: &sorrel_core::MergeResult,
-    base_id: &ObjectId,
-    ours_id: &ObjectId,
-    theirs_id: &ObjectId,
-) -> io::Result<Vec<String>> {
-    let base_files = to_io(read_snapshot_files(store, base_id))?;
-    let ours_files = to_io(read_snapshot_files(store, ours_id))?;
-    let theirs_files = to_io(read_snapshot_files(store, theirs_id))?;
+) -> io::Result<(Vec<String>, Contents)> {
+    let base_files = to_io(read_snapshot_files(store, &merge_result.base_snapshot))?;
+    let ours_files = to_io(read_snapshot_files(store, &merge_result.ours_snapshot))?;
+    let theirs_files = to_io(read_snapshot_files(store, &merge_result.theirs_snapshot))?;
     let empty: Vec<u8> = Vec::new();
 
     let mut paths = Vec::new();
+    let mut files = BTreeMap::new();
     for conflict_id in &merge_result.conflicts {
         let conflict = to_io(read_conflict(store, conflict_id))?;
         let path = conflict.path.clone();
@@ -3574,7 +3687,7 @@ fn write_conflict_markers(
                     ..
                 } = merge3(base, ours, theirs)
                 {
-                    write_worktree_file(&path, &merged_with_markers)?;
+                    files.insert(path, merged_with_markers);
                 }
             }
             ConflictType::ModifyDelete => {
@@ -3582,7 +3695,7 @@ fn write_conflict_markers(
                 // file, resurrect theirs so the conflict is visible.
                 if !ours_files.contains_key(&path) {
                     if let Some(theirs) = theirs_files.get(&path) {
-                        write_worktree_file(&path, theirs)?;
+                        files.insert(path, theirs.clone());
                     }
                 }
             }
@@ -3591,7 +3704,7 @@ fn write_conflict_markers(
     }
 
     paths.sort();
-    Ok(paths)
+    Ok((paths, files))
 }
 
 /// Writes `bytes` to a repo-relative working-tree path, creating parents.
@@ -3625,6 +3738,15 @@ fn restore_worktree_to_snapshot(
     if let Some(layout) = workspace::current() {
         workspace::validate_snapshot_secrets(layout, store, target)?;
     }
+    replace_worktree(store, current, target)
+}
+
+/// [`restore_worktree_to_snapshot`] after the caller checked for secrets.
+fn replace_worktree(
+    store: &FileObjectStore,
+    current: &ObjectId,
+    target: &ObjectId,
+) -> io::Result<()> {
     // Validate the complete object graph before removing any existing file.
     let current_paths = to_io(validate_snapshot_restore(store, current))?;
     let target_paths = to_io(validate_snapshot_restore(store, target))?;
@@ -3642,7 +3764,7 @@ fn restore_worktree_to_snapshot(
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(io::Error::other(format!(
                         "refusing to restore through symlink {}",
-                        ancestor.display()
+                        repo::display_path(ancestor)
                     )));
                 }
                 Ok(metadata)
@@ -3650,7 +3772,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "restore path is blocked by {}",
-                        ancestor.display()
+                        repo::display_path(ancestor)
                     )));
                 }
                 Ok(metadata)
@@ -3662,7 +3784,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "restore directory is blocked by an untracked or ignored path: {}",
-                        path.display()
+                        repo::display_path(path)
                     )));
                 }
                 Ok(metadata)
@@ -3672,7 +3794,7 @@ fn restore_worktree_to_snapshot(
                 {
                     return Err(io::Error::other(format!(
                         "tracked file is blocked by {}",
-                        path.display()
+                        repo::display_path(path)
                     )));
                 }
                 Ok(_) => {}
@@ -3694,7 +3816,7 @@ fn restore_worktree_to_snapshot(
             Ok(metadata) if !metadata.is_file() || !current_files.contains_key(path) => {
                 return Err(io::Error::other(format!(
                     "restore would overwrite an untracked or ignored path: {}",
-                    path.display()
+                    repo::display_path(path)
                 )));
             }
             Ok(metadata) => {
@@ -3704,7 +3826,7 @@ fn restore_worktree_to_snapshot(
                     if metadata.nlink() > 1 {
                         return Err(io::Error::other(format!(
                             "restore would modify a hard-linked file: {}",
-                            path.display()
+                            repo::display_path(path)
                         )));
                     }
                 }
@@ -3748,7 +3870,7 @@ fn validate_directory_replacement(
     if !current_paths.contains(path) {
         return Err(io::Error::other(format!(
             "restore would overwrite an untracked or ignored path: {}",
-            path.display()
+            repo::display_path(path)
         )));
     }
     for entry in fs::read_dir(path)? {
@@ -3759,7 +3881,7 @@ fn validate_directory_replacement(
         } else if !entry.file_type()?.is_file() || !removed.contains(&child) {
             return Err(io::Error::other(format!(
                 "restore would overwrite an untracked or ignored path: {}",
-                child.display()
+                repo::display_path(&child)
             )));
         }
     }
@@ -4476,6 +4598,25 @@ fn materialize_worktree(
     parents: &[ObjectId],
     stat_cache: Option<&mut StatCache>,
 ) -> io::Result<ObjectId> {
+    let (snapshot, unrecordable) = preview_worktree(store, repo_id, message, parents, stat_cache)?;
+    if unrecordable.is_empty() {
+        Ok(snapshot)
+    } else {
+        to_io(Err(SnapshotError::Unrecordable {
+            paths: unrecordable,
+        }))
+    }
+}
+
+/// Like [`materialize_worktree`], but returns paths no snapshot can hold instead
+/// of failing. Only for showing the working tree.
+fn preview_worktree(
+    store: &impl ObjectStore,
+    repo_id: &str,
+    message: Option<String>,
+    parents: &[ObjectId],
+    stat_cache: Option<&mut StatCache>,
+) -> io::Result<(ObjectId, Vec<UnrecordablePath>)> {
     let mut options = SnapshotOptions::new(repo_id.to_owned());
     options.created_at = repo::now_rfc3339();
     options.message = message;
@@ -4495,7 +4636,7 @@ fn materialize_worktree(
             .transpose()?
             .flatten(),
     };
-    let snapshot = to_io(materialize_workspace_snapshot_with_registry(
+    let (snapshot, unrecordable) = to_io(preview_workspace_snapshot(
         store,
         Path::new("."),
         baseline.as_ref(),
@@ -4503,7 +4644,7 @@ fn materialize_worktree(
         options,
         Some(&repo::registry_dir(repo::SECRETS_DIR)),
     ))?;
-    Ok(snapshot.id)
+    Ok((snapshot.id, unrecordable))
 }
 
 /// Renders a `SnapshotDiff` into grouped added/modified/deleted path lists.
@@ -4524,6 +4665,44 @@ fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
         json!({ "added": added, "modified": modified, "deleted": deleted }),
         total,
     )
+}
+
+fn display_paths(paths: &[String]) -> String {
+    let quoted: Vec<_> = paths
+        .iter()
+        .map(|path| repo::quote_path_for_terminal(path))
+        .collect();
+    quoted.join(", ")
+}
+
+/// Paths of the working tree that no snapshot can hold, for `status` and
+/// `diff`. JSON has the name as text, which is lossy when it is not Unicode, and
+/// with the escapes of the human output, which tell all names apart.
+fn unrecordable_json(paths: &[UnrecordablePath]) -> Value {
+    paths
+        .iter()
+        .map(|entry| {
+            let escaped = format!("{:?}", entry.path);
+            json!({
+                "path": entry.path.to_string_lossy(),
+                "escapedPath": escaped.get(1..escaped.len() - 1),
+                "reason": match entry.reason {
+                    UnrecordableReason::InvalidName => "invalid-name",
+                    UnrecordableReason::SymbolicLink => "symbolic-link",
+                    UnrecordableReason::SpecialFile => "special-file",
+                },
+            })
+        })
+        .collect()
+}
+
+fn unrecordable_human(paths: &[UnrecordablePath]) -> String {
+    let mut text = String::from("Cannot be recorded:");
+    for path in paths {
+        text.push_str(&format!("\n  {path}"));
+    }
+    text.push_str("\nRename or remove them, or list them in `.sorrelignore`.");
+    text
 }
 
 /// Human `status` detail: every unrecorded path with its change kind, then the

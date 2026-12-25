@@ -65,14 +65,14 @@ What happens:
 
 1. Walks Sorrel snapshot ancestors of the tip (parents before children)
 2. Writes Git trees/commits for snapshots not already in `git-map.json`
-3. Updates the named branch and refreshes `.sorrel/git-map.json`
+3. Writes `.sorrel/git-map.json`, then moves the branch
 4. Reuses mapped SHAs on subsequent exports (idempotent)
 
 Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Branch to update (default `main`) |
+| `--branch <name>` | Branch to update (default: the branch checked out in the destination, or `main` for a new repository) |
 | `--snapshot <id>` | Snapshot tip (default HEAD) |
 | `--force` | Allow a non-fast-forward update of the destination branch |
 | `--json` | Structured output |
@@ -106,6 +106,43 @@ checkout. One incomplete file can remain if the export process is killed while
 writing, or if removing it fails (the error then names the file); move it aside
 before exporting again.
 
+### Updating a branch that is checked out
+
+If the exported branch is checked out at the destination, its Git index moves
+with it, so `git status` does not show the export reversed as staged changes.
+Working-tree files are not changed. In a colocated checkout they already have
+the exported contents; in a separate mirror they keep their previous contents
+and show as modified until you update them in Git.
+
+- Paths the export does not change keep whatever you staged. Staged content at
+  a path the export changes must already equal the old or the exported version;
+  otherwise the export stops and names the paths.
+- The export holds Git's `index.lock` while it works. It stops if the lock
+  already exists, during a merge, rebase or similar operation in that checkout,
+  and in a sparse checkout.
+- It also stops if another worktree has the branch checked out or is rebasing
+  or bisecting it, as Git's own branch commands do.
+
+If any of these stop the export, the branch and index stay unchanged. If the
+process is killed part-way, run the export or sync again: it completes or
+discards the unfinished step and keeps your staged work. Until then Git reports
+that `index.lock` exists. A kill in the instant Git writes the branch itself can
+also leave `.git/refs/heads/<branch>.lock`, as with any Git command; if the
+retry reports it, delete that file once no Git process is running there.
+
+### Which repository and branch
+
+The destination is always the repository at the given path. Parent directories
+and `GIT_DIR`-style environment variables are ignored, and a Git directory
+whose checkout is elsewhere, or with damaged metadata, is refused.
+
+Without `--branch`, export and sync use the branch checked out there. For a
+bare repository that is the branch its `HEAD` names, and for a path without a
+repository it is `main`. A detached `HEAD` has no default; pass `--branch`.
+
+Exporting into another Sorrel workspace is refused while that workspace has a
+pending merge.
+
 ## Colocated sync
 
 Once a mapping exists (created by `git import` or `git export`), `sorrel git
@@ -134,6 +171,9 @@ $SORREL merge <laneId>   # lane id from the sync output (`git/<branch>`)
 $SORREL git sync
 ```
 
+If a lane with that name already holds other work, it stays as it is and the Git
+tip is parked on `git/<branch>-<snapshot>` instead.
+
 Notes:
 
 - Sync is fast-forward only on each side; it never rewrites existing Git
@@ -142,14 +182,14 @@ Notes:
   history, and a fresh (empty) Sorrel workspace adopts the Git history.
 - Pulling refuses to overwrite uncommitted working-tree changes unless
   `--force` is passed.
-- In a colocated checkout the Git index is refreshed after a push so
-  `git status` stays clean.
+- A push follows the same rules as export for a
+  [checked-out branch](#updating-a-branch-that-is-checked-out).
 
 Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Git branch to keep in sync (default `main`) |
+| `--branch <name>` | Git branch to keep in sync (default: the branch checked out in the mirror, or `main` for a new repository) |
 | `--force` | Restore the working tree even when it has uncommitted changes |
 | `--json` | Structured output (`status`: `up-to-date` / `pulled` / `pushed` / `diverged`) |
 

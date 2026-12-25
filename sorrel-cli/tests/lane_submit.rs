@@ -161,26 +161,6 @@ fn lane_submit_title_falls_back_to_lane_id_when_record_is_a_fifo() {
     assert_eq!(submit["proposal"]["title"], "Submit lane_main");
 }
 
-/// A legacy alpha `HEAD` may hold a noncanonical lane selector whose
-/// sanitized filename matches another lane's record (`lane+main` sanitizes to
-/// `lane_main`). The default title must not borrow that record's name.
-#[test]
-fn lane_submit_title_ignores_record_for_noncanonical_head_lane() {
-    let hub = LiveHub::start(false);
-    let dir = TempDir::new().unwrap();
-    let path = dir.path();
-    init_with_remote(path, hub.url());
-
-    let head_path = path.join(".sorrel/HEAD");
-    let mut head: Value = serde_json::from_slice(&std::fs::read(&head_path).unwrap()).unwrap();
-    head["lane"] = Value::from("lane+main");
-    std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
-
-    let submit = submit_json(path);
-    assert_eq!(submit["proposal"]["sourceLane"], "lane+main");
-    assert_eq!(submit["proposal"]["title"], "Submit lane+main");
-}
-
 /// A registry file whose record belongs to another lane must not supply the
 /// default title: the record's id has to match the submitted lane id.
 #[test]

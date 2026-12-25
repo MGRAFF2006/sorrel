@@ -53,8 +53,9 @@ when it can report the state; `status` and `worktree.dirty` continue to describe
 changes against HEAD. Human output lists every unrecorded path as added,
 modified, or deleted, and includes a pending-merge hint. A path containing a
 line break, another control character, `"` or `\` is shown double-quoted with
-C-style escapes (for example `"a\nb"`), so each path stays on one row; `--json`
-keeps the original path. If `.sorrel/MERGE_STATE` exists but is not a regular
+C-style escapes (for example `"a\nb"`), so each path stays on one row. So is a
+path with invisible characters that reorder text, which could make one name look
+like another. `--json` keeps the original path. If `.sorrel/MERGE_STATE` exists but is not a regular
 file, writers still refuse, `status` reports it in `worktree.mergeStateError`
 and counts no conflicts, and both merge exits refuse until the entry is
 inspected and removed.
@@ -65,6 +66,27 @@ working files outside the merge refuse until the merge is continued or aborted:
 when already up to date), `pull`, `init` over a leftover merge state, and
 checkpoint creation, restore and undo. Read-only commands such as `status`,
 `diff`, `log` and `checkpoint list` keep working.
+
+### Paths a snapshot cannot hold
+
+A snapshot holds files and directories whose names are valid UTF-8. `status`
+and `diff` list everything else in the workspace, such as symbolic links,
+sockets and names in another encoding, and still show all other changes. In JSON
+they are in `worktree.unrecordable` (`status`) and `unrecordable` (`diff`), each
+with a `path`, an `escapedPath` that also shows bytes which are not valid UTF-8
+(`bad\xFF.txt`), and a `reason`: `invalid-name`, `symbolic-link` or
+`special-file`.
+`change create` without `--path` refuses while such an entry exists. Select other
+paths, rename or remove the entry, or ignore it in `.sorrelignore`.
+
+### Recovering an interrupted merge
+
+If `merge --continue` recorded the merge but was stopped before it cleared the
+merge state, running it again finishes that step and reports
+`alreadyRecorded: true` in JSON. A secrets provider file as the merge left it,
+with conflict markers, does not block `merge --abort`. One that was edited since
+must be readable or removed first, because it could name a secret file that
+aborting would delete.
 
 ## Workspace file selection
 

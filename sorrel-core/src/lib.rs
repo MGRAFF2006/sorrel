@@ -5,6 +5,7 @@ pub mod change;
 pub mod conflict;
 pub mod dag;
 pub mod durability;
+mod git_checkout;
 pub mod git_export;
 pub mod git_import;
 pub mod history;
@@ -37,7 +38,8 @@ pub use conflict::{
 };
 pub use dag::{DagError, DagResult};
 pub use git_export::{
-    git_export, git_export_with_force, ExportResult, ExportedCommit, GitExportError,
+    git_branch_tip, git_checkout_root, git_current_branch, git_export, git_export_recorded,
+    git_export_with_force, git_recover_export, ExportResult, ExportedCommit, GitExportError,
     GitExportOptions, GitExportResult,
 };
 pub use git_import::{
@@ -69,6 +71,7 @@ pub use snapshot::{
     write_tree_from_directory_excluding, write_tree_from_directory_excluding_with_stat_cache,
     write_tree_from_directory_with_stat_cache, Blob, EntryMode, EntryType, ObjectKind, ObjectRef,
     Principal, Snapshot, SnapshotError, SnapshotOptions, SnapshotResult, Tree, TreeEntry,
+    UnrecordablePath, UnrecordableReason,
 };
 pub use stat_cache::{StatCache, StatCacheEntry, StatCacheError, StatCacheResult};
 pub use store::{
@@ -82,6 +85,7 @@ pub use transport::{
 pub use workspace::{
     explain_workspace_path, explain_workspace_path_with_registry, materialize_workspace_snapshot,
     materialize_workspace_snapshot_paths, materialize_workspace_snapshot_paths_with_registry,
-    materialize_workspace_snapshot_with_registry, validate_workspace_snapshot_secrets,
-    validate_workspace_snapshot_secrets_at, WorkspacePathExplanation,
+    materialize_workspace_snapshot_with_registry, preview_workspace_snapshot,
+    validate_workspace_snapshot_secrets, validate_workspace_snapshot_secrets_at,
+    validate_workspace_snapshot_secrets_during_merge, WorkspacePathExplanation,
 };

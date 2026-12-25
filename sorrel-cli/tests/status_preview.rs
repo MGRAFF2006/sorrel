@@ -96,7 +96,6 @@ fn repeated_clean_and_dirty_status_preserve_durable_objects() {
     assert_no_preview(root.path());
 }
 
-#[cfg(unix)]
 #[test]
 fn failed_status_cleans_preview_and_preserves_metadata() {
     let root = TempDir::new().unwrap();
@@ -106,7 +105,8 @@ fn failed_status_cleans_preview_and_preserves_metadata() {
     let head = fs::read(root.path().join(".sorrel/HEAD")).unwrap();
     let cache = fs::read(root.path().join(".sorrel/stat-cache.json")).unwrap();
     fs::write(root.path().join("a-new.txt"), "previewed before failure\n").unwrap();
-    std::os::unix::fs::symlink("a-new.txt", root.path().join("z-unsupported-link")).unwrap();
+    fs::create_dir(root.path().join("z")).unwrap();
+    fs::write(root.path().join("z/.gitignore"), "[unclosed\n").unwrap();
     let output = Command::cargo_bin("sorrel")
         .unwrap()
         .current_dir(root.path())
@@ -121,7 +121,7 @@ fn failed_status_cleans_preview_and_preserves_metadata() {
         cache
     );
     assert_no_preview(root.path());
-    fs::remove_file(root.path().join("z-unsupported-link")).unwrap();
+    fs::remove_file(root.path().join("z/.gitignore")).unwrap();
     assert_eq!(command(root.path(), &["status"])["status"], "dirty");
     assert_no_preview(root.path());
 }
