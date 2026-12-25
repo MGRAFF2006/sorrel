@@ -61,6 +61,8 @@ pub fn workflow_validate_output(args: WorkflowFileArgs) -> CommandOutput {
 }
 
 pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
+    // Before the job is read: the files it comes from are part of what is tested.
+    let before = look_at_files();
     let workflow = match load_workflow(&args.file, args.workflow.as_deref()) {
         Ok(workflow) => workflow,
         Err(WorkflowError::FileNotFound { path }) => {
@@ -125,7 +127,6 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
         }
     };
 
-    let before = look_at_files();
     match run_job_with_backend(&bundle, &evaluator, &secret_env) {
         Ok(mut outcome) => {
             let tested = before.and_then(|before| Some(Tested::new(&before, &look_at_files()?)));
@@ -574,7 +575,8 @@ fn policy_denial_output(
 ) -> CommandOutput {
     let explanation = (denial.resource_type == "secret").then(|| {
         crate::denial::explain(&crate::denial::Request {
-            action: &denial.action,
+            // Includes reading, which a job needs too.
+            action: "secret.inject",
             secret: &denial.resource_ref,
             environment: bundle.environment.as_deref().unwrap_or("dev"),
             workflow: Some(&bundle.workflow_id),

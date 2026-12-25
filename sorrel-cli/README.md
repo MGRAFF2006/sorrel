@@ -793,7 +793,7 @@ has `status: "preview"`, `changedPaths` and `diff` as usual, and for a merge
 `outcome` (`fastForward`, `merged` or `conflicts`) with the paths in `conflicts`.
 Working files, HEAD, lanes and the operation log stay as they are, so it refuses
 while an interrupted command has to be undone, which `sorrel status` does. Like
-`diff`, a preview can leave unreferenced objects in the store.
+`diff`, a preview can add objects to the store.
 
 ### If a command stops while it changes files
 

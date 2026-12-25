@@ -199,3 +199,26 @@ fn a_preview_does_not_repair_missing_lane_heads() {
     assert_eq!(active(&ok(root, &["lane", "list"])), active(&listed));
     assert!(!root.join(".sorrel/heads").exists());
 }
+
+/// Snapshots have empty directories, so these come and go with them.
+#[test]
+fn empty_directories_are_switched_too() {
+    let dir = lanes();
+    let root = dir.path();
+    fs::create_dir_all(root.join("empty/inner")).unwrap();
+    fs::create_dir(root.join("kept")).unwrap();
+    record(root, &[(".gitignore", "ignored\n")]);
+    fs::write(root.join("kept/ignored"), "x").unwrap();
+    let switch = preview(root, &["lane", "switch", "clean"]);
+    assert_eq!(
+        switch["diff"]["deleted"],
+        json!([".gitignore", "empty", "empty/inner", "kept"])
+    );
+    ok(root, &["lane", "switch", "clean"]);
+    assert!(!root.join("empty").exists());
+    assert!(root.join("kept/ignored").exists());
+    fs::remove_dir_all(root.join("kept")).unwrap();
+    // Refused if anything were left.
+    ok(root, &["lane", "switch", "lane_main"]);
+    assert!(root.join("empty/inner").is_dir());
+}

@@ -472,6 +472,8 @@ struct Restore {
     /// Directories it needs.
     needed: BTreeSet<PathBuf>,
     removed: BTreeSet<PathBuf>,
+    /// Directories it does not have. Those with other files in them stay.
+    unneeded: BTreeSet<PathBuf>,
     replaced_directories: Vec<PathBuf>,
 }
 
@@ -584,8 +586,14 @@ impl Restore {
             }
         }
 
+        let unneeded = current_paths
+            .iter()
+            .filter(|path| !current_files.contains_key(*path) && !target_paths.contains(*path))
+            .cloned()
+            .collect();
         Ok(Self {
             target: *target,
+            unneeded,
             needed: target_paths
                 .into_iter()
                 .filter(|path| !target_files.contains_key(path))
@@ -608,6 +616,11 @@ impl Restore {
                 Err(error) => return Err(error),
             }
             remove_empty_parent_dirs(path, &self.needed)?;
+        }
+        // What is in a directory comes after it.
+        for path in self.unneeded.iter().rev() {
+            // Fails for those that are not empty.
+            let _ = fs::remove_dir(path);
         }
         for path in &self.replaced_directories {
             remove_empty_directory_tree(path)?;

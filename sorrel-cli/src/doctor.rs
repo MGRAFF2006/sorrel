@@ -1,7 +1,7 @@
 //! `sorrel doctor`: checks that everything the workspace refers to exists and
 //! is intact, and accounts for storage. Changes nothing.
 
-use crate::{repo, workspace, CommandOutput};
+use crate::{repo, restore, workspace, CommandOutput};
 use serde_json::{json, Value};
 use sorrel_core::{FileObjectStore, ObjectId, ObjectStore, ObjectStoreError};
 use std::{
@@ -49,6 +49,14 @@ impl Doctor {
 
     /// Metadata of one directory: HEAD, operations and checkpoints.
     fn directory(&mut self, local: &Path, of: &str) {
+        match restore::is_pending_at(local.parent().unwrap_or(Path::new("."))) {
+            Ok(false) => {}
+            Ok(true) => self.metadata_problem(
+                &format!("files{of}"),
+                "a command was interrupted; `sorrel status` there finishes or undoes it",
+            ),
+            Err(error) => self.metadata_problem(&format!("files{of}"), error),
+        }
         match repo::load_head_at(local) {
             Ok(Some(head)) => {
                 self.head(&head, format!("HEAD{of}"));

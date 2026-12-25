@@ -859,17 +859,14 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } if !repo::is_initialized() => Some(args),
         _ => None,
     };
-    let refuse_if_interrupted = || {
-        if restore::is_pending() || repo::metadata_transaction_pending() {
-            return Err(io::Error::other(
-                "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
-            ));
-        }
-        Ok(())
+    let interrupted = || {
+        io::Error::other(
+            "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
+        )
     };
     let only_checks = only_checks(&command);
-    if only_checks {
-        refuse_if_interrupted()?;
+    if only_checks && (restore::is_pending() || repo::metadata_transaction_pending()) {
+        return Err(interrupted());
     }
     if only_checks
         && !matches!(&command, Commands::Doctor)
@@ -890,15 +887,19 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
+    } else if needs_workspace_lock && only_checks {
+        // Whatever had the lock may have stopped meanwhile.
+        let lock = repo::WorkspaceLock::acquire_to_look(&root)?;
+        Some(
+            lock.filter(|_| !restore::is_pending())
+                .ok_or_else(interrupted)?,
+        )
     } else if needs_workspace_lock {
         Some(repo::WorkspaceLock::acquire(&root)?)
     } else {
         None
     };
-    if only_checks {
-        // Whatever had the lock may have stopped meanwhile.
-        refuse_if_interrupted()?;
-    } else if workspace_lock.is_some() {
+    if workspace_lock.is_some() && !only_checks {
         undo_interrupted_change(&command)?;
     }
     if let Some(args) = first_git_import {

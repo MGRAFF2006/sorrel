@@ -98,6 +98,31 @@ pub struct WorkspaceLock {
 impl WorkspaceLock {
     /// Acquire the workspace guard and finish any interrupted metadata commit.
     pub fn acquire(root: &Path) -> io::Result<Self> {
+        let (guard, shared) = Self::take(root)?;
+        if shared {
+            recover_shared_metadata_transaction(root)?;
+            crate::workspace::validate_current_head()?;
+        } else {
+            recover_metadata_transaction(root)?;
+        }
+        Ok(guard)
+    }
+
+    /// Acquire the workspace guard for looking only. None if a metadata commit
+    /// was interrupted, which this does not finish.
+    pub fn acquire_to_look(root: &Path) -> io::Result<Option<Self>> {
+        let (guard, shared) = Self::take(root)?;
+        if metadata_transaction_pending() {
+            return Ok(None);
+        }
+        if shared {
+            crate::workspace::validate_current_head()?;
+        }
+        Ok(Some(guard))
+    }
+
+    /// The guard, and whether the workspace is shared.
+    fn take(root: &Path) -> io::Result<(Self, bool)> {
         if root.exists() {
             validate_metadata_path(root, Path::new("write.lock"))?;
         }
@@ -143,13 +168,7 @@ impl WorkspaceLock {
             }
         }
         sorrel_core::durability::flush_root_ancestors(root)?;
-        if shared {
-            recover_shared_metadata_transaction(root)?;
-            crate::workspace::validate_current_head()?;
-        } else {
-            recover_metadata_transaction(root)?;
-        }
-        Ok(guard)
+        Ok((guard, shared))
     }
 }
 

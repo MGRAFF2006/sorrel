@@ -146,6 +146,14 @@ fn all_directories_of_a_repository_are_checked() {
     ok(root, &["doctor"]);
     ok(&second, &["doctor"]);
 
+    let interrupted = second.join(".sorrel/RESTORE_STATE");
+    fs::write(&interrupted, "{}").unwrap();
+    let (success, report) = sorrel(root, &["doctor"]);
+    assert!(!success);
+    let text = report["problems"].to_string();
+    assert!(text.contains("interrupted"), "{text}");
+    fs::remove_file(interrupted).unwrap();
+
     fs::write(second.join(".sorrel/checkpoints/there.json"), "{").unwrap();
     let (success, report) = sorrel(root, &["doctor"]);
     assert!(!success);
