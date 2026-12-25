@@ -63,8 +63,14 @@ pub fn configure() -> io::Result<()> {
         let manifest = shared_manifest(&link.common_dir)?;
         let layout = registered_layout(&link.common_dir, &manifest, &link.workspace_id)?;
         if layout.repo_id != link.repo_id || layout.binding.root != root {
-            return Err(invalid(
-                "workspace link identity or location disagrees with registration",
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "workspace link identity or location disagrees with registration ({}); if you moved this directory, run `sorrel workspace move {} {}` from another directory of the repository",
+                    repo::display_path(&layout.binding.root),
+                    layout.id,
+                    repo::display_path(&root)
+                ),
             ));
         }
         layout
@@ -419,6 +425,10 @@ fn preflight(common: &Path) -> io::Result<()> {
     Ok(())
 }
 fn backup_metadata(common: &Path) -> io::Result<PathBuf> {
+    archive_metadata(common, common, "With all clients stopped, restore metadata/ over the original .sorrel. This restores pre-enable refs, not later linked-directory work. Keep immutable objects. Do not restore while linked directories are in use.")
+}
+/// Copies the mutable metadata in `source` below `common`, with digests.
+fn archive_metadata(common: &Path, source: &Path, note: &str) -> io::Result<PathBuf> {
     repo::validate_metadata_path(common, Path::new("workspace-backups"))?;
     let parent = common.join("workspace-backups");
     fs::create_dir_all(&parent)?;
@@ -431,10 +441,10 @@ fn backup_metadata(common: &Path) -> io::Result<PathBuf> {
         fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
     }
     let mut files = Vec::new();
-    metadata_files(common, Path::new(""), &mut files)?;
+    metadata_files(source, Path::new(""), &mut files)?;
     let mut hashes = BTreeMap::new();
     for path in files {
-        let bytes = fs::read(common.join(&path))?;
+        let bytes = fs::read(source.join(&path))?;
         let destination = staging.join("metadata").join(&path);
         repo::write_bytes_atomic(&destination, &bytes)?;
         hashes.insert(path, sorrel_core::ObjectId::for_bytes(&bytes).to_hex());
@@ -442,7 +452,7 @@ fn backup_metadata(common: &Path) -> io::Result<PathBuf> {
     repo::write_json_atomic(
         &staging.join("backup.json"),
         &json!({"version":1, "files":hashes,
-        "restore":"With all clients stopped, restore metadata/ over the original .sorrel. This restores pre-enable refs, not later linked-directory work. Keep immutable objects. Do not restore while linked directories are in use."}),
+        "restore": note}),
     )?;
     sorrel_core::durability::flush_root_ancestors(&staging)?;
     let backup = parent.join(id);
@@ -456,8 +466,269 @@ pub fn list() -> io::Result<Value> {
         invalid("sharing is disabled; run workspace enable for compatibility preview")
     })?;
     let manifest = shared_manifest(&layout.common)?;
+    let mut workspaces = serde_json::Map::new();
+    for (id, binding) in bindings(&manifest)? {
+        let missing = !binding.root.is_dir();
+        let mut entry = serde_json::to_value(binding)?;
+        entry["missing"] = missing.into();
+        workspaces.insert(id, entry);
+    }
     Ok(
-        json!({"command":"workspace list","mocked":false,"repoId":layout.repo_id,"currentWorkspace":layout.id,"workspaces":bindings(&manifest)?}),
+        json!({"command":"workspace list","mocked":false,"repoId":layout.repo_id,"currentWorkspace":layout.id,"workspaces":workspaces}),
+    )
+}
+
+/// The canonical path of a directory to create or move to.
+fn new_root(destination: &Path) -> io::Result<PathBuf> {
+    let name = destination
+        .file_name()
+        .filter(|name| *name != "." && *name != "..")
+        .ok_or_else(|| invalid("destination must be a new directory"))?;
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+fn overlaps(workspaces: &BTreeMap<String, Binding>, root: &Path) -> bool {
+    workspaces
+        .values()
+        .any(|binding| root.starts_with(&binding.root) || binding.root.starts_with(root))
+}
+
+/// Finds the linked directory a user means, which must not be the current one.
+fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Result<Layout> {
+    let workspaces = bindings(manifest)?;
+    let path = new_root(Path::new(selector)).ok();
+    let lane = repo::resolve_lane(selector).ok();
+    let id = workspaces
+        .iter()
+        .find(|(id, binding)| {
+            *id == selector
+                || path.as_deref() == Some(&binding.root)
+                || lane.as_deref() == Some(&binding.lane)
+        })
+        .map(|(id, _)| id)
+        .ok_or_else(|| {
+            invalid("no directory is registered under that id, lane or path; see `sorrel workspace list`")
+        })?;
+    if id == "default" {
+        return Err(invalid(
+            "the default directory holds the common metadata and cannot be moved or removed",
+        ));
+    }
+    if *id == layout.id {
+        return Err(invalid(
+            "run this from another directory of the repository, such as the default one",
+        ));
+    }
+    registered_layout(&layout.common, manifest, id)
+}
+fn write_bindings(
+    common: &Path,
+    manifest: &mut Value,
+    workspaces: &BTreeMap<String, Binding>,
+) -> io::Result<()> {
+    manifest["workspaces"] = serde_json::to_value(workspaces)?;
+    repo::write_json_atomic(&common.join(repo::MANIFEST_FILE), manifest)
+}
+
+/// Refuses while the directory has work that only exists there.
+fn check_recorded(target: &Layout, store: &sorrel_core::FileObjectStore) -> io::Result<()> {
+    let root = &target.binding.root;
+    let local = root.join(repo::SORREL_DIR);
+    if repo::merge_in_progress_at(root) || local.join(crate::restore::RESTORE_STATE_FILE).exists() {
+        return Err(io::Error::other(format!(
+            "an operation is unfinished in {}; run `sorrel status` there",
+            repo::display_path(root)
+        )));
+    }
+    let head: Head = serde_json::from_slice(&fs::read(local.join(repo::HEAD_FILE))?)?;
+    if repo::load_lane_head(&target.binding.lane)?.as_deref() != Some(&head.snapshot) {
+        return Err(invalid("workspace HEAD disagrees with its owned lane"));
+    }
+    let head = sorrel_core::parse_object_id_hex(&head.snapshot).map_err(io::Error::other)?;
+    let preview = crate::preview::StatusPreview::new(store, &target.common.join("tmp"))?;
+    let (current, unrecordable) = sorrel_core::preview_workspace_snapshot(
+        &preview,
+        root,
+        Some(&head),
+        None,
+        sorrel_core::SnapshotOptions::new(target.repo_id.clone()),
+        Some(&target.common.join(repo::SECRETS_DIR)),
+    )
+    .map_err(io::Error::other)?;
+    let changed =
+        sorrel_core::snapshot_diff(&preview, &head, &current.id).map_err(io::Error::other)?;
+    preview.close()?;
+    if !changed.is_empty() || !unrecordable.is_empty() {
+        return Err(io::Error::other(format!(
+            "{} has unrecorded changes; record or discard them there first (see `sorrel status`)",
+            repo::display_path(root)
+        )));
+    }
+    Ok(())
+}
+
+/// Frees a lane and deletes its directory. Recorded work stays on the lane.
+/// Ignored files are only deleted on request; otherwise they stay where they are.
+pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
+    let layout = current().ok_or_else(|| invalid("sharing is disabled"))?;
+    validate_link(layout)?;
+    let mut manifest = shared_manifest(&layout.common)?;
+    let target = select_linked(layout, &manifest, selector)?;
+    let root = &target.binding.root;
+    let missing =
+        matches!(fs::symlink_metadata(root), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    let store =
+        sorrel_core::FileObjectStore::open_existing(&layout.common).map_err(io::Error::other)?;
+    let mut archive = None;
+    if !missing {
+        validate_link(&target)?;
+        check_recorded(&target, &store)?;
+        if delete_ignored && root.join(".git").exists() {
+            return Err(invalid(
+                "the directory contains a Git repository; remove `.git` yourself or leave out --delete-ignored",
+            ));
+        }
+        archive = Some(archive_metadata(
+            &layout.common,
+            &root.join(repo::SORREL_DIR),
+            "Operation log and checkpoints of a removed linked directory, for reference. The recorded work is on its lane.",
+        )?);
+    }
+    let mut workspaces = bindings(&manifest)?;
+    workspaces.remove(&target.id);
+    // From here on the directory belongs to nobody, and nothing recorded is only
+    // there. An interruption leaves plain files.
+    write_bindings(&layout.common, &mut manifest, &workspaces)?;
+    let mut left = Vec::new();
+    if !missing {
+        if delete_ignored {
+            fs::remove_dir_all(root)
+        } else {
+            remove_recorded_files(&target, &store).map(|paths| left = paths)
+        }
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "the lane is free, but {} could not be deleted completely: {error}; delete what is left yourself",
+                    repo::display_path(root)
+                ),
+            )
+        })?;
+    }
+    Ok(
+        json!({"command":"workspace remove","mocked":false,"status":"removed",
+        "workspaceId":target.id,"lane":target.binding.lane,"path":root,"wasMissing":missing,
+        "leftInPlace":left,"metadataArchive":archive}),
+    )
+}
+
+/// Returns the top-level names that remain because Sorrel never recorded them.
+fn remove_recorded_files(
+    target: &Layout,
+    store: &sorrel_core::FileObjectStore,
+) -> io::Result<Vec<PathBuf>> {
+    let root = &target.binding.root;
+    let head = repo::load_lane_head(&target.binding.lane)?
+        .ok_or_else(|| invalid("lane has no recorded head"))?;
+    let head = sorrel_core::parse_object_id_hex(&head).map_err(io::Error::other)?;
+    let empty = sorrel_core::write_tree(store, Vec::new()).map_err(io::Error::other)?;
+    let empty = sorrel_core::write_snapshot(
+        store,
+        empty.id,
+        sorrel_core::SnapshotOptions::new(target.repo_id.clone()),
+    )
+    .map_err(io::Error::other)?;
+    // Going back from the recorded files to nothing keeps everything else.
+    sorrel_core::undo_restore(
+        store,
+        root,
+        &empty.id,
+        &head,
+        &BTreeMap::new(),
+        &target.common.join("tmp"),
+    )
+    .map_err(io::Error::other)?;
+    fs::remove_dir_all(root.join(repo::SORREL_DIR))?;
+    let mut left = fs::read_dir(root)?
+        .map(|entry| Ok(PathBuf::from(entry?.file_name())))
+        .collect::<io::Result<Vec<_>>>()?;
+    left.sort();
+    if left.is_empty() {
+        fs::remove_dir(root)?;
+    }
+    Ok(left)
+}
+
+/// Moves a linked directory, or registers the place it was already moved to.
+pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
+    let layout = current().ok_or_else(|| invalid("sharing is disabled"))?;
+    validate_link(layout)?;
+    let mut manifest = shared_manifest(&layout.common)?;
+    let target = select_linked(layout, &manifest, selector)?;
+    let old = &target.binding.root;
+    let root = new_root(destination)?;
+    let mut workspaces = bindings(&manifest)?;
+    workspaces.remove(&target.id);
+    if overlaps(&workspaces, &root) {
+        return Err(invalid("destination overlaps a registered workspace"));
+    }
+    let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
+    let moved_by_hand = !exists(old) && exists(&root);
+    if moved_by_hand {
+        let link = fs::read(root.join(repo::SORREL_DIR).join(repo::MANIFEST_FILE))
+            .and_then(|bytes| Ok(serde_json::from_slice::<Link>(&bytes)?));
+        if !link
+            .is_ok_and(|link| link.workspace_id == target.id && link.common_dir == layout.common)
+        {
+            return Err(invalid(
+                "the directory at the destination is not that workspace",
+            ));
+        }
+    } else {
+        validate_link(&target)?;
+        if exists(&root) || root.starts_with(old) {
+            return Err(invalid(
+                "destination exists or is inside the directory to move",
+            ));
+        }
+    }
+    let head = repo::load_lane_head(&target.binding.lane)?
+        .ok_or_else(|| invalid("lane has no recorded head"))?;
+    sorrel_core::validate_workspace_snapshot_secrets_at(
+        &sorrel_core::FileObjectStore::open_existing(&layout.common).map_err(io::Error::other)?,
+        &root,
+        &sorrel_core::parse_object_id_hex(&head).map_err(io::Error::other)?,
+        &layout.common.join(repo::SECRETS_DIR),
+    )
+    .map_err(io::Error::other)?;
+
+    if !moved_by_hand {
+        fs::rename(old, &root).map_err(|error| {
+            if error.kind() == io::ErrorKind::CrossesDevices {
+                io::Error::new(
+                    error.kind(),
+                    "the destination is on another filesystem; move the directory with your own tools, then run this command again",
+                )
+            } else {
+                error
+            }
+        })?;
+    }
+    // If this fails, the same command registers the moved directory.
+    let binding = Binding {
+        root: root.clone(),
+        lane: target.binding.lane.clone(),
+    };
+    workspaces.insert(target.id.clone(), binding);
+    write_bindings(&layout.common, &mut manifest, &workspaces)?;
+    Ok(
+        json!({"command":"workspace move","mocked":false,"status":"moved",
+        "workspaceId":target.id,"lane":target.binding.lane,"from":old,"path":root,
+        "alreadyMoved":moved_by_hand}),
     )
 }
 pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
@@ -473,22 +744,8 @@ pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
     if workspaces.values().any(|binding| binding.lane == lane) {
         return Err(invalid("lane is already owned by a workspace"));
     }
-    let name = destination
-        .file_name()
-        .filter(|name| *name != "." && *name != "..")
-        .ok_or_else(|| invalid("destination must be a new directory"))?;
-    let parent = fs::canonicalize(
-        destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    let root = parent.join(name);
-    if fs::symlink_metadata(&root).is_ok()
-        || workspaces
-            .values()
-            .any(|binding| root.starts_with(&binding.root) || binding.root.starts_with(&root))
-    {
+    let root = new_root(destination)?;
+    if fs::symlink_metadata(&root).is_ok() || overlaps(&workspaces, &root) {
         return Err(invalid(
             "destination exists or overlaps a registered workspace",
         ));
@@ -546,8 +803,7 @@ pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
             lane: lane.to_owned(),
         },
     );
-    manifest["workspaces"] = serde_json::to_value(workspaces)?;
-    repo::write_json_atomic(&layout.common.join(repo::MANIFEST_FILE), &manifest)?;
+    write_bindings(&layout.common, &mut manifest, &workspaces)?;
     Ok(
         json!({"command":"workspace add","mocked":false,"status":"created","workspaceId":workspace_id,"lane":lane,"path":root}),
     )

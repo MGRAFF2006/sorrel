@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const RESTORE_STATE_FILE: &str = "RESTORE_STATE";
+pub(crate) const RESTORE_STATE_FILE: &str = "RESTORE_STATE";
 /// Unrecorded contents that RESTORE_STATE refers to.
 const SAVED_DIR: &str = "restore-saved";
 const VERSION: u32 = 1;

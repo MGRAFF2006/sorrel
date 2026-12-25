@@ -151,8 +151,11 @@ pairs and full object closure before renaming anything. A missing or stale
 recovery destination blocks publication; it is never silently recreated. Lane
 publication guards cover normal recording, merge, recovery, Hub pull and Git
 divergence parking. Default-directory Git behavior remains; linked-directory Git
-commands are refused before side effects. There is no security sandbox, SDK
-linkage, move/remove/ownership transfer or universal working-file rollback. See
+commands are refused before side effects. `workspace remove` unregisters a
+directory before it deletes the recorded files, and `workspace move` renames it
+before it updates the registration, so an interrupted run leaves either plain
+files or a directory the same command can register. There is no security sandbox
+and no SDK linkage. See
 [the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
 ## Change, lane, and merge flow

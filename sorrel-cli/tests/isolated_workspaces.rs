@@ -1208,3 +1208,122 @@ fn shared_undo_and_checkpoint_restore_refuse_newly_protected_historical_paths() 
         assert!(!f.common().join("metadata-transaction.json").exists());
     }
 }
+
+#[test]
+fn removing_a_directory_frees_its_lane_and_keeps_what_was_never_recorded() {
+    let f = Fixture::new();
+    let other = f.other.to_str().unwrap();
+    fs::create_dir(f.other.join("src")).unwrap();
+    fs::write(f.other.join("src/work.txt"), "recorded\n").unwrap();
+    fs::write(f.other.join(".sorrelignore"), "local/\n").unwrap();
+    ok(&f.other, &["change", "create", "-m", "work"]);
+    ok(&f.other, &["checkpoint", "create", "tip"]);
+    let tip = head(&f.other)["snapshot"].clone();
+
+    fail(
+        &f.other,
+        &["workspace", "remove", other],
+        "another directory",
+    );
+    fail(&f.main, &["workspace", "remove", "default"], "cannot be");
+    fail(&f.main, &["workspace", "remove", "../nobody"], "registered");
+    fs::write(f.other.join("src/work.txt"), "not yet recorded\n").unwrap();
+    fail(
+        &f.main,
+        &["workspace", "remove", other],
+        "unrecorded changes",
+    );
+    assert!(ok(&f.main, &["workspace", "list"])["workspaces"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|entry| entry["lane"] == f.lane.as_str() && entry["missing"] == false));
+    fs::write(f.other.join("src/work.txt"), "recorded\n").unwrap();
+
+    fs::create_dir(f.other.join("local")).unwrap();
+    fs::write(f.other.join("local/notes.txt"), "only here\n").unwrap();
+    let removed = ok(&f.main, &["workspace", "remove", other]);
+    assert_eq!(removed["leftInPlace"], json!(["local"]));
+    assert_eq!(
+        fs::read(f.other.join("local/notes.txt")).unwrap(),
+        b"only here\n"
+    );
+    assert_eq!(fs::read_dir(&f.other).unwrap().count(), 1);
+    let archive = Path::new(removed["metadataArchive"].as_str().unwrap());
+    assert!(archive.join("metadata/checkpoints/tip.json").is_file());
+
+    // The lane kept its work and can move to a new directory.
+    let next = f.other.with_file_name("next");
+    ok(
+        &f.main,
+        &["workspace", "add", &f.lane, next.to_str().unwrap()],
+    );
+    assert_eq!(head(&next)["snapshot"], tip);
+    assert_eq!(fs::read(next.join("src/work.txt")).unwrap(), b"recorded\n");
+
+    // With consent, ignored files go too, but never a Git repository.
+    fs::create_dir(next.join("local")).unwrap();
+    fs::create_dir(next.join(".git")).unwrap();
+    let args = ["workspace", "remove", &f.lane, "--delete-ignored"];
+    fail(&f.main, &args, "Git repository");
+    fs::remove_dir(next.join(".git")).unwrap();
+    ok(&f.main, &args);
+    assert!(!next.exists());
+}
+
+#[test]
+fn a_directory_that_is_gone_can_be_unregistered() {
+    let f = Fixture::new();
+    record(&f.other, "recorded before\n");
+    fs::remove_dir_all(&f.other).unwrap();
+    let removed = ok(&f.main, &["workspace", "remove", &f.lane]);
+    assert_eq!(removed["wasMissing"], true);
+    ok(
+        &f.main,
+        &["workspace", "add", &f.lane, f.other.to_str().unwrap()],
+    );
+    assert_eq!(
+        fs::read(f.other.join("same.txt")).unwrap(),
+        b"recorded before\n"
+    );
+}
+
+#[test]
+fn a_directory_can_move_by_command_or_by_hand() {
+    let f = Fixture::new();
+    fs::write(f.other.join("same.txt"), "unfinished\n").unwrap();
+    let (second, third) = (
+        f.other.with_file_name("second"),
+        f.other.with_file_name("third"),
+    );
+    let inside = f.main.join("inside");
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, inside.to_str().unwrap()],
+        "overlaps",
+    );
+    ok(
+        &f.main,
+        &["workspace", "move", &f.lane, second.to_str().unwrap()],
+    );
+    assert!(!f.other.exists());
+    assert_eq!(ok(&second, &["status"])["status"], "dirty");
+
+    fs::rename(&second, &third).unwrap();
+    fail(&third, &["status"], "sorrel workspace move");
+    // Something else at the destination is not adopted.
+    let decoy = f.other.with_file_name("decoy");
+    fs::create_dir(&decoy).unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, decoy.to_str().unwrap()],
+        "not that workspace",
+    );
+    let moved = ok(
+        &f.main,
+        &["workspace", "move", &f.lane, third.to_str().unwrap()],
+    );
+    assert_eq!(moved["alreadyMoved"], true);
+    assert_eq!(fs::read(third.join("same.txt")).unwrap(), b"unfinished\n");
+    record(&third, "finished\n");
+}

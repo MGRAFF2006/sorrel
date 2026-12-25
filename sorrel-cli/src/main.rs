@@ -20,13 +20,15 @@ use sorrel_core::{
     validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge, write_snapshot,
     write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult, FileObjectStore,
     GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions, MergeOptions,
-    ObjectId, ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult,
-    PathChangeKind, Principal, SnapshotError, SnapshotOptions, StackOptions, StatCache,
-    UnrecordablePath, UnrecordableReason, Visibility,
+    ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal, SnapshotError,
+    SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
-use sorrel_cli::{cli_policy, hub, linediff, repo, restore, sync, workspace, CommandOutput};
+use sorrel_cli::{
+    cli_policy, hub, linediff, preview::StatusPreview, repo, restore, sync, workspace,
+    CommandOutput,
+};
 
 use sorrel_cli::workflow_cmd::{self, WorkflowFileArgs, WorkflowRunJobArgs};
 
@@ -169,6 +171,20 @@ enum WorkspaceCommand {
     Add { lane_id: String, path: PathBuf },
     /// List the common repository's fixed-lane directory bindings.
     List,
+    /// Delete a linked directory whose work is recorded, and free its lane.
+    Remove {
+        /// Workspace id, lane name or id, or directory.
+        workspace: String,
+        /// Also delete ignored files, such as build output and local secrets.
+        #[arg(long)]
+        delete_ignored: bool,
+    },
+    /// Move a linked directory, or register where it was moved to by hand.
+    Move {
+        /// Workspace id, lane name or id, or directory.
+        workspace: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -816,6 +832,13 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                 WorkspaceCommand::Enable { apply } => workspace::enable(apply)?,
                 WorkspaceCommand::Add { lane_id, path } => workspace::add(&lane_id, &path)?,
                 WorkspaceCommand::List => workspace::list()?,
+                WorkspaceCommand::Remove {
+                    workspace,
+                    delete_ignored,
+                } => workspace::remove(&workspace, delete_ignored)?,
+                WorkspaceCommand::Move { workspace, path } => {
+                    workspace::move_to(&workspace, &path)?
+                }
             };
             Ok(CommandOutput {
                 human: serde_json::to_string_pretty(&json)?,
@@ -1153,7 +1176,7 @@ fn status_output() -> io::Result<CommandOutput> {
         Some(result) => {
             let (_, base_id) = result?;
             let mut stat_cache = repo::load_stat_cache();
-            let preview = StatusPreview::new(&store)?;
+            let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
             let (current, skipped) =
                 preview_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
             unrecordable = skipped;
@@ -4405,60 +4428,6 @@ fn head_snapshot_id(head: &repo::Head) -> io::Result<Option<ObjectId>> {
         .parse::<ObjectId>()
         .map_err(|error| io::Error::other(format!("invalid HEAD snapshot id: {error}")))?;
     Ok(Some(id))
-}
-
-/// Preview objects never enter the durable store or change its object schema.
-struct StatusPreview<'a> {
-    durable: &'a FileObjectStore,
-    scratch: FileObjectStore,
-    directory: tempfile::TempDir,
-}
-
-impl<'a> StatusPreview<'a> {
-    fn new(durable: &'a FileObjectStore) -> io::Result<Self> {
-        let temporary = repo::sorrel_dir().join("tmp");
-        if !fs::symlink_metadata(&temporary)?.file_type().is_dir() {
-            return Err(io::Error::other(
-                "workspace temporary path must be a directory, not a symlink",
-            ));
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("status-")
-            .tempdir_in(temporary)?;
-        let scratch = to_io(FileObjectStore::new(directory.path()))?;
-        Ok(Self {
-            durable,
-            scratch,
-            directory,
-        })
-    }
-
-    fn close(self) -> io::Result<()> {
-        self.directory.close()
-    }
-}
-
-impl ObjectStore for StatusPreview<'_> {
-    fn read(&self, id: &ObjectId) -> ObjectStoreResult<Vec<u8>> {
-        match self.durable.read(id) {
-            Err(ObjectStoreError::NotFound(_)) => self.scratch.read(id),
-            result => result,
-        }
-    }
-
-    fn write(&self, bytes: &[u8]) -> ObjectStoreResult<ObjectId> {
-        let id = ObjectId::for_bytes(bytes);
-        if self.durable.has(&id)? {
-            self.durable.read(&id)?;
-            Ok(id)
-        } else {
-            self.scratch.write(bytes)
-        }
-    }
-
-    fn has(&self, id: &ObjectId) -> ObjectStoreResult<bool> {
-        Ok(self.durable.has(id)? || self.scratch.has(id)?)
-    }
 }
 
 /// Materializes the current working tree (excluding `.sorrel/`) into the object

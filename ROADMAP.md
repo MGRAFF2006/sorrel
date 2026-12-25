@@ -25,8 +25,8 @@ path. The old alpha artifacts do not contain new source changes.
 
 ## 2. Make daily agent work recoverable and isolated
 
-1. Extend fixed-lane isolated directories with explicit directory lifecycle and
-   ownership transfer; assess linked Git/SDK support and finer locks from real use.
+1. Assess linked Git/SDK support, changing the lane of an existing isolated
+   directory and finer locks from real use.
 2. Extend literal path recording to selective hunks. Leave unrelated unfinished
    work untouched.
 3. Connect advisory claims to authenticated remote coordination and explicit

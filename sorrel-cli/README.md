@@ -589,6 +589,26 @@ explanation in every directory. Incoming merges, restores and ref publication al
 validate provider paths in the receiving directory before writing files or refs;
 no provider values or unrecorded files are copied.
 
+Remove or move a linked directory from another directory of the repository. Name
+it by id, lane or path:
+
+```sh
+sorrel workspace remove agent-b                    # frees the lane
+sorrel workspace move agent-b ../agent-b-review
+```
+
+`remove` refuses while the directory has unrecorded changes or an unfinished
+merge. It deletes the recorded files and lists what it left in place, such as
+ignored build output and local secrets; `--delete-ignored` deletes that as well.
+Recorded work stays on the lane, and the directory's operation log and
+checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
+already gone, `remove` only unregisters it. To hand a lane to a new directory,
+remove the old one and `workspace add` the lane again.
+
+`move` keeps unrecorded work. If you already moved the directory yourself, for
+example to another disk, the same command registers its new place. The default
+directory cannot be moved or removed.
+
 One common command lock serializes metadata operations. A typed common journal
 stages each file beside its destination and validates workspace registration,
 link identity, operation history, exact before/after refs and object closure
@@ -596,8 +616,8 @@ before replay. Missing/moved roots, stale links or invalid refs fail closed; the
 are not recreated. Recovery completes before the next locked command publishes.
 An interrupted change of working files is undone by the next command in the same
 directory. Concurrent editing is not an atomic snapshot. Git import/export/sync remain available in the default
-directory; linked Git commands are refused before side effects. Directory moves,
-removal, ownership transfer, linked Git parity and SDK linkage are not supported.
+directory; linked Git commands are refused before side effects. Changing the lane
+of an existing directory, linked Git parity and SDK linkage are not supported.
 
 ## Local operations, checkpoints, and undo
 

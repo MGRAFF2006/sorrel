@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod env_cmd;
 pub mod hub;
 pub mod linediff;
+pub mod preview;
 pub mod repo;
 pub mod restore;
 pub mod run_log;

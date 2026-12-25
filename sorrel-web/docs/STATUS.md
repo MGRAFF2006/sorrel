@@ -55,9 +55,10 @@ future work. See [selective recording](https://github.com/MGRAFF2006/sorrel/blob
 after a preflight and a durable metadata backup; `workspace add` then gives a
 fixed lane its own directory. Directories share objects, lane heads and policy
 and keep their own HEAD, merges, operations and checkpoints. Older CLIs refuse
-enabled repositories. Linked Git commands, directory moves/removal, ownership
-transfer and SDK linkage are unsupported. This separates files for cooperative
-clients; it is not a security sandbox. See
+enabled repositories. `workspace remove` frees a lane once its work is recorded
+and `workspace move` relocates a directory. Linked Git commands, changing the
+lane of an existing directory and SDK linkage are unsupported. This separates
+files for cooperative clients; it is not a security sandbox. See
 [the opt-in and backup guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
 **Agent claims.** The agent library adds owner-specific release, heartbeat and
@@ -229,8 +230,7 @@ dependencies and workspace Cargo commands from the repo root.
 
 1. Validate real WorkOS identity and a credentialed hosted pilot, including
    managed CLI onboarding, two-team access boundaries and backup restoration.
-2. Add directory lifecycle for isolated lanes, hunk staging and authenticated
-   remote agent coordination.
+2. Add hunk staging and authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
 4. Add a narrow MCP adapter, handoff bundles, useful stacks and materialized slices.
