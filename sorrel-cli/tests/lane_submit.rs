@@ -402,6 +402,10 @@ fn run_lane_submit(authenticated: bool) {
             request
         }
     };
+    let projects: Value = hub_get("/projects").call().unwrap().into_json().unwrap();
+    let project = &projects["data"][0];
+    assert_eq!(project["id"], submit["projectId"]);
+    assert_eq!(project["repositoryIds"], serde_json::json!([repo_id]));
     let comparison: Value = hub_get(&format!("/admin/proposals/{proposal_id}/changes"))
         .call()
         .unwrap()
