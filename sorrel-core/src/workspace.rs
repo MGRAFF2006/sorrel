@@ -12,16 +12,17 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    read_snapshot, read_tree, snapshot::write_tree_from_dir, write_snapshot, write_tree, EntryType,
-    ObjectId, ObjectKind, ObjectRef, ObjectStore, Snapshot, SnapshotError, SnapshotOptions,
-    SnapshotResult, StatCache, Tree, TreeEntry,
+    read_snapshot, read_tree, snapshot::write_tree_from_dir, write_snapshot, write_tree, EntryMode,
+    EntryType, ObjectId, ObjectKind, ObjectRef, ObjectStore, Snapshot, SnapshotError,
+    SnapshotOptions, SnapshotResult, StatCache, Tree, TreeEntry,
 };
 
 /// Snapshots a workspace with its nested `.gitignore` and `.sorrelignore` rules.
 ///
 /// Regular files in `baseline` remain tracked even when newly ignored. Secret-provider
 /// paths are always protected; a tracked secret causes an error before any objects
-/// are written. `.env.example` is a regular file unless configured as a provider.
+/// are written. `.env.example` and `.env.<name>.example` are regular files unless
+/// configured as a provider.
 pub fn materialize_workspace_snapshot(
     store: &impl ObjectStore,
     root: impl AsRef<Path>,
@@ -278,6 +279,7 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
         &tree,
         &mut selection.tracked,
         &mut selection.tracked_directories,
+        &mut selection.executable,
     )?;
     selection
         .tracked
@@ -314,6 +316,7 @@ pub fn validate_workspace_snapshot_secrets_at(
         &snapshot.root_tree.id,
         &mut selection.tracked,
         &mut selection.tracked_directories,
+        &mut selection.executable,
     )?;
     for entry in read_tree(store, &snapshot.root_tree.id)?.entries {
         if matches!(
@@ -396,7 +399,14 @@ pub fn record_copied_files(
     let mut recorded = BTreeSet::new();
     let mut recorded_directories = BTreeSet::new();
     let tree = read_snapshot(store, base)?.root_tree.id;
-    collect_tracked(store, &tree, &mut recorded, &mut recorded_directories)?;
+    let mut executable = BTreeSet::new();
+    collect_tracked(
+        store,
+        &tree,
+        &mut recorded,
+        &mut recorded_directories,
+        &mut executable,
+    )?;
     if let Some(path) = files.difference(&recorded).next() {
         return Err(SnapshotError::InvalidPath { path: path.clone() });
     }
@@ -423,6 +433,7 @@ pub fn record_copied_files(
     }
     selection.protected.extend(in_copy);
     selection.validate_tracked_paths()?;
+    selection.executable = executable;
     let excluded = [".sorrel", ".git"]
         .iter()
         .chain(excluded)
@@ -440,7 +451,13 @@ pub fn record_copied_files(
     refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
     let mut found = BTreeSet::new();
     let mut found_directories = BTreeSet::new();
-    collect_tracked(store, &tree.id, &mut found, &mut found_directories)?;
+    collect_tracked(
+        store,
+        &tree.id,
+        &mut found,
+        &mut found_directories,
+        &mut BTreeSet::new(),
+    )?;
     let new_directories = found_directories.difference(&recorded_directories);
     // A directory is gone if the copy had all that is in it.
     let had: BTreeSet<_> = files.iter().flat_map(|path| path.ancestors()).collect();
@@ -727,6 +744,8 @@ pub(crate) struct WorkspaceSelection {
     selectors: Option<BTreeSet<PathBuf>>,
     tracked: BTreeSet<PathBuf>,
     tracked_directories: BTreeSet<PathBuf>,
+    /// Files that the snapshot this is based on has as executable.
+    executable: BTreeSet<PathBuf>,
     protected: BTreeSet<PathBuf>,
     /// Absolute paths of secrets outside of `root`, in lower case.
     protected_elsewhere: BTreeSet<PathBuf>,
@@ -758,6 +777,7 @@ impl WorkspaceSelection {
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
+            executable: BTreeSet::new(),
             protected: BTreeSet::new(),
             protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
@@ -772,9 +792,17 @@ impl WorkspaceSelection {
                 &snapshot.root_tree.id,
                 &mut selection.tracked,
                 &mut selection.tracked_directories,
+                &mut selection.executable,
             )?;
         }
         Ok(selection)
+    }
+
+    /// The mode of a file where the filesystem does not say it.
+    pub(crate) fn recorded_mode(&self, path: &Path) -> Option<EntryMode> {
+        self.executable
+            .contains(path)
+            .then_some(EntryMode::Executable)
     }
 
     fn validate_tracked_paths(&self) -> SnapshotResult<()> {
@@ -902,6 +930,7 @@ impl WorkspaceSelection {
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
+            executable: BTreeSet::new(),
             protected: BTreeSet::new(),
             protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
@@ -1074,7 +1103,7 @@ pub(crate) fn is_protected_environment_path(path: &Path) -> bool {
     path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|name| {
             let name = name.to_ascii_lowercase();
-            name == ".env" || (name.starts_with(".env.") && name != ".env.example")
+            name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example"))
         })
     })
 }
@@ -1084,15 +1113,19 @@ fn collect_tracked(
     tree: &ObjectId,
     paths: &mut BTreeSet<PathBuf>,
     directories: &mut BTreeSet<PathBuf>,
+    executable: &mut BTreeSet<PathBuf>,
 ) -> SnapshotResult<()> {
     for entry in read_tree(store, tree)?.entries {
         match entry.entry_type {
             EntryType::File => {
+                if entry.mode == EntryMode::Executable {
+                    executable.insert(entry.path.clone());
+                }
                 paths.insert(entry.path);
             }
             EntryType::Directory => {
                 directories.insert(entry.path);
-                collect_tracked(store, &entry.object.id, paths, directories)?;
+                collect_tracked(store, &entry.object.id, paths, directories, executable)?;
             }
         }
     }
@@ -1237,5 +1270,172 @@ mod tests {
             matches!(result, Err(SnapshotError::TrackedSecret { .. })),
             "{result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::{
+        snapshot::NO_EXECUTABLE_BITS, snapshot_diff, write_blob, InMemoryObjectStore, ObjectKind,
+        ObjectRef,
+    };
+
+    /// Ends with the test, which may share its thread with others.
+    struct NoExecutableBits;
+
+    impl Drop for NoExecutableBits {
+        fn drop(&mut self) {
+            NO_EXECUTABLE_BITS.set(false);
+        }
+    }
+
+    /// A base with an executable `run.sh`, and a directory where nothing says so,
+    /// like on Windows.
+    fn without_executable_bits() -> (
+        InMemoryObjectStore,
+        ObjectId,
+        tempfile::TempDir,
+        NoExecutableBits,
+    ) {
+        NO_EXECUTABLE_BITS.set(true);
+        let store = InMemoryObjectStore::new();
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("bin")).unwrap();
+        let mut entries = Vec::new();
+        for (name, mode) in [
+            ("run.sh", EntryMode::Executable),
+            ("notes.txt", EntryMode::Normal),
+        ] {
+            let path = Path::new("bin").join(name);
+            fs::write(directory.path().join(&path), name).unwrap();
+            let blob = write_blob(&store, name.as_bytes()).unwrap();
+            entries.push(TreeEntry {
+                name: name.to_owned(),
+                path,
+                entry_type: EntryType::File,
+                object: ObjectRef::new(ObjectKind::Blob, blob.id),
+                mode,
+                size: Some(blob.size()),
+                content_hash: Some(blob.content_hash),
+            });
+        }
+        let bin = write_tree(&store, entries).unwrap();
+        let root = write_tree(
+            &store,
+            vec![TreeEntry {
+                name: "bin".to_owned(),
+                path: PathBuf::from("bin"),
+                entry_type: EntryType::Directory,
+                object: ObjectRef::new(ObjectKind::Tree, bin.id),
+                mode: EntryMode::Directory,
+                size: None,
+                content_hash: None,
+            }],
+        )
+        .unwrap();
+        let base = write_snapshot(&store, root.id, SnapshotOptions::new("repo")).unwrap();
+        (store, base.id, directory, NoExecutableBits)
+    }
+
+    fn modes(store: &impl ObjectStore, snapshot: &ObjectId) -> BTreeMap<String, EntryMode> {
+        let root = read_snapshot(store, snapshot).unwrap().root_tree.id;
+        let bin = read_tree(store, &root).unwrap().entries.remove(0);
+        let files = read_tree(store, &bin.object.id).unwrap().entries;
+        files
+            .into_iter()
+            .map(|file| (file.name, file.mode))
+            .collect()
+    }
+
+    fn expected(names: &[&str]) -> BTreeMap<String, EntryMode> {
+        let mode = |name: &str| match name {
+            "run.sh" => EntryMode::Executable,
+            _ => EntryMode::Normal,
+        };
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), mode(name)))
+            .collect()
+    }
+
+    #[test]
+    fn recording_keeps_modes_where_the_filesystem_has_none() {
+        let (store, base, directory, _bits) = without_executable_bits();
+        let record = |paths: &[PathBuf]| {
+            materialize_workspace_snapshot_paths(
+                &store,
+                directory.path(),
+                &base,
+                paths,
+                None,
+                SnapshotOptions::new("repo"),
+            )
+            .unwrap()
+            .id
+        };
+        assert!(snapshot_diff(&store, &base, &record(&[]))
+            .unwrap()
+            .is_empty());
+
+        fs::write(directory.path().join("bin/run.sh"), "changed").unwrap();
+        fs::write(directory.path().join("bin/new.sh"), "new").unwrap();
+        let everything = record(&[]);
+        let all = expected(&["new.sh", "notes.txt", "run.sh"]);
+        assert_eq!(modes(&store, &everything), all);
+        assert_eq!(modes(&store, &record(&["bin".into()])), all);
+        let recorded = expected(&["notes.txt", "run.sh"]);
+        assert_eq!(modes(&store, &record(&["bin/run.sh".into()])), recorded);
+        // Hunks are selected from such a snapshot of everything.
+        let selected = record_selected_paths(
+            &store,
+            &store,
+            &base,
+            &everything,
+            &BTreeSet::from(["bin/run.sh".into()]),
+            SnapshotOptions::new("repo"),
+        )
+        .unwrap();
+        assert_eq!(modes(&store, &selected.id), recorded);
+    }
+
+    #[test]
+    fn a_copy_of_some_files_keeps_modes_where_the_filesystem_has_none() {
+        let (store, base, workspace, _bits) = without_executable_bits();
+        let copy = tempfile::tempdir().unwrap();
+        fs::create_dir(copy.path().join("bin")).unwrap();
+        fs::write(copy.path().join("bin/run.sh"), "changed").unwrap();
+        fs::write(copy.path().join("bin/new.sh"), "new").unwrap();
+        let recorded = record_copied_files(
+            &store,
+            workspace.path(),
+            &base,
+            &BTreeSet::from(["bin/run.sh".into()]),
+            copy.path(),
+            &[],
+            &workspace.path().join("no-registry"),
+            SnapshotOptions::new("repo"),
+        )
+        .unwrap();
+        assert_eq!(
+            modes(&store, &recorded.id),
+            expected(&["new.sh", "notes.txt", "run.sh"])
+        );
+    }
+
+    #[test]
+    fn restoring_does_not_take_a_missing_mode_for_a_change() {
+        let (store, base, directory, _bits) = without_executable_bits();
+        let saved = tempfile::tempdir().unwrap();
+        let originals = crate::restore::record_originals(
+            &store,
+            directory.path(),
+            (&base, &base),
+            &base,
+            &BTreeMap::new(),
+            saved.path(),
+        )
+        .unwrap();
+        assert!(!originals.contains_key(Path::new("bin/run.sh")));
     }
 }

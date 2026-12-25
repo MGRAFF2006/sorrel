@@ -92,6 +92,8 @@ Snapshots record only executability: restoration keeps an existing file's
 read/write permissions (and the umask for new files), sets execute for each
 readable class of executable entries, clears it otherwise, and drops set-id
 bits.
+Where files have no executable bit, as on Windows, recording keeps the mode a file
+has in the baseline, and new files are normal.
 These checks do not provide rollback for I/O failures or protection against
 concurrent filesystem swaps.
 
