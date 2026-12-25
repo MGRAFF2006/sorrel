@@ -120,7 +120,8 @@ export async function runInviteLogin() {
     const repos = { blue: (await blue.sorrel('init')).repoId, red: (await red.sorrel('init')).repoId };
     for (const [person, team, role] of [[alice, 'blue', 'member'], [alice, 'blue', 'integrator'], [bob, 'blue', 'reviewer'], [tests, 'blue', 'reporter'], [eve, 'red', 'member']]) {
       const args = ['--subject', person.id, '--role', role, '--organization', `org_${team}`, '--project', `proj_${team}`, '--repository', repos[team]];
-      await run(process.execPath, ['scripts/provision-pilot.mjs', ...args, '--metadata-dir', hubEnv.SORREL_HUB_METADATA_DIR, '--grants-file', grantsFile, '--write'], { cwd: join(ROOT, 'sorrel-hub') });
+      await run(process.execPath, ['scripts/provision-pilot.mjs', ...args, '--metadata-dir', hubEnv.SORREL_HUB_METADATA_DIR, '--grants-file', grantsFile,
+        '--people-file', hubEnv.SORREL_HUB_PEOPLE_FILE, '--write'], { cwd: join(ROOT, 'sorrel-hub') });
     }
     hubEnv.SORREL_HUB_REQUIRED_CHECKS_JSON = JSON.stringify({ [repos.blue]: { version: 1, checks: [{ id: 'test', reporter: { type: 'user', id: tests.principalId } }] } });
     await startHub();

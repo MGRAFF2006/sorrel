@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createApp } from '../src/app.js';
 import { createInviteBrowserAuth, INVITE_SESSION_TTL_MS } from '../src/auth/invite-browser.js';
 import { createFsMetadataStore } from '../src/fs-metadata-store.js';
@@ -288,8 +290,20 @@ test('operator commands refuse mistakes and leave the file alone', t => {
   assert.equal(existsSync(`${file}.lock`), false);
 
   writeFileSync(`${file}.lock`, '');
-  assert.throws(() => people('disable', alice.id), /another command is changing the people/);
+  assert.throws(() => people('disable', alice.id), /another command is changing/);
   rmSync(`${file}.lock`);
+
+  const run = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/people.mjs', import.meta.url)), ...args,
+    '--people-file', file, '--origin', ORIGIN].filter(arg => args[0] !== 'list' || arg !== '--origin' && arg !== ORIGIN), { encoding: 'utf8' });
+  for (const [args, message] of [
+    [['link', alice.id, '--as', 'workos:user_other'], 'link does not take --as'],
+    [['disable', alice.id], 'disable does not take --origin'],
+    [['create', 'Bob', '--as', 'workos:user_a', '--as', 'workos:user_b'], '--as is given twice'],
+    [['list', alice.id], 'too many arguments; quote a name with spaces'], [['remove', alice.id], 'unknown command remove'],
+  ]) assert.equal(run(...args).stderr, `people: ${message}\n`);
+  assert.equal(readFileSync(file, 'utf8'), before);
+  assert.equal(JSON.parse(run('list').stdout)[0].id, alice.id);
+
   const [listed] = people('list');
   assert.deepEqual(listed, { id: alice.id, name: 'Alice', principalId: 'workos:user_fixture', disabled: false, linkExpiresAt: alice.link.expiresAt });
 });

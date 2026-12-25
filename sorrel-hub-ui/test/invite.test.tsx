@@ -56,3 +56,24 @@ test('signed-out people are sent to their link, not to an identity provider', as
   expect(await screen.findByText(/Open your personal invitation link in this browser, then reload this page/)).toBeInTheDocument();
   expect(screen.queryByRole('link', { name: 'Sign in' })).not.toBeInTheDocument();
 });
+
+test('another link opened in the same tab replaces the first', async () => {
+  const { invites } = openHub(`/invite#${TOKEN}`);
+  await screen.findByRole('heading', { name: 'Sign in as Alice Example?' });
+  window.location.hash = 'srl_invite_second';
+  await waitFor(() => expect(invites).toEqual([{ token: TOKEN, confirm: false }, { token: 'srl_invite_second', confirm: false }]));
+  expect(window.location.href).not.toContain('srl_invite');
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
+  await waitFor(() => expect(invites.at(-1)).toEqual({ token: 'srl_invite_second', confirm: true }));
+});
+
+test('a Hub that is down is not mistaken for a bad link', async () => {
+  let down = true;
+  openHub(`/invite#${TOKEN}`, { invite: () => down
+    ? new Response(JSON.stringify({ error: { message: 'down' } }), { status: 503 })
+    : new Response(JSON.stringify({ data: { name: 'Alice Example' } })) });
+  expect(await screen.findByRole('heading', { name: 'Your link could not be checked' })).toBeInTheDocument();
+  down = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('heading', { name: 'Sign in as Alice Example?' })).toBeInTheDocument();
+});

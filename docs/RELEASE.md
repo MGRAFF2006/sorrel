@@ -76,8 +76,8 @@ Before external invitations, test the current source-built stack at the intended
 HTTPS hostname with the sign-in it will use:
 
 - With invitations: a link signs in one browser once; used, replaced and expired
-  links are refused; sign-out, "sign out everywhere" and "disable" end browsers
-  and terminals at once.
+  links are refused; signing out ends that browser's session; the operator's
+  `sign-out` and `disable` end all browsers, terminals and open links at once.
 - With WorkOS: login/callback uses the exact registered URI. Expiry refreshes a
   session; logout clears local credentials and completes identity-provider
   sign-out; expired or revoked credentials fail closed. Test an IdP outage and

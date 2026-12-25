@@ -1,6 +1,6 @@
 import { createResource, Show } from 'solid-js';
 import { createAction } from '../action.ts';
-import { apiPost } from '../api.ts';
+import { ApiError, apiPost } from '../api.ts';
 import { Loading } from '../components/ui.tsx';
 
 /**
@@ -18,7 +18,8 @@ export function takeInviteToken(): string | null {
 export function InviteView(props: { token: string; signedIn: boolean }) {
   const send = async (confirm: boolean) =>
     (await apiPost('/auth/invite', { token: props.token, confirm }) as { data: { name: string } }).data;
-  const [invited] = createResource(() => send(false));
+  const [invited, { refetch }] = createResource(() => send(false));
+  const refused = () => invited.error instanceof ApiError && invited.error.status === 404;
   const signIn = createAction();
   const confirm = () => void signIn.run(async () => {
     await send(true);
@@ -30,8 +31,14 @@ export function InviteView(props: { token: string; signedIn: boolean }) {
       <img src="/favicon.svg" alt="" />
       <Show when={!invited.loading} fallback={<Loading text="Checking your link…" />}>
         <Show when={!invited.error && invited()} fallback={<>
-          <h1>This link does not work</h1>
-          <p role="alert">It is invalid, expired or already used. Ask your Hub operator for a new one.</p>
+          <Show when={refused()} fallback={<>
+            <h1>Your link could not be checked</h1>
+            <p role="alert">Sorrel Hub did not answer as expected. The link was not used up.</p>
+            <button type="button" onClick={() => void refetch()}>Try again</button>
+          </>}>
+            <h1>This link does not work</h1>
+            <p role="alert">It is invalid, expired or already used. Ask your Hub operator for a new one.</p>
+          </Show>
           <Show when={props.signedIn}><a class="button primary" href="/">Continue to the Hub</a></Show>
         </>}>
           {(person) => <>

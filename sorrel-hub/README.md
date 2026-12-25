@@ -165,7 +165,8 @@ with `node scripts/provision-pilot.mjs --subject person_ID (or user_ID for WorkO
 --grants-file <grants-file>`. Stop Hub, repeat with `--write`, configure
 `SORREL_HUB_TRUSTED_GRANTS_FILE` and `SORREL_HUB_METADATA_DIR` to those paths,
 then restart. These grants do not include project creation or policy administration.
-`--role reviewer`, `reporter` or `integrator` adds only that ability instead of the
+For a `person_…`, the grants go to the principal in the people file (`--people-file`, by
+default `SORREL_HUB_PEOPLE_FILE`). `--role reviewer`, `reporter` or `integrator` adds only that ability instead of the
 access of a member.
 Pending browser logins are bounded to 1,000 transactions for ten minutes in one
 API instance; a restart requires starting login again. Multiple API instances
@@ -199,7 +200,7 @@ elsewhere.
   expired links all return `404 invalid_invite`; more than 30 of them a minute return
   `429`, which never affects a valid link.
 - A session lasts seven days and is not extended. Signing in again replaces it.
-  `POST /auth/logout` ends it.
+  `POST /auth/logout` ends this one session; `sign-out` ends everything.
 - The people file and the session records contain only SHA-256 hashes of the secrets.
   Audit lines `invite.accepted`, `invite.refused` and `browser_session.ended` name ids.
 - The principal is `user:invite:person_…`, or the one given with `--as`. Signing in

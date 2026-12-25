@@ -408,7 +408,8 @@ Do not run `down --volumes` on data you intend to retain.
 This is how an operator prepares two-team isolation and the review → checks →
 integration path of a pilot. Run it on the Docker host in the deployment checkout,
 with the `dc` function from above. `person_A` works in the existing project and `person_B`
-is the second identity. Create it with `people create`; `people list` shows the ids.
+is the second identity. Create it with `people create`; `people list` shows the ids. Use the
+`person_…` id also for someone who kept a WorkOS identity: their grants go to that identity.
 With WorkOS the ids are in its dashboard. Keep them out of issues
 and screenshots. The roles need a Hub built from source that has `--role`; after updating
 the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hub hub-web`.
@@ -441,7 +442,8 @@ the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hu
    pilot --subject person_B --organization org_second --project proj_second --repository repo_second
    ```
 
-   Check that every resource is one of the three new ids and the principal is `person_B`.
+   Check that every resource is one of the three new ids and the principal is the one that
+   `people list` shows for `person_B`.
    Then run the last line again with `--write`.
 
 4. Start the Hub with `dc up -d --wait hub hub-web` and test the isolation of the teams
@@ -497,8 +499,7 @@ nothing is deleted there. Everyone has to sign in again, in the browser and with
    people create "First Person" --as workos:user_A
    ```
 
-3. Switch. Run `cp -p deploy/.env deploy/.env.before`, then set `SORREL_HUB_AUTH=invite`
-   in `deploy/.env`. Leave the `WORKOS_` values for the way back. Then:
+3. Switch. Set `SORREL_HUB_AUTH=invite` in `deploy/.env`. Leave the `WORKOS_` values for the way back. Then:
 
    ```sh
    dc config --quiet && dc up -d --wait hub hub-web
@@ -510,7 +511,7 @@ nothing is deleted there. Everyone has to sign in again, in the browser and with
    the existing project is there; `sorrel login https://YOUR-HUB-HOST/api` and
    `sorrel auth status` work; the session survives `dc restart hub`.
 
-To go back, restore `deploy/.env.before` and run `dc up -d --wait hub hub-web`. WorkOS
+To go back, set `SORREL_HUB_AUTH=workos` in `deploy/.env` and run `dc up -d --wait hub hub-web`. WorkOS
 sign-in, its sessions and its unexpired CLI logins work as before, because the switch
 changed neither data nor grants. If the new version itself is the problem, also check out
 the commit in `deploy/config/revision.before` and run `dc build` first; that version also

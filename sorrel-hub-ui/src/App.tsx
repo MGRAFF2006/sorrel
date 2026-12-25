@@ -1,5 +1,5 @@
 import { A, Route, Router, useParams, type RouteSectionProps } from '@solidjs/router';
-import { createEffect, createMemo, createResource, For, onCleanup, onMount, Show, type ParentProps } from 'solid-js';
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, type ParentProps } from 'solid-js';
 import {
   apiGet,
   apiPost,
@@ -189,7 +189,14 @@ function loginReturnTo(): string {
 }
 
 export function HubApp(props: HubAppOptions) {
-  const inviteToken = takeInviteToken();
+  const [inviteToken, setInviteToken] = createSignal(takeInviteToken());
+  // Another link opened in this tab changes only the part after `#`.
+  const openInvite = () => {
+    const token = takeInviteToken();
+    if (token) setInviteToken(token);
+  };
+  window.addEventListener('hashchange', openInvite);
+  onCleanup(() => window.removeEventListener('hashchange', openInvite));
   const [capabilities, { refetch: refetchCapabilities }] = createResource(fetchCapabilities);
   const [hubSession, { refetch: refetchSession }] = createResource(fetchSession);
   const apiOk = useApiConnection();
@@ -229,8 +236,8 @@ export function HubApp(props: HubAppOptions) {
         <button type="button" onClick={() => { void refetchCapabilities(); void refetchSession(); }}>Retry connection</button>
       </section></main>
     }>
-    <Show when={inviteToken === null || capabilities()?.auth.mode !== 'invite'} fallback={
-      <InviteView token={inviteToken!} signedIn={authorized()} />
+    <Show when={inviteToken() === null || capabilities()?.auth.mode !== 'invite'} fallback={
+      <Show when={{ token: inviteToken()! }} keyed>{invite => <InviteView token={invite.token} signedIn={authorized()} />}</Show>
     }>
     <Show when={authorized()} fallback={
       <main class="auth-stage"><section class="auth-panel">

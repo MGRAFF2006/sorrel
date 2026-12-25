@@ -4,13 +4,13 @@
  * file and work while the Hub runs.
  */
 import { randomBytes } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
 import { publicOrigin } from '../src/auth/invite-browser.js';
 import { createSecret, inviteToken, newGeneration, parsePeople, readPeople } from '../src/auth/people.js';
 import { atomicWrite } from '../src/fs-sync-store.js';
+import { parseOnce, withLock } from './operator.mjs';
 
 const DEFAULT_LINK_HOURS = 24;
 const MAX_LINK_HOURS = 72;
@@ -30,26 +30,18 @@ const USAGE = `Usage: node scripts/people.mjs <command> [options]
 
 --as keeps an identity from WorkOS sign-in with its grants and its history.`;
 
-/** Read, change and replace the file, while no other command does. */
+/** Which options each command takes, besides --people-file. */
+const OPTIONS = { create: ['as', 'origin', 'hours'], list: [], link: ['origin', 'hours'], 'sign-out': [], disable: [], enable: [] };
+
 function change(file, work) {
-  mkdirSync(dirname(file), { recursive: true });
-  const lock = `${file}.lock`;
-  try {
-    closeSync(openSync(lock, 'wx'));
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    throw new Error(`another command is changing the people; if none is running, delete ${lock}`);
-  }
-  try {
+  return withLock(file, () => {
     const people = existsSync(file) ? readPeople(file) : [];
     const result = work(people);
     const text = `${JSON.stringify({ version: 1, people }, null, 2)}\n`;
     parsePeople(text);
     atomicWrite(file, text);
     return result;
-  } finally {
-    rmSync(lock, { force: true });
-  }
+  });
 }
 
 function newLink(person, { origin, hours = DEFAULT_LINK_HOURS }) {
@@ -102,14 +94,17 @@ export function runPeople(command, target, options) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+    const { values, positionals } = parseOnce({ allowPositionals: true, options: {
       as: { type: 'string' }, 'people-file': { type: 'string' }, origin: { type: 'string' }, hours: { type: 'string' }, help: { type: 'boolean' },
     } });
     const [command, target, ...rest] = positionals;
     if (values.help || !command) {
       console.log(USAGE);
     } else {
-      if (rest.length) throw new Error('too many arguments; quote a name with spaces');
+      if (rest.length || (command === 'list' && target)) throw new Error('too many arguments; quote a name with spaces');
+      if (!Object.hasOwn(OPTIONS, command)) throw new Error(`unknown command ${command}`);
+      const unused = Object.keys(values).find(name => name !== 'people-file' && !OPTIONS[command].includes(name));
+      if (unused) throw new Error(`${command} does not take --${unused}`);
       const file = values['people-file'] ?? process.env.SORREL_HUB_PEOPLE_FILE;
       if (!file) throw new Error('--people-file is required');
       const result = runPeople(command, target, { file, as: values.as, origin: values.origin ?? process.env.SORREL_HUB_PUBLIC_URL,

@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { readPeople } from '../src/auth/people.js';
 import { createFsMetadataStore } from '../src/fs-metadata-store.js';
 import { atomicWrite } from '../src/fs-sync-store.js';
+import { parseOnce, withLock } from './operator.mjs';
 
 /** What each role may do, by scope. A subject can have several. */
 const ROLES = {
@@ -31,6 +32,18 @@ function principalId(subject) {
   throw new Error('subject must be a WorkOS user id (user_…) or an invited person (person_…), not an email address');
 }
 
+/**
+ * The subject that grants are for. An invited person can have kept the identity of
+ * their WorkOS sign-in; grants for anything else would never apply to them.
+ */
+function grantedSubject(subject, peopleFile) {
+  if (!subject?.startsWith('person_')) return subject;
+  if (!peopleFile) throw new Error('--people-file is required for an invited person');
+  const person = readPeople(resolve(peopleFile)).find(({ id }) => id === subject);
+  if (!person) throw new Error(`there is no ${subject} in ${peopleFile}`);
+  return person.principalId.replace(/^(?:invite|workos):/, '');
+}
+
 /** Operator-owned Core records, scoped to one invited subject and workspace. */
 export function pilotGrants({ subject, organization, project, repository, role = 'member' }) {
   if (!Object.hasOwn(ROLES, role)) throw new Error(`role must be one of ${Object.keys(ROLES).join(', ')}`);
@@ -50,6 +63,11 @@ export function pilotGrants({ subject, organization, project, repository, role =
 }
 
 export function provisionPilot(options) {
+  const work = () => provision({ ...options, subject: grantedSubject(options.subject, options.peopleFile) });
+  return options.write ? withLock(resolve(options.grantsFile), work) : work();
+}
+
+function provision(options) {
   const grants = pilotGrants(options);
   const grantsPath = resolve(options.grantsFile);
   const existing = existsSync(grantsPath) ? JSON.parse(readFileSync(grantsPath, 'utf8')) : {};
@@ -75,7 +93,6 @@ export function provisionPilot(options) {
     if (!store.organizations.has(records.organization.id)) store.createOrganization(records.organization);
     if (!store.projects.has(records.project.id)) store.createProject(records.project);
     if (!store.repositories.has(records.repository.id)) store.createRepository(records.repository);
-    mkdirSync(dirname(grantsPath), { recursive: true });
     atomicWrite(grantsPath, `${JSON.stringify({ ...existing, ...grants }, null, 2)}\n`, dirname(grantsPath));
   }
   return { principal: `user:${principalId(options.subject)}`, records, grants, written: Boolean(options.write) };
@@ -83,13 +100,14 @@ export function provisionPilot(options) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { values } = parseArgs({ options: {
+    const { values } = parseOnce({ options: {
       subject: { type: 'string' }, organization: { type: 'string' }, project: { type: 'string' },
       repository: { type: 'string' }, role: { type: 'string' }, name: { type: 'string' }, 'metadata-dir': { type: 'string' },
-      'grants-file': { type: 'string' }, write: { type: 'boolean', default: false },
+      'grants-file': { type: 'string' }, 'people-file': { type: 'string' }, write: { type: 'boolean', default: false },
     } });
     if (!values['metadata-dir'] || !values['grants-file']) throw new Error('provide --metadata-dir and --grants-file; stop Hub before using --write, then restart it');
-    const result = provisionPilot({ ...values, metadataDir: values['metadata-dir'], grantsFile: values['grants-file'] });
+    const result = provisionPilot({ ...values, metadataDir: values['metadata-dir'], grantsFile: values['grants-file'],
+      peopleFile: values['people-file'] ?? process.env.SORREL_HUB_PEOPLE_FILE });
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
     console.error(`provision-pilot: ${error.message}`);
