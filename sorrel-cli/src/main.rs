@@ -673,8 +673,13 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     }
 
     let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
-    // `secret get --reveal` prints the value itself.
-    let is_secret = matches!(&cli.command, Commands::Secret { .. });
+    // Prints the value itself.
+    let reveals_secret = matches!(
+        &cli.command,
+        Commands::Secret {
+            command: sorrel_cli::secret_cmd::SecretCommand::Get(args)
+        } if args.reveal
+    );
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
@@ -686,7 +691,7 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         write_json(io::stdout().lock(), &output.json)?;
     } else {
         let mut stdout = io::stdout().lock();
-        if is_secret {
+        if reveals_secret {
             writeln!(stdout, "{}", output.human)?;
         } else {
             writeln!(stdout, "{}", neutralize_message(&output.human))?;
@@ -2942,7 +2947,10 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    let (merge_snapshot, left_in_place) = match plan_merge_abort(&store, &head_snapshot)? {
+    let (merge_snapshot, left_in_place, conflicted) = match plan_merge_abort(
+        &store,
+        &head_snapshot,
+    )? {
         AbortPlan::HeadMoved { ours } => {
             // Recording or switching lanes moved HEAD after the merge started;
             // the working tree now belongs to that HEAD, so only drop the
@@ -2968,7 +2976,8 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         AbortPlan::Restore {
             from,
             left_in_place,
-        } => (from, left_in_place),
+            conflicted,
+        } => (from, left_in_place, conflicted),
     };
     // Removing merge-added paths must not delete a file that is now a
     // protected secret provider.
@@ -2978,8 +2987,12 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
         &head_snapshot,
+        &conflicted,
     )
     .map_err(|error| match error {
+        SnapshotError::WorkspaceConfiguration { .. } => io::Error::other(format!(
+            "{error}; it could name a secret file that aborting would delete, so correct that and abort again"
+        )),
         SnapshotError::TrackedSecret { path } => io::Error::other(format!(
             "aborting would delete {}, which is now a protected secret file; move it out of the workspace, abort again and put it back",
             repo::display_path(&path)
@@ -3025,6 +3038,8 @@ enum AbortPlan {
     Restore {
         from: ObjectId,
         left_in_place: Vec<String>,
+        /// What the merge wrote for conflicted paths.
+        conflicted: BTreeMap<PathBuf, Vec<u8>>,
     },
 }
 
@@ -3087,10 +3102,12 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     if ours != *head_snapshot {
         return Ok(AbortPlan::HeadMoved { ours });
     }
+    let (_, conflicted) = conflict_files(store, &result)?;
     if let Some(working) = working {
         return Ok(AbortPlan::Restore {
             from: working,
             left_in_place: Vec::new(),
+            conflicted,
         });
     }
 
@@ -3156,6 +3173,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     Ok(AbortPlan::Restore {
         from: *head_snapshot,
         left_in_place,
+        conflicted,
     })
 }
 
@@ -3408,8 +3426,13 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
             if name == repo::SORREL_DIR || name == ".git" {
                 continue;
             }
-            if path.is_dir() {
+            // Not through links, and never a FIFO, which would block.
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
                 walk(&path, out)?;
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else {
@@ -3539,7 +3562,10 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let Some(result_snapshot) = merge_result.merged_snapshot else {
         // Apply clean changes before overlaying conflict markers; HEAD stays at ours.
         restore_worktree_to_snapshot(&store, &ours_id, &working_snapshot)?;
-        let paths = write_conflict_markers(&store, &merge_result, &base_id, &ours_id, &theirs_id)?;
+        let (paths, files) = conflict_files(&store, &merge_result)?;
+        for (path, content) in &files {
+            write_worktree_file(path, content)?;
+        }
         repo::write_merge_state_record(&repo::MergeState {
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
@@ -3613,26 +3639,22 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     })
 }
 
-/// Writes marker-annotated content into the working tree for every conflicted
-/// path of `merge_result` and returns the sorted list of those paths.
+/// Returns the sorted conflicted paths of `merge_result` and the content to
+/// write for them into a working tree that has the clean merged changes.
 ///
-/// The working tree already contains clean merged changes, so only conflicted
-/// paths are touched: content/add-add conflicts get
-/// `merge3` marker output, modify/delete keeps whichever side still has the
-/// file, and binary conflicts keep ours untouched.
-fn write_conflict_markers(
+/// Content/add-add conflicts get `merge3` marker output, modify/delete keeps
+/// whichever side still has the file, and binary conflicts keep ours untouched.
+fn conflict_files(
     store: &FileObjectStore,
     merge_result: &sorrel_core::MergeResult,
-    base_id: &ObjectId,
-    ours_id: &ObjectId,
-    theirs_id: &ObjectId,
-) -> io::Result<Vec<String>> {
-    let base_files = to_io(read_snapshot_files(store, base_id))?;
-    let ours_files = to_io(read_snapshot_files(store, ours_id))?;
-    let theirs_files = to_io(read_snapshot_files(store, theirs_id))?;
+) -> io::Result<(Vec<String>, BTreeMap<PathBuf, Vec<u8>>)> {
+    let base_files = to_io(read_snapshot_files(store, &merge_result.base_snapshot))?;
+    let ours_files = to_io(read_snapshot_files(store, &merge_result.ours_snapshot))?;
+    let theirs_files = to_io(read_snapshot_files(store, &merge_result.theirs_snapshot))?;
     let empty: Vec<u8> = Vec::new();
 
     let mut paths = Vec::new();
+    let mut files = BTreeMap::new();
     for conflict_id in &merge_result.conflicts {
         let conflict = to_io(read_conflict(store, conflict_id))?;
         let path = conflict.path.clone();
@@ -3648,7 +3670,7 @@ fn write_conflict_markers(
                     ..
                 } = merge3(base, ours, theirs)
                 {
-                    write_worktree_file(&path, &merged_with_markers)?;
+                    files.insert(path, merged_with_markers);
                 }
             }
             ConflictType::ModifyDelete => {
@@ -3656,7 +3678,7 @@ fn write_conflict_markers(
                 // file, resurrect theirs so the conflict is visible.
                 if !ours_files.contains_key(&path) {
                     if let Some(theirs) = theirs_files.get(&path) {
-                        write_worktree_file(&path, theirs)?;
+                        files.insert(path, theirs.clone());
                     }
                 }
             }
@@ -3665,7 +3687,7 @@ fn write_conflict_markers(
     }
 
     paths.sort();
-    Ok(paths)
+    Ok((paths, files))
 }
 
 /// Writes `bytes` to a repo-relative working-tree path, creating parents.
