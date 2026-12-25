@@ -53,7 +53,9 @@ pub use lane_stack::{
     create_lane, create_stack, read_lane, read_stack, Lane, LaneOptions, LaneStackError,
     LaneStackResult, Stack, StackOptions,
 };
-pub use merge::{merge_snapshots, merge_snapshots_with_worktree, MergeError, MergeOptions};
+pub use merge::{
+    merge_path_collisions, merge_snapshots, merge_snapshots_with_worktree, MergeError, MergeOptions,
+};
 pub use object::{parse_object_id_hex, ObjectId, ObjectIdParseError};
 pub use permissions::{
     AuditHook, Grant, GrantRef, PermissionError, PermissionMetadata, PermissionResult, PolicyRef,
@@ -92,6 +94,7 @@ pub use workspace::{
     materialize_workspace_snapshot_paths_with_registry,
     materialize_workspace_snapshot_with_registry, preview_workspace_snapshot, record_copied_files,
     record_selected_paths, secret_provider_paths, validate_copied_paths_secrets,
-    validate_workspace_snapshot_secrets, validate_workspace_snapshot_secrets_at,
-    validate_workspace_snapshot_secrets_during_merge, WorkspacePathExplanation, PROVIDER_CONFIGS,
+    validate_copied_snapshot_secrets, validate_workspace_snapshot_secrets,
+    validate_workspace_snapshot_secrets_at, validate_workspace_snapshot_secrets_during_merge,
+    WorkspacePathExplanation, PROVIDER_CONFIGS,
 };

@@ -140,7 +140,9 @@ pub enum ConflictType {
 }
 
 impl ConflictType {
-    fn as_protocol(self) -> &'static str {
+    /// The name in the protocol, such as `modify_delete`.
+    #[must_use]
+    pub fn as_protocol(self) -> &'static str {
         match self {
             Self::Content => "content",
             Self::Binary => "binary",

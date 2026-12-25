@@ -361,6 +361,49 @@ side and does not integrate them in order: integrate the lowest first.
 `stack create`, `stack list` and `stack show` work on named points in history and
 have nothing to do with stacked lanes.
 
+## Combining lanes before a review
+
+```sh
+sorrel lane conflicts
+```
+
+```text
+These lanes will conflict
+parser and renderer:
+  src/format.rs  (content)
+```
+
+When several agents work at once, this shows early which lanes will not merge
+cleanly, and in which files. It merges every pair of lanes with work that is not in
+`lane_main`, and each of them with `lane_main`, and throws the results away: no
+lane, file or pending merge changes. With `--json`, `clean` tells whether there are
+none and `pairs` lists them.
+
+It compares what is recorded, so edits that an agent has not recorded yet do not
+show up. Three lanes that merge in pairs can still conflict together, and lanes that
+merge cleanly can still break each other's code. To find out:
+
+```sh
+sorrel lane test check                              # all lanes with open work
+sorrel lane test check --lane parser --lane renderer
+```
+
+This merges the lanes one after the other into `lane_main`, writes the result to a
+temporary directory outside of the workspace, runs the job `check` of the
+`sorrel.workflow.yml` found there and removes the directory again. Nothing is merged,
+recorded or changed in the workspace. The exit code is that of the job, or 1 with
+the status `conflict` if the lanes do not merge. `combined` in the JSON names the
+lanes and their snapshots. If the directory cannot be removed, `leftDirectory` says
+where it is.
+
+The directory has only recorded files: the job has to install what it needs, such as
+`node_modules`. The policy of the workspace applies, and jobs that declare
+secret references are refused, because the code has not been reviewed yet. So is a
+combination with files that are protected as secrets, also if they were recorded
+before that. This is no sandbox; the job runs
+with your rights and sees your environment variables, like `workflow run`. Its output
+is shown but not kept as a run.
+
 ## A slice as context
 
 An agent that works on one part of a TypeScript or JavaScript project may need no
@@ -410,7 +453,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | --- | --- |
 | `status`, `diff`, `log` | the same |
 | `change_create` | `change create`, also for selected paths and hunks |
-| `lane_list`, `lane_create`, `lane_switch` | `lane …` |
+| `lane_list`, `lane_conflicts`, `lane_test`, `lane_create`, `lane_switch` | `lane …` |
 | `merge`, `merge_continue`, `merge_abort` | `merge` |
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
@@ -427,7 +470,9 @@ undo a command that was interrupted, and keep caches in `.sorrel`. There are no 
 `--force`; a workflow that needs a secret still needs its grant.
 
 Calls that use the workspace wait for each other; a running workflow does not
-block them. A client that cancels a call gets no answer, but the command
+block them. While `lane_test` still merges the lanes, other calls can fail with
+"workspace is busy", and so can `lane_test` itself while another call works; repeat
+the call then. A client that cancels a call gets no answer, but the command
 finishes; `run_cancel` stops a workflow. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
 2025-06-18 for clients that open with `initialize`.
 

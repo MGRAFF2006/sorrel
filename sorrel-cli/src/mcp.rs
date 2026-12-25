@@ -163,6 +163,36 @@ const TOOLS: &[Tool] = &[
         arguments: &[],
     },
     Tool {
+        name: "lane_conflicts",
+        command: &["lane", "conflicts"],
+        effect: Effect::Reads,
+        description: "Lanes with open work that will conflict with each other or with lane_main, \
+                      and in which files. Look here before working on what another lane changes too.",
+        arguments: &[],
+    },
+    Tool {
+        name: "lane_test",
+        command: &["lane", "test"],
+        effect: Effect::Outside,
+        description: "Run a workflow job on the combined work of lanes in a temporary directory, to \
+                      see whether they work together. Merges nothing.",
+        arguments: &[
+            argument("job", "", Kind::Operand, "Name of the job."),
+            argument(
+                "lanes",
+                "--lane",
+                Kind::Selection,
+                "Names or ids of lanes; all with open work by default.",
+            ),
+            argument(
+                "workflow",
+                "--workflow",
+                Kind::Text,
+                "Name of the workflow, if the file has several.",
+            ),
+        ],
+    },
+    Tool {
         name: "lane_create",
         command: &["lane", "create"],
         effect: Effect::Changes,
@@ -491,9 +521,7 @@ impl Tool {
             }
         }
         if selects && !selected {
-            return Err(
-                "nothing is selected; to record everything, leave the lists out".to_owned(),
-            );
+            return Err("nothing is selected; to take everything, leave the lists out".to_owned());
         }
         if !operands.is_empty() {
             line.push("--".to_owned());
@@ -719,7 +747,7 @@ impl Server {
                 .stdin(Stdio::null())
                 .output()
         };
-        let output = if tool.name == "workflow_run" {
+        let output = if ["workflow_run", "lane_test"].contains(&tool.name) {
             run()
         } else {
             let _turn = lock(&self.workspace);
@@ -803,6 +831,11 @@ mod tests {
             (
                 "change_create",
                 json!({"message": "x", "paths": [], "hunks": []}),
+                "nothing is selected",
+            ),
+            (
+                "lane_test",
+                json!({"job": "x", "lanes": []}),
                 "nothing is selected",
             ),
         ] {

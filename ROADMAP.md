@@ -34,6 +34,16 @@ path.
    cleanup/retention. Keep expiry separate from authorization and execution
    isolation; local leases must not look like a sandbox or permission boundary.
 
+Combine parallel work locally, before a pull request or proposal exists:
+
+1. When lanes fail together in `sorrel lane test` but each passes alone, find the
+   smallest set that fails together.
+2. Include work that is not recorded yet in the warning of `sorrel lane conflicts`,
+   if agents turn out to record too late for it.
+
+Nothing here merges, resolves or records on its own; each step is a command and an
+MCP tool.
+
 Acceptance: two agents work separately, submit focused changes and recover from
 an abandoned or incorrect operation without losing each other's files. Retain recovery records through migrations and future garbage collection.
 

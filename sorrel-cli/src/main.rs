@@ -31,6 +31,7 @@ use sorrel_cli::{
     workspace, CommandOutput,
 };
 
+use sorrel_cli::lane_test::{self, Combined, LaneTestArgs};
 use sorrel_cli::run_log::{self, RunCommand};
 use sorrel_cli::workflow_cmd::{self, WorkflowFileArgs, WorkflowRunJobArgs};
 
@@ -428,6 +429,12 @@ enum LaneCommand {
     Create(LaneCreateArgs),
     /// List registered lanes and their head snapshots.
     List,
+    /// Show which lanes with open work will conflict, and in which files. Compares what
+    /// is recorded and changes nothing.
+    Conflicts,
+    /// Run a workflow job on the combined work of several lanes, in a temporary
+    /// directory. Merges and records nothing.
+    Test(LaneTestArgs),
     /// Switch the active lane and restore its head snapshot.
     Switch(LaneSwitchArgs),
     /// Submit the active lane tip for review without changing remote refs.
@@ -806,7 +813,13 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         .map(|()| ExitCode::SUCCESS);
     }
 
-    let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
+    let is_workflow = matches!(
+        &cli.command,
+        Commands::Workflow { .. }
+            | Commands::Lane {
+                command: LaneCommand::Test(_)
+            }
+    );
     // Prints the value itself.
     let reveals_secret = matches!(
         &cli.command,
@@ -871,9 +884,11 @@ fn only_checks(command: &Commands) -> bool {
         Commands::Checkpoint { command } => {
             matches!(command, CheckpointCommand::Restore { dry_run: true, .. })
         }
-        Commands::Lane { command } => {
-            matches!(command, LaneCommand::Switch(args) if args.dry_run)
-        }
+        Commands::Lane { command } => match command {
+            LaneCommand::Conflicts | LaneCommand::Test(_) => true,
+            LaneCommand::Switch(args) => args.dry_run,
+            _ => false,
+        },
         Commands::Stack { command } => {
             matches!(command, StackCommand::Restack { dry_run: true })
         }
@@ -1025,6 +1040,18 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         Commands::Lane { command } => match command {
             LaneCommand::Create(args) => lane_create_output(args),
             LaneCommand::List => lane_list_output(),
+            LaneCommand::Conflicts => sorrel_cli::lane_conflicts::output(),
+            LaneCommand::Test(args) => match lane_test::combine(&args)? {
+                Combined::Conflict(output) => Ok(output),
+                Combined::Files {
+                    directory,
+                    parts,
+                    signals: _signals,
+                } => {
+                    drop(workspace_lock);
+                    lane_test::run(args, directory, &parts)
+                }
+            },
             LaneCommand::Switch(args) => lane_switch_output(args),
             LaneCommand::Submit(args) => lane_submit_output(args),
         },

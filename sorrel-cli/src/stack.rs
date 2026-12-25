@@ -2,7 +2,7 @@
 //! parent. Everything else follows from the heads of the lanes, so that a stack
 //! cannot disagree with them.
 
-use crate::{hub, repo, CommandOutput};
+use crate::{hub, lane_conflicts::Tip, repo, CommandOutput};
 use serde_json::{json, Value};
 use sorrel_core::{
     merge_base, parse_object_id_hex, FileObjectStore, LaneOptions, ObjectId, Principal, Visibility,
@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, io};
 pub struct Lanes {
     store: FileObjectStore,
     lanes: BTreeMap<String, Lane>,
+    /// Lanes whose head is missing.
+    headless: Vec<String>,
 }
 
 struct Lane {
@@ -63,16 +65,25 @@ pub fn create_lane(
     Ok(entry)
 }
 
+fn tip((id, lane): (&String, &Lane)) -> Tip {
+    Tip {
+        id: id.clone(),
+        name: lane.name.clone(),
+        head: lane.head,
+    }
+}
+
 impl Lanes {
     pub fn load() -> io::Result<Self> {
         let store =
             FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
-        let mut lanes = BTreeMap::new();
+        let (mut lanes, mut headless) = (BTreeMap::new(), Vec::new());
         for record in repo::list_registry_entries(repo::LANES_DIR)? {
             let text = |field: &str| record[field].as_str().unwrap_or_default().to_owned();
             let id = text("id");
             // `doctor` reports lanes without a head.
             let Some(head) = repo::shown_lane_head(&id)? else {
+                headless.push(id);
                 continue;
             };
             let lane = Lane {
@@ -93,18 +104,50 @@ impl Lanes {
                 ));
             }
         }
-        Ok(Self { store, lanes })
+        Ok(Self {
+            store,
+            lanes,
+            headless,
+        })
     }
 
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
         self.lanes.get(id).map_or(id, |lane| &lane.name)
     }
 
+    /// Lanes with recorded work that `lane_main` does not have, oldest first.
+    pub fn open(&self) -> io::Result<Vec<Tip>> {
+        let has_main = self.lanes.contains_key(repo::DEFAULT_LANE_ID);
+        let mut open: Vec<(&String, &Lane)> = Vec::new();
+        for (id, lane) in &self.lanes {
+            if id != repo::DEFAULT_LANE_ID
+                && !(has_main && self.is_in(id, repo::DEFAULT_LANE_ID)?)
+            {
+                open.push((id, lane));
+            }
+        }
+        open.sort_by_key(|(id, lane)| (&lane.created_at, *id));
+        Ok(open.into_iter().map(tip).collect())
+    }
+
+    /// Fails if a lane has no head, for commands that promise to look at all.
+    pub fn require_heads(&self) -> io::Result<()> {
+        match self.headless.first() {
+            None => Ok(()),
+            Some(id) => self.get(id).map(|_| ()),
+        }
+    }
+
+    pub fn tip(&self, id: &str) -> io::Result<Tip> {
+        let lane = self.get(id)?;
+        Ok(tip((&id.to_owned(), lane)))
+    }
+
     fn get(&self, id: &str) -> io::Result<&Lane> {
         self.lanes.get(id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("lane `{id}` has no record or no head"),
+                format!("lane `{id}` has no record or no head; see `sorrel doctor`"),
             )
         })
     }

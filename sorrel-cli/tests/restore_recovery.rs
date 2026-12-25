@@ -142,6 +142,13 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     fs::remove_dir_all(root.join("gone")).unwrap();
     fs::remove_file(root.join("shape")).unwrap();
     put(root, "shape/inner.txt", "other\n");
+    // Commands that promise to change nothing leave even this alone.
+    let half_finished = files(root);
+    for args in [&["lane", "conflicts"][..], &["lane", "test", "check"]] {
+        assert!(fail(root, args).contains("interrupted"));
+        assert_eq!(files(root), half_finished);
+        assert!(root.join(".sorrel/RESTORE_STATE").exists());
+    }
     let output = sorrel(root, &["status"]);
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
