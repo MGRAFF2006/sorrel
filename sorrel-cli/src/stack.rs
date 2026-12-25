@@ -4,7 +4,7 @@
 
 use crate::{hub, repo, CommandOutput};
 use serde_json::{json, Value};
-use sorrel_core::{merge_base, FileObjectStore, ObjectId};
+use sorrel_core::{merge_base, FileObjectStore, LaneOptions, ObjectId, Principal, Visibility};
 use std::{collections::BTreeMap, io};
 
 pub struct Lanes {
@@ -17,6 +17,42 @@ struct Lane {
     created_at: String,
     parent: Option<String>,
     head: ObjectId,
+}
+
+/// Creates a lane and returns its record. It is not switched to.
+pub fn create_lane(
+    store: &FileObjectStore,
+    name: &str,
+    base: ObjectId,
+    head: ObjectId,
+    parent: Option<&str>,
+) -> io::Result<Value> {
+    let mut options = LaneOptions::new(name, base, head, Principal::system(), Visibility::Private);
+    options.created_at = repo::now_rfc3339();
+    let lane = sorrel_core::create_lane(store, options).map_err(io::Error::other)?;
+    let id = lane.id.to_hex();
+    // The id is made of name, contents and time in seconds.
+    if repo::lane_exists(&id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("lane {name} was created here a moment ago ({id})"),
+        ));
+    }
+    let mut entry = json!({
+        "kind": "Lane",
+        "id": id,
+        "name": lane.name,
+        "baseSnapshot": { "kind": "Snapshot", "id": base.to_hex() },
+        "headSnapshot": { "kind": "Snapshot", "id": head.to_hex() },
+        "createdAt": lane.created_at,
+    });
+    if let Some(parent) = parent {
+        entry["parent"] = json!(parent);
+    }
+    repo::write_registry_entry(repo::LANES_DIR, &id, &entry)?;
+    repo::ensure_heads_migrated()?;
+    repo::write_lane_head_action(&id, &head.to_hex(), "lane create")?;
+    Ok(entry)
 }
 
 impl Lanes {
@@ -34,7 +70,12 @@ impl Lanes {
             let lane = Lane {
                 name: text("name"),
                 created_at: text("createdAt"),
-                parent: record["parent"].as_str().map(str::to_owned),
+                parent: match &record["parent"] {
+                    Value::Null => None,
+                    Value::String(parent) => Some(parent.clone()),
+                    // Names no lane, which is reported like a lost one.
+                    other => Some(other.to_string()),
+                },
                 head: head.parse().map_err(io::Error::other)?,
             };
             lanes.insert(id, lane);

@@ -352,7 +352,8 @@ lowest first, and run `sorrel stack restack`. It merges the lane below, with the
 same `--dry-run`, conflicts, `--continue` and `undo` as `sorrel merge`; no recorded
 change is rewritten. Submitting a lane that lacks work from the lane below is
 refused, since its review would show that work as removed. `--target-lane`
-compares with any lane you name. The lowest lane is treated the same way with
+compares with any lane you name. For a lane with several open proposals, `status`
+shows the one that fits best; close the others on the Hub. The lowest lane is treated the same way with
 `lane_main`, if it was also created with `--stacked`.
 
 The relation is kept in this repository only. The Hub shows the proposals side by
@@ -379,8 +380,19 @@ the snapshot has is refused, because these could import other files. Manifests o
 older versions do not say for which contents they are; `checkedDigests` is `false`
 then. `--snapshot` takes another snapshot than the last recorded one. Files that are
 protected as secrets are refused, also if they were recorded before that. The
-directory is a copy to read: it is no workspace, and changes there do not come
-back.
+directory is no workspace, so work done there is recorded from outside:
+
+```sh
+sorrel slice record ../app-context -m "Handle empty input"   # makes the lane `app-context`
+sorrel merge app-context --dry-run
+```
+
+The new lane starts at the snapshot of the slice and differs from it only in what
+was changed, added or removed in the directory. It can be merged or submitted like
+any other, and the files of the workspace stay as they are until then. What the
+workspace ignores or protects is left out. A new file is refused if the snapshot has
+one with that name which the slice did not have. Recording again makes another lane
+with all changes since the directory was made.
 
 ## Tools for agents (MCP)
 

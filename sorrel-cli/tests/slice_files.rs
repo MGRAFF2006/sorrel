@@ -114,6 +114,7 @@ fn a_manifest_that_does_not_fit_is_refused() {
         ),
         (manifest(&[INDEX, ("src/gone.ts", "")]), "app/src/gone.ts"),
         (manifest(&[INDEX, ("../../x", "")]), "not a path inside"),
+        (manifest(&[INDEX, ("./src/index.ts", "")]), "twice"),
         (json!({"kind": "Slice"}), "no slice manifest"),
     ] {
         fs::write(&path, manifest.to_string()).unwrap();
@@ -151,4 +152,90 @@ fn files_that_are_protected_now_are_refused() {
     fail(root, &args, "dep.ts");
     let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
     assert_eq!(left.len(), 2, "{left:?}");
+}
+
+/// `context`, a slice of the workspace in `dir`.
+fn materialized(dir: &TempDir) -> std::path::PathBuf {
+    fs::write(
+        dir.path().join("slice.json"),
+        manifest(&[INDEX, DEP]).to_string(),
+    )
+    .unwrap();
+    ok(
+        &dir.path().join("repo"),
+        &[
+            "slice",
+            "materialize",
+            "../slice.json",
+            "../context",
+            "--project-root",
+            "app",
+        ],
+    );
+    dir.path().join("context")
+}
+
+const RECORD: [&str; 5] = ["slice", "record", "../context", "-m", "from the slice"];
+
+#[test]
+fn changes_in_a_slice_come_back_as_a_lane() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fail(root, &RECORD, "no changes");
+
+    fs::write(context.join("app/src/index.ts"), "import './new';\n").unwrap();
+    fs::remove_file(context.join("app/src/dep.ts")).unwrap();
+    fs::write(context.join("app/src/new.ts"), "export {};\n").unwrap();
+    fs::create_dir(context.join("node_modules")).unwrap();
+    fs::write(context.join("node_modules/a.js"), "").unwrap();
+    fs::write(context.join(".env"), "TOKEN=1\n").unwrap();
+    // The workspace has moved on, and knows what to ignore.
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+    fs::write(root.join("app/src/other.ts"), "new plans\n").unwrap();
+    ok(root, &["change", "create", "-m", "meanwhile"]);
+
+    let recorded = ok(root, &RECORD);
+    assert_eq!(recorded["lane"]["name"], "context");
+    assert_eq!(
+        recorded["change"]["diff"],
+        json!({
+            "added": ["app/src/new.ts"],
+            "modified": ["app/src/index.ts"],
+            "deleted": ["app/src/dep.ts"],
+        })
+    );
+    // Nothing in the workspace has changed so far.
+    assert!(root.join("app/src/dep.ts").exists());
+    fail(root, &RECORD, "a lane named context already");
+
+    ok(root, &["merge", "context"]);
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    assert_eq!(read("app/src/index.ts"), "import './new';\n");
+    assert_eq!(read("app/src/other.ts"), "new plans\n");
+    assert!(root.join("app/src/new.ts").exists());
+    assert!(!root.join("app/src/dep.ts").exists());
+    assert!(!root.join("sorrel-slice.json").exists());
+}
+
+#[test]
+fn a_slice_does_not_replace_what_it_did_not_have() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::write(context.join("app/src/other.ts"), "mine\n").unwrap();
+    fail(root, &RECORD, "app/src/other.ts");
+    fs::remove_file(context.join("app/src/other.ts")).unwrap();
+
+    // A damaged report.
+    let path = context.join("sorrel-slice.json");
+    let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    report["files"] = json!(["src/index.ts", "../../x"]);
+    fs::write(&path, report.to_string()).unwrap();
+    fail(root, &RECORD, "not a path inside");
+    report["files"] = json!(["src/index.ts", "src/gone.ts"]);
+    fs::write(&path, report.to_string()).unwrap();
+    fail(root, &RECORD, "gone.ts");
+    let lanes = ok(root, &["lane", "list"]);
+    assert_eq!(lanes["objects"].as_array().unwrap().len(), 1);
 }

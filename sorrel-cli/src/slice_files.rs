@@ -1,15 +1,16 @@
 //! `sorrel slice materialize`: the recorded files of a slice in a directory of
 //! their own, for a reader that needs no more than these.
 
-use crate::{repo, workspace, CommandOutput};
+use crate::{repo, stack, workspace, CommandOutput};
 use clap::Args;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sorrel_core::{
-    copy_snapshot_files, parse_object_id_hex, read_snapshot_files, restore_snapshot_to_directory,
-    validate_copied_paths_secrets, FileObjectStore, InMemoryObjectStore, SnapshotError,
-    SnapshotOptions,
+    copy_snapshot_files, create_change, parse_object_id_hex, read_snapshot_files,
+    record_copied_files, restore_snapshot_to_directory, validate_copied_paths_secrets,
+    ChangeOptions, FileObjectStore, InMemoryObjectStore, ObjectKind, ObjectRef, Principal,
+    SnapshotError, SnapshotOptions,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,6 +18,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const REPORT_VERSION: &str = "sorrel.slices.materialized.v0";
 const MANIFEST_VERSION: &str = "sorrel.slices.manifest.v0";
 /// Says in the new directory what it is.
 const REPORT_FILE: &str = "sorrel-slice.json";
@@ -73,6 +75,9 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         .iter()
         .map(|file| Ok((root.join(plain(Path::new(file))?), file.as_str())))
         .collect::<io::Result<BTreeMap<_, _>>>()?;
+    if paths.len() != manifest.included_files.len() {
+        return Err(invalid(format!("{shown_manifest} names a file twice")));
+    }
     let keep: BTreeSet<_> = paths.keys().cloned().collect();
     if keep.contains(Path::new(REPORT_FILE)) {
         return Err(invalid(format!(
@@ -128,7 +133,7 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
     }
     workspace::refuse_nested(&destination)?;
     let report = json!({
-        "schemaVersion": "sorrel.slices.materialized.v0",
+        "schemaVersion": REPORT_VERSION,
         "kind": "MaterializedSlice",
         "snapshot": snapshot,
         "projectRoot": manifest_path(&root),
@@ -202,6 +207,136 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
             "destination": destination,
             "slice": report,
         }),
+    })
+}
+
+#[derive(Debug, Args)]
+pub struct SliceRecordArgs {
+    /// Directory made by `sorrel slice materialize`.
+    directory: PathBuf,
+
+    /// Describes the change.
+    #[arg(short, long)]
+    message: String,
+
+    /// Name of the new lane. Defaults to the name of the directory.
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    schema_version: String,
+    snapshot: String,
+    project_root: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+/// `sorrel slice record`: the work goes to a lane of its own that starts at the
+/// snapshot of the slice, where it can be reviewed and merged like any other. The
+/// files of the workspace stay as they are.
+pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
+    let Some(manifest) = repo::load_manifest()? else {
+        return Err(io::Error::other(
+            "workspace is not initialized; run `sorrel init`",
+        ));
+    };
+    let directory = fs::canonicalize(&args.directory)?;
+    let shown = repo::display_path(&args.directory);
+    let report: Report = fs::read(directory.join(REPORT_FILE))
+        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+        .map_err(|error| {
+            invalid(format!(
+                "{shown} is no directory made by `sorrel slice materialize`: {REPORT_FILE}: {error}"
+            ))
+        })?;
+    if report.schema_version != REPORT_VERSION {
+        return Err(invalid(format!(
+            "{shown} has version {:?}; this Sorrel reads {REPORT_VERSION}",
+            report.schema_version
+        )));
+    }
+    let name = match &args.name {
+        Some(name) => name.clone(),
+        None => directory
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    };
+    if repo::list_registry_entries(repo::LANES_DIR)?
+        .iter()
+        .any(|lane| lane["name"] == name.as_str())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("there is a lane named {name} already; choose another with --name"),
+        ));
+    }
+    let root = plain(&report.project_root)?;
+    let files = report
+        .files
+        .iter()
+        .map(|file| Ok(root.join(plain(file)?)))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+
+    let store =
+        FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
+    let base = parse_object_id_hex(&report.snapshot).map_err(io::Error::other)?;
+    let mut options = SnapshotOptions::new(manifest["repoId"].as_str().unwrap_or("unknown"));
+    options.created_at = repo::now_rfc3339();
+    options.message = Some(args.message.clone());
+    options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base)];
+    let result = record_copied_files(
+        &store,
+        ".",
+        &base,
+        &files,
+        &directory,
+        &[REPORT_FILE],
+        &repo::registry_dir(repo::SECRETS_DIR),
+        options,
+    )
+    .map_err(io::Error::other)?
+    .id;
+    let change = create_change(
+        &store,
+        base,
+        result,
+        ChangeOptions::new(Principal::system(), args.message.clone()),
+    )
+    .map_err(io::Error::other)?;
+    if change.diff.is_empty() {
+        return Err(io::Error::other(format!(
+            "{shown} has no changes to record"
+        )));
+    }
+    let change_id = change.id.to_hex();
+    repo::append_changes_index(&repo::ChangesIndexEntry {
+        snapshot: result.to_hex(),
+        change: change_id.clone(),
+    })?;
+    let lane = stack::create_lane(&store, &name, base, result, None)?;
+    let (diff, total) = repo::diff_json(&change.diff);
+    Ok(CommandOutput {
+        json: json!({
+            "command": "slice record",
+            "mocked": false,
+            "status": "created",
+            "lane": lane,
+            "change": {
+                "kind": "Change",
+                "id": change_id,
+                "message": args.message,
+                "baseSnapshot": { "kind": "Snapshot", "id": base.to_hex() },
+                "resultingSnapshot": { "kind": "Snapshot", "id": result.to_hex() },
+                "changedPaths": total,
+                "diff": diff,
+            },
+        }),
+        human: format!(
+            "Recorded {total} path(s) on the new lane {name}; `sorrel merge {name} --dry-run` shows what they change here"
+        ),
     })
 }
 

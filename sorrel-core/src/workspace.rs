@@ -220,13 +220,24 @@ pub fn validate_copied_paths_secrets(
     paths: &BTreeSet<PathBuf>,
     secret_registry: &Path,
 ) -> SnapshotResult<()> {
+    copied_paths_selection(store, root, snapshot, paths, secret_registry).map(drop)
+}
+
+fn copied_paths_selection(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    paths: &BTreeSet<PathBuf>,
+    secret_registry: &Path,
+) -> SnapshotResult<WorkspaceSelection> {
     let mut selection =
         WorkspaceSelection::load_with_registry(store, root.as_ref(), None, Some(secret_registry))?;
     for name in PROVIDER_CONFIGS {
         selection.add_recorded_provider_config(store, snapshot, name)?;
     }
     selection.tracked.clone_from(paths);
-    selection.validate_tracked_paths()
+    selection.validate_tracked_paths()?;
+    Ok(selection)
 }
 
 /// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
@@ -363,6 +374,64 @@ pub fn record_selected_paths(
     let tree = overlay_selected_tree(observed, entries(base)?, selected, selectors)?;
     copy_tree(observed, store, &tree.id)?;
     write_snapshot(store, tree.id, options)
+}
+
+/// Records what a directory with a copy of only the `files` of `base` holds now,
+/// over `base`. The configuration of the workspace at `root` says what is ignored
+/// or protected, since the copy need not have it. `excluded` are names at the top
+/// of the directory that do not belong to the copy.
+#[allow(clippy::too_many_arguments)]
+pub fn record_copied_files(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    base: &ObjectId,
+    files: &BTreeSet<PathBuf>,
+    directory: &Path,
+    excluded: &[&str],
+    secret_registry: &Path,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    let mut recorded = BTreeSet::new();
+    let mut recorded_directories = BTreeSet::new();
+    let tree = read_snapshot(store, base)?.root_tree.id;
+    collect_tracked(store, &tree, &mut recorded, &mut recorded_directories)?;
+    if let Some(path) = files.difference(&recorded).next() {
+        return Err(SnapshotError::InvalidPath { path: path.clone() });
+    }
+    let mut selection = copied_paths_selection(store, root, base, files, secret_registry)?;
+    let excluded = [".sorrel", ".git"]
+        .iter()
+        .chain(excluded)
+        .map(std::ffi::OsString::from)
+        .collect();
+    let tree = write_tree_from_dir(
+        store,
+        directory,
+        Path::new(""),
+        &excluded,
+        None,
+        None,
+        Some(&mut selection),
+    )?;
+    refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
+    let mut found = BTreeSet::new();
+    collect_tracked(store, &tree.id, &mut found, &mut BTreeSet::new())?;
+    for path in found.difference(files) {
+        // Whoever made it could not know what it replaces.
+        let replaces = recorded_directories.contains(path)
+            || path
+                .ancestors()
+                .any(|path| recorded.contains(path) && !files.contains(path));
+        if replaces {
+            return Err(config_error(
+                path,
+                "is new in the copy, but the snapshot it was made from has something else there; give it another name",
+            ));
+        }
+    }
+    let current = write_snapshot(store, tree.id, options.clone())?.id;
+    let selectors = files.union(&found).cloned().collect();
+    record_selected_paths(store, store, base, &current, &selectors, options)
 }
 
 fn select_entries(

@@ -27,8 +27,8 @@ use sorrel_core::{
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
 use sorrel_cli::{
-    cli_policy, hub, linediff, preview::StatusPreview, repo, restore, stack, sync, workspace,
-    CommandOutput,
+    cli_policy, hub, linediff, preview::StatusPreview, repo, repo::diff_json, restore, stack, sync,
+    workspace, CommandOutput,
 };
 
 use sorrel_cli::run_log::{self, RunCommand};
@@ -494,6 +494,8 @@ enum SliceCommand {
     Create(SliceCreateArgs),
     /// Copy the recorded files of a `sorrel-slices` manifest to a new directory.
     Materialize(sorrel_cli::slice_files::SliceMaterializeArgs),
+    /// Record what was changed in such a directory as a new lane.
+    Record(sorrel_cli::slice_files::SliceRecordArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1038,6 +1040,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         Commands::Slice { command } => match command {
             SliceCommand::Create(args) => slice_create_output(args),
             SliceCommand::Materialize(args) => sorrel_cli::slice_files::materialize(&args),
+            SliceCommand::Record(args) => sorrel_cli::slice_files::record(&args),
         },
         Commands::Workflow { command } => match command {
             WorkflowCommand::Validate(args) => Ok(workflow_cmd::workflow_validate_output(args)),
@@ -2212,47 +2215,10 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
     let base_id =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    // A new lane branches from the current HEAD snapshot (base == head == HEAD).
-    let mut options = LaneOptions::new(
-        args.name.clone(),
-        base_id,
-        base_id,
-        Principal::system(),
-        Visibility::Private,
-    );
-    options.created_at = repo::now_rfc3339();
-    let lane = to_io(create_lane(&store, options))?;
-    let lane_id = lane.id.to_hex();
-    let head_snapshot = base_id.to_hex();
-
-    // The id is made of name, contents and time in seconds.
-    if repo::lane_exists(&lane_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "lane {} was created here a moment ago ({lane_id})",
-                args.name
-            ),
-        ));
-    }
-
-    // Persist a lane registry entry: name -> lane object id + per-lane HEAD.
-    let mut entry = json!({
-        "kind": "Lane",
-        "id": lane_id,
-        "name": lane.name,
-        "baseSnapshot": { "kind": "Snapshot", "id": head_snapshot },
-        "headSnapshot": { "kind": "Snapshot", "id": head_snapshot },
-        "createdAt": lane.created_at,
-    });
     // Also on `lane_main`, for the lane at the bottom of a stack.
-    if args.stacked {
-        entry["parent"] = json!(head.lane);
-    }
-    repo::write_registry_entry(repo::LANES_DIR, &lane_id, &entry)?;
-    // Seed the new lane's independent head pointer at the current HEAD snapshot.
-    repo::ensure_heads_migrated()?;
-    repo::write_lane_head_action(&lane_id, &head_snapshot, "lane create")?;
+    let parent = args.stacked.then_some(head.lane.as_str());
+    let entry = stack::create_lane(&store, &args.name, base_id, base_id, parent)?;
+    let lane_id = entry["id"].as_str().unwrap_or_default();
 
     Ok(CommandOutput {
         json: json!({
@@ -2661,7 +2627,7 @@ fn submit_lane(
             let target_id = target_hex.parse::<ObjectId>().map_err(|error| {
                 io::Error::other(format!("invalid target lane snapshot id: {error}"))
             })?;
-            if target_id != *snapshot_id {
+            if !to_io(is_descendant(&store, target_id, *snapshot_id))? {
                 // A diverged target is not reachable from the pushed source snapshot.
                 uploaded += sync::upload_snapshot_closure(&store, &remote, &target_id)?;
             }
@@ -5027,26 +4993,6 @@ fn preview_worktree(
         Some(&repo::registry_dir(repo::SECRETS_DIR)),
     ))?;
     Ok((snapshot.id, unrecordable))
-}
-
-/// Renders a `SnapshotDiff` into grouped added/modified/deleted path lists.
-fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
-    let mut added = Vec::new();
-    let mut modified = Vec::new();
-    let mut deleted = Vec::new();
-    for change in &diff.changes {
-        let path = change.path.to_string_lossy().into_owned();
-        match change.kind {
-            PathChangeKind::Added => added.push(path),
-            PathChangeKind::Modified => modified.push(path),
-            PathChangeKind::Deleted => deleted.push(path),
-        }
-    }
-    let total = added.len() + modified.len() + deleted.len();
-    (
-        json!({ "added": added, "modified": modified, "deleted": deleted }),
-        total,
-    )
 }
 
 fn display_paths(paths: &[String]) -> String {

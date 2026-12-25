@@ -52,8 +52,9 @@ separate from receipt-backed integration.
 The MCP adapter (`sorrel mcp`) covers local work, stacked lanes, submission, run
 results and the state of proposals and checks.
 
-Let the Hub integrate the reviews of stacked lanes in order. Bring changes made in
-a materialized slice back. Add authorized streaming of run logs to the Hub.
+Let the Hub integrate the reviews of stacked lanes in order, once the integration
+contracts of section 3 hold under pilot use. Add authorized streaming of run logs
+to the Hub.
 
 ## 5. Expand into a dependable team product
 

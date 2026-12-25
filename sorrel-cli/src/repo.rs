@@ -2483,6 +2483,27 @@ pub fn lane_display_name(lane_id: &str) -> String {
         .unwrap_or_else(|| lane_id.to_owned())
 }
 
+/// Renders a `SnapshotDiff` into grouped added/modified/deleted path lists.
+#[must_use]
+pub fn diff_json(diff: &sorrel_core::SnapshotDiff) -> (Value, usize) {
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut deleted = Vec::new();
+    for change in &diff.changes {
+        let path = change.path.to_string_lossy().into_owned();
+        match change.kind {
+            sorrel_core::PathChangeKind::Added => added.push(path),
+            sorrel_core::PathChangeKind::Modified => modified.push(path),
+            sorrel_core::PathChangeKind::Deleted => deleted.push(path),
+        }
+    }
+    let total = added.len() + modified.len() + deleted.len();
+    (
+        json!({ "added": added, "modified": modified, "deleted": deleted }),
+        total,
+    )
+}
+
 /// Whether the lane was made to build on another one. `lane_main` never does.
 pub fn is_stacked(lane_id: &str) -> io::Result<bool> {
     if lane_id == DEFAULT_LANE_ID {

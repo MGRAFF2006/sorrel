@@ -239,18 +239,36 @@ fn a_lane_is_not_replaced_by_one_that_builds_on_it() {
     let root = dir.path();
     ok(root, &["init"]);
     record(root, "main.txt", "main\n");
-    let create = ["lane", "create", "--stacked", "--name", "one"];
     let mut refused = false;
-    for _ in 0..5 {
+    // Both have to happen in the same second.
+    for name in ["one", "two", "three", "four", "five"] {
+        let create = ["lane", "create", "--stacked", "--name", name];
         let lane = ok(root, &create)["object"]["id"].clone();
         ok(root, &["lane", "switch", lane.as_str().unwrap()]);
         let again = sorrel(root, &create);
         refused |= String::from_utf8_lossy(&again.stderr).contains("a moment ago");
-        assert_eq!(status(root)[0], json!(["one", "lane_main", false]));
+        assert_eq!(status(root)[0], json!([name, "lane_main", false]));
         if refused {
             break;
         }
         ok(root, &["lane", "switch", "lane_main"]);
     }
     assert!(refused);
+}
+
+#[test]
+fn a_parent_that_is_no_id_counts_as_lost() {
+    let dir = stack();
+    let root = dir.path();
+    let head: Value =
+        serde_json::from_slice(&fs::read(root.join(".sorrel/HEAD")).unwrap()).unwrap();
+    let path = root.join(format!(
+        ".sorrel/lanes/{}.json",
+        head["lane"].as_str().unwrap()
+    ));
+    let mut lane: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    lane["parent"] = json!(42);
+    fs::write(&path, lane.to_string()).unwrap();
+    let error = fail(root, &["lane", "submit"]);
+    assert!(error.contains("builds on lane `42`"), "{error}");
 }
