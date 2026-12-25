@@ -145,8 +145,8 @@ After checks pass on `main`:
 5. Open the pull request of the release candidate. It builds every desktop
    installer. If `dist-workspace.toml`, a target or a build workflow changed since
    the last release, also build the CLI archives before tagging: add
-   `pr-run-mode = "upload"` to `dist-workspace.toml` in a commit of the pull request,
-   wait for the **Release** workflow, and revert that commit. Then merge.
+   `pr-run-mode = "upload"` and `allow-dirty = ["ci"]` to `dist-workspace.toml` in a
+   commit of the pull request, wait for the **Release** workflow, and revert that commit. Then merge.
 6. Create an annotated tag and push it:
 
    ```sh
