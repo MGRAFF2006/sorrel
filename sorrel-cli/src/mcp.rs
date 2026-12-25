@@ -163,6 +163,14 @@ const TOOLS: &[Tool] = &[
         arguments: &[],
     },
     Tool {
+        name: "lane_conflicts",
+        command: &["lane", "conflicts"],
+        effect: Effect::Reads,
+        description: "Lanes with open work that will conflict with each other or with lane_main, \
+                      and in which files. Look here before working on what another lane changes too.",
+        arguments: &[],
+    },
+    Tool {
         name: "lane_create",
         command: &["lane", "create"],
         effect: Effect::Changes,

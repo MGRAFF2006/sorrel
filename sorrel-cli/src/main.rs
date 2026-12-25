@@ -428,6 +428,9 @@ enum LaneCommand {
     Create(LaneCreateArgs),
     /// List registered lanes and their head snapshots.
     List,
+    /// Show which lanes with open work will conflict, and in which files. Compares what
+    /// is recorded and changes nothing.
+    Conflicts,
     /// Switch the active lane and restore its head snapshot.
     Switch(LaneSwitchArgs),
     /// Submit the active lane tip for review without changing remote refs.
@@ -850,7 +853,7 @@ fn only_shows(command: &Commands) -> bool {
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
         Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
         Commands::Change { command } => matches!(command, ChangeCommand::List),
-        Commands::Lane { command } => matches!(command, LaneCommand::List),
+        Commands::Lane { command } => matches!(command, LaneCommand::List | LaneCommand::Conflicts),
         Commands::Stack { command } => {
             matches!(
                 command,
@@ -1025,6 +1028,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         Commands::Lane { command } => match command {
             LaneCommand::Create(args) => lane_create_output(args),
             LaneCommand::List => lane_list_output(),
+            LaneCommand::Conflicts => sorrel_cli::lane_conflicts::output(),
             LaneCommand::Switch(args) => lane_switch_output(args),
             LaneCommand::Submit(args) => lane_submit_output(args),
         },

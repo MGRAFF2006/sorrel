@@ -2,7 +2,7 @@
 //! parent. Everything else follows from the heads of the lanes, so that a stack
 //! cannot disagree with them.
 
-use crate::{hub, repo, CommandOutput};
+use crate::{hub, lane_conflicts::Tip, repo, CommandOutput};
 use serde_json::{json, Value};
 use sorrel_core::{
     merge_base, parse_object_id_hex, FileObjectStore, LaneOptions, ObjectId, Principal, Visibility,
@@ -63,6 +63,14 @@ pub fn create_lane(
     Ok(entry)
 }
 
+fn tip((id, lane): (&String, &Lane)) -> Tip {
+    Tip {
+        id: id.clone(),
+        name: lane.name.clone(),
+        head: lane.head,
+    }
+}
+
 impl Lanes {
     pub fn load() -> io::Result<Self> {
         let store =
@@ -98,6 +106,25 @@ impl Lanes {
 
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
         self.lanes.get(id).map_or(id, |lane| &lane.name)
+    }
+
+    /// Lanes with recorded work that `lane_main` does not have, oldest first.
+    pub fn open(&self) -> io::Result<Vec<Tip>> {
+        let has_main = self.lanes.contains_key(repo::DEFAULT_LANE_ID);
+        let mut open: Vec<(&String, &Lane)> = Vec::new();
+        for (id, lane) in &self.lanes {
+            if id != repo::DEFAULT_LANE_ID
+                && !(has_main && self.is_in(id, repo::DEFAULT_LANE_ID)?)
+            {
+                open.push((id, lane));
+            }
+        }
+        open.sort_by_key(|(id, lane)| (&lane.created_at, *id));
+        Ok(open.into_iter().map(tip).collect())
+    }
+
+    pub fn main(&self) -> Option<Tip> {
+        self.lanes.get_key_value(repo::DEFAULT_LANE_ID).map(tip)
     }
 
     fn get(&self, id: &str) -> io::Result<&Lane> {

@@ -15,6 +15,7 @@ pub mod doctor;
 pub mod env_cmd;
 pub mod handoff;
 pub mod hub;
+pub mod lane_conflicts;
 pub mod linediff;
 pub mod mcp;
 pub mod preview;
