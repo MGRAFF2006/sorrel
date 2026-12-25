@@ -51,7 +51,7 @@ impl Doctor {
     fn directory(&mut self, local: &Path, of: &str) {
         match repo::load_head_at(local) {
             Ok(Some(head)) => self.head(&head, format!("HEAD{of}")),
-            Ok(None) => {}
+            Ok(None) => self.metadata_problem(&format!("HEAD{of}"), "is missing"),
             Err(error) => self.metadata_problem(&format!("HEAD{of}"), error),
         }
         match repo::load_operations_at(local) {
@@ -83,16 +83,21 @@ impl Doctor {
         if fs::symlink_metadata(&merge).is_ok() {
             match read_json(&merge) {
                 Ok(state) => {
+                    let what = format!("pending merge{of}");
                     for field in [
                         "mergeResult",
                         "baseSnapshot",
                         "oursSnapshot",
                         "theirsSnapshot",
-                        "workingSnapshot",
                     ] {
-                        if let Some(id) = state[field].as_str().filter(|id| !id.is_empty()) {
-                            self.root(id, format!("pending merge{of}"));
+                        match state[field].as_str() {
+                            Some(id) => self.root(id, what.clone()),
+                            None => self.metadata_problem(&what, format!("has no {field}")),
                         }
+                    }
+                    // Older versions did not record it.
+                    if let Some(id) = state["workingSnapshot"].as_str() {
+                        self.root(id, what);
                     }
                 }
                 Err(error) => self.metadata_problem(&format!("pending merge{of}"), error),
@@ -102,6 +107,10 @@ impl Doctor {
 
     /// Metadata that all directories share.
     fn common(&mut self, common: &Path) {
+        // Other commands would create it again, with the active lane only.
+        if !common.join(repo::HEADS_DIR).is_dir() {
+            self.metadata_problem("lane heads", "`.sorrel/heads` is missing");
+        }
         match repo::list_registry_entries(repo::LANES_DIR) {
             Ok(lanes) => {
                 for lane in lanes {
@@ -113,7 +122,7 @@ impl Doctor {
                     if repo::valid_digest(id) {
                         self.root(id, what.clone());
                     }
-                    match repo::load_lane_head(id) {
+                    match repo::read_lane_head(id) {
                         Ok(Some(snapshot)) => self.root(&snapshot, what),
                         Ok(None) => self.metadata_problem(&what, "has no head"),
                         Err(error) => self.metadata_problem(&what, error),
@@ -349,6 +358,7 @@ pub fn check() -> io::Result<CommandOutput> {
     }
     let common = workspace::common_dir();
     let mut doctor = Doctor::default();
+    let mut linked = Vec::new();
     match workspace::current() {
         None => doctor.directory(&repo::sorrel_dir(), ""),
         Some(layout) => {
@@ -357,6 +367,9 @@ pub fn check() -> io::Result<CommandOutput> {
                 let of = format!(" of workspace {id}");
                 if local.is_dir() {
                     doctor.directory(&local, &of);
+                    if local != common {
+                        linked.push(local);
+                    }
                 } else {
                     let root = repo::display_path(&binding.root);
                     doctor.metadata_problem(
@@ -388,7 +401,12 @@ pub fn check() -> io::Result<CommandOutput> {
             unreferenced.add(*bytes);
         }
     }
-    let all = size_of(&common)?;
+    let mut all = size_of(&common)?;
+    for directory in linked {
+        let own = size_of(&directory)?;
+        all.count += own.count;
+        all.bytes += own.bytes;
+    }
     let other = Usage {
         count: all.count.saturating_sub(objects.count),
         bytes: all.bytes.saturating_sub(objects.bytes),

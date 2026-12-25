@@ -28,6 +28,8 @@ enum Kind {
     Text,
     /// `--flag=text` for each item
     Texts,
+    /// The same, but without any item the command would take everything.
+    Selection,
     /// `--flag=number`
     Number,
     /// `--flag` if true
@@ -72,6 +74,8 @@ enum Effect {
     Reads,
     /// Local history or files. All of it can be undone or repeated.
     Changes,
+    /// Local files, including edits that are not recorded.
+    Discards,
     /// Runs commands of the project, or talks to the Hub.
     Outside,
 }
@@ -137,10 +141,10 @@ const TOOLS: &[Tool] = &[
             argument(
                 "paths",
                 "--path",
-                Kind::Texts,
+                Kind::Selection,
                 "Files or directories to record, relative to the workspace.",
             ),
-            argument("hunks", "--hunk", Kind::Texts, "Hunk ids from diff."),
+            argument("hunks", "--hunk", Kind::Selection, "Hunk ids from diff."),
         ],
     },
     Tool {
@@ -187,8 +191,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "merge_abort",
         command: &["merge", "--abort"],
-        effect: Effect::Changes,
-        description: "Give up a merge with conflicts and put the files back.",
+        effect: Effect::Discards,
+        description: "Give up a merge with conflicts and put the files back. Resolutions made \
+                      so far are lost.",
         arguments: &[],
     },
     Tool {
@@ -238,6 +243,12 @@ const TOOLS: &[Tool] = &[
                 "--question",
                 Kind::Texts,
                 "What is still open.",
+            ),
+            argument(
+                "since",
+                "--since",
+                Kind::Text,
+                "Snapshot where the work began, if not where the lane did.",
             ),
         ],
     },
@@ -320,6 +331,9 @@ impl Tool {
             let mut schema = match argument.kind {
                 Kind::Text | Kind::Operand => json!({"type": "string"}),
                 Kind::Texts => json!({"type": "array", "items": {"type": "string"}}),
+                Kind::Selection => {
+                    json!({"type": "array", "items": {"type": "string"}, "minItems": 1})
+                }
                 Kind::Number => json!({"type": "integer", "minimum": 1}),
                 Kind::Switch => json!({"type": "boolean"}),
             };
@@ -339,7 +353,7 @@ impl Tool {
             },
             "annotations": {
                 "readOnlyHint": self.effect == Effect::Reads,
-                "destructiveHint": self.effect == Effect::Outside,
+                "destructiveHint": matches!(self.effect, Effect::Discards | Effect::Outside),
                 "openWorldHint": self.effect == Effect::Outside,
             },
         })
@@ -354,6 +368,7 @@ impl Tool {
         let mut line: Vec<String> = self.command.iter().map(|&part| part.to_owned()).collect();
         line.push("--json".to_owned());
         let mut operands = Vec::new();
+        let (mut selects, mut selected) = (false, false);
         for argument in self.arguments {
             let (name, flag) = (argument.name, argument.flag);
             let value = match given.get(name) {
@@ -371,8 +386,12 @@ impl Tool {
                     let text = value.as_str().ok_or_else(|| wrong("a string"))?;
                     operands.push(text.to_owned());
                 }
-                Kind::Texts => {
+                Kind::Texts | Kind::Selection => {
                     let items = value.as_array().ok_or_else(|| wrong("a list of strings"))?;
+                    if matches!(argument.kind, Kind::Selection) {
+                        selects = true;
+                        selected |= !items.is_empty();
+                    }
                     for item in items {
                         let text = item.as_str().ok_or_else(|| wrong("a list of strings"))?;
                         line.push(format!("{flag}={text}"));
@@ -389,6 +408,11 @@ impl Tool {
                     }
                 }
             }
+        }
+        if selects && !selected {
+            return Err(
+                "nothing is selected; to record everything, leave the lists out".to_owned(),
+            );
         }
         if !operands.is_empty() {
             line.push("--".to_owned());
@@ -492,7 +516,15 @@ pub fn serve(read_only: bool) -> io::Result<()> {
                         server.answer(id, Err(refused))?;
                         continue;
                     };
-                    let given = params["arguments"].as_object().cloned().unwrap_or_default();
+                    let given = match &params["arguments"] {
+                        Value::Null => Map::new(),
+                        Value::Object(given) => given.clone(),
+                        _ => {
+                            let refused = refusal(-32602, "`arguments` must be an object");
+                            server.answer(id, Err(refused))?;
+                            continue;
+                        }
+                    };
                     let (server, id) = (&server, id.clone());
                     lock(&server.waiting).push(id.clone());
                     // Others can be asked for while a long workflow runs.
@@ -681,6 +713,11 @@ mod tests {
             ("status", json!({"force": true}), "no argument"),
             ("log", json!({"limit": -1}), "positive"),
             ("undo", json!({"dryRun": "yes"}), "true or false"),
+            (
+                "change_create",
+                json!({"message": "x", "paths": [], "hunks": []}),
+                "nothing is selected",
+            ),
         ] {
             assert!(line(tool, given).unwrap_err().contains(reason));
         }

@@ -2103,6 +2103,11 @@ pub fn create_checkpoint(name: &str, head: &Head) -> io::Result<Checkpoint> {
 /// missing on an already-initialized workspace.
 pub fn load_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     ensure_heads_migrated()?;
+    read_lane_head(lane_id)
+}
+
+/// Like [`load_lane_head`], but never creates missing lane heads.
+pub(crate) fn read_lane_head(lane_id: &str) -> io::Result<Option<String>> {
     let path = lane_head_path(lane_id)?;
     if crate::workspace::current().is_some() {
         let relative = Path::new(HEADS_DIR).join(lane_id);

@@ -115,6 +115,7 @@ fn create(args: HandoffCreateArgs) -> io::Result<CommandOutput> {
     }
     let store = open_store()?;
     let head_id = parse(&head.snapshot)?;
+    let since = args.since.is_some();
     let base = match args.since {
         Some(since) => since,
         None => lane_base(&head.lane)?.ok_or_else(|| {
@@ -122,7 +123,15 @@ fn create(args: HandoffCreateArgs) -> io::Result<CommandOutput> {
         })?,
     };
     let base_id = parse(&base)?;
-    let changes = changes_since(&store, base_id, head_id)?;
+    let (changes, found) = changes_since(&store, base_id, head_id)?;
+    // Imported history does not begin at the empty snapshot of the lane, but all
+    // of it is work on the lane.
+    if since && !found {
+        return Err(io::Error::other(format!(
+            "the lane does not descend from {}",
+            short(&base)
+        )));
+    }
     let paths = snapshot_diff(&store, &base_id, &head_id)
         .map_err(io::Error::other)?
         .changes
@@ -269,9 +278,9 @@ impl Handoff {
         };
         let runs: Vec<_> = self.verification.iter().map(run).collect();
         section(
-            "Verified",
+            "Workflow runs on these files",
             if runs.is_empty() {
-                vec!["nothing; no workflow run tested exactly these files".to_owned()]
+                vec!["none".to_owned()]
             } else {
                 runs
             },
@@ -312,11 +321,13 @@ fn lane_base(lane: &str) -> io::Result<Option<String>> {
     Ok(record.and_then(|record| record["baseSnapshot"]["id"].as_str().map(str::to_owned)))
 }
 
+/// The changes from `head` back to `base`, or to the beginning if `base` is not
+/// among them, and which of both.
 fn changes_since(
     store: &FileObjectStore,
     base: ObjectId,
     head: ObjectId,
-) -> io::Result<Vec<Change>> {
+) -> io::Result<(Vec<Change>, bool)> {
     let mut changes = Vec::new();
     let mut seen = BTreeSet::new();
     let mut next = Some(head);
@@ -331,13 +342,7 @@ fn changes_since(
             message: snapshot.message,
         });
     }
-    if next != Some(base) {
-        return Err(io::Error::other(format!(
-            "the lane does not descend from {}",
-            short(&base.to_hex())
-        )));
-    }
-    Ok(changes)
+    Ok((changes, next == Some(base)))
 }
 
 fn verification() -> io::Result<Vec<Verification>> {

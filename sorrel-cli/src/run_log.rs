@@ -61,21 +61,32 @@ pub struct Tested {
     /// The snapshot that records exactly these files, if it was HEAD and they
     /// were the same at the end.
     pub snapshot: Option<String>,
-    /// Whether the job or someone else changed files that a snapshot includes.
-    /// The result then belongs to no single state.
+    /// Whether files that a snapshot includes were different at the end. The
+    /// result then belongs to no single state. Files that were changed and put
+    /// back in between are not noticed.
     pub changed_during_run: bool,
+    /// Whether a snapshot could include everything the job could see, except
+    /// ignored files.
+    pub complete: bool,
 }
 
 impl Tested {
     #[must_use]
     pub fn new(before: &Contents, after: &Contents) -> Self {
         let changed_during_run = before.tree != after.tree;
-        let snapshot = before.snapshot.filter(|_| !changed_during_run);
+        let complete = before.complete && after.complete;
+        let snapshot = before.snapshot.filter(|_| complete && !changed_during_run);
         Self {
             tree: before.tree.to_hex(),
             snapshot: snapshot.map(|id| id.to_hex()),
             changed_during_run,
+            complete,
         }
+    }
+
+    /// Whether the run was about the files of `tree` and nothing else.
+    fn is_of(&self, tree: &str) -> bool {
+        self.complete && !self.changed_during_run && self.tree == tree
     }
 }
 
@@ -228,8 +239,8 @@ pub fn testing_head() -> io::Result<Vec<RunManifest>> {
         let Ok(run) = serde_json::from_slice::<RunManifest>(&bytes) else {
             continue;
         };
-        let matches = |tested: &Tested| !tested.changed_during_run && tested.tree == tree;
-        if run.finished_at.is_some() && run.tested.as_ref().is_some_and(matches) {
+        let tested = run.tested.as_ref();
+        if run.finished_at.is_some() && tested.is_some_and(|tested| tested.is_of(&tree)) {
             runs.push(run);
         }
     }
@@ -252,10 +263,8 @@ fn list_output() -> io::Result<CommandOutput> {
             }
             let text = fs::read_to_string(manifest_path)?;
             if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
-                if value["tested"].is_object() {
-                    let tested = &value["tested"];
-                    let is_head = tested["changedDuringRun"] == false
-                        && tested["tree"].as_str() == head_tree.as_deref();
+                if let Ok(tested) = Tested::deserialize(&value["tested"]) {
+                    let is_head = head_tree.as_deref().is_some_and(|tree| tested.is_of(tree));
                     value["testedHead"] = is_head.into();
                 }
                 runs.push(value);

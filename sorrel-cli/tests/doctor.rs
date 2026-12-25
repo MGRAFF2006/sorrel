@@ -153,3 +153,43 @@ fn all_directories_of_a_repository_are_checked() {
         .to_string()
         .contains("checkpoints of workspace"));
 }
+
+#[test]
+fn missing_references_are_reported_and_not_made_up() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    record(root, "a.txt", "one\n");
+    let meta = root.join(".sorrel");
+    let problem = |part: &str| {
+        let (success, report) = sorrel(root, &["doctor"]);
+        assert!(!success, "{part}: {report}");
+        assert!(report["problems"].to_string().contains(part), "{report}");
+    };
+
+    fs::rename(meta.join("heads"), root.join("saved")).unwrap();
+    problem("heads");
+    assert!(!meta.join("heads").exists());
+    fs::rename(root.join("saved"), meta.join("heads")).unwrap();
+
+    let head = fs::read(meta.join("HEAD")).unwrap();
+    fs::remove_file(meta.join("HEAD")).unwrap();
+    problem("HEAD: is missing");
+    fs::write(meta.join("HEAD"), head).unwrap();
+
+    fs::write(meta.join("MERGE_STATE"), "{}").unwrap();
+    problem("pending merge: has no mergeResult");
+    fs::remove_file(meta.join("MERGE_STATE")).unwrap();
+    ok(root, &["doctor"]);
+
+    // Recovering would change files, so it is left to other commands.
+    fs::write(meta.join("RESTORE_STATE"), "{}").unwrap();
+    let output = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("interrupted"));
+    assert!(meta.join("RESTORE_STATE").exists());
+}

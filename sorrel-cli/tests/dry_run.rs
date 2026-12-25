@@ -142,3 +142,18 @@ fn a_preview_refuses_what_the_command_would_refuse() {
     assert!(fail(root, &["undo", "--dry-run"]).contains("uncommitted"));
     assert!(fail(root, &["merge", "--abort", "--dry-run"]).contains("cannot be used"));
 }
+
+#[test]
+fn a_preview_refuses_when_the_result_could_not_be_published() {
+    let dir = lanes();
+    let root = dir.path();
+    let log = root.join(".sorrel/operations");
+    let last = fs::read_dir(log)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    fs::write(last.max().unwrap(), "{}").unwrap();
+    for lane in ["ahead", "clean"] {
+        let error = fail(root, &["merge", lane]);
+        assert_eq!(fail(root, &["merge", lane, "--dry-run"]), error);
+    }
+}

@@ -217,7 +217,8 @@ any other copy of the repository can be put back in `.sorrel/objects/`.
 
 It also shows how much space objects and other metadata take, and how much of it
 nothing recorded needs, such as contents only `diff` has looked at. It repairs
-and deletes nothing. JSON has `status` (`ok` or `problems`), `problems` with
+and deletes nothing. If a command was interrupted, run `sorrel status` first,
+which finishes or undoes it. JSON has `status` (`ok` or `problems`), `problems` with
 `kind`, `object`, `neededBy` and `message`, and `storage` with `count` and
 `bytes` for `objects`, `unreferencedObjects` and `otherMetadata`.
 
@@ -321,8 +322,8 @@ sorrel handoff show handoff_3f9a1c0b77de4a21
 
 A handoff is for whoever continues the active lane. To your text it adds what is
 recorded: the snapshots where the lane began (or `--since <snapshot>`) and ended,
-its changes and paths, and for each workflow job the latest run that tested
-exactly these files. It refuses while there are unrecorded changes, because
+its changes and paths, and for each workflow job the latest run on exactly these
+files, see `tested` below. It refuses while there are unrecorded changes, because
 nobody else would get them. `show` says when the lane has moved on since.
 
 Handoffs are plain records in `.sorrel/handoffs`, which linked directories share.
@@ -353,7 +354,8 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 Each call runs the command itself, so it refuses the same things, reports the same
 JSON and leaves the same operation log. `lane_switch`, `merge`, `undo` and
 `checkpoint_restore` accept `dryRun`. `sorrel mcp --read-only` offers only tools
-that change nothing. There are no tools for secrets, grants, sign-in, Git or
+that show something. As on the command line, `status` and the like still finish or
+undo a command that was interrupted, and keep caches in `.sorrel`. There are no tools for secrets, grants, sign-in, Git or
 `--force`; a workflow that needs a secret still needs its grant.
 
 Calls that use the workspace wait for each other; a running workflow does not
@@ -399,9 +401,13 @@ A run also says which files it tested (`tested` in JSON, kept in `.sorrel/runs`)
 | --- | --- |
 | `snapshot` | The recorded snapshot whose files these were, or null if they were not all recorded |
 | `tree` | The content of all files a snapshot would include; equal content has an equal id |
-| `changedDuringRun` | Files changed before the job ended, so the result belongs to no single state |
+| `changedDuringRun` | Files were different at the end, so the result belongs to no single state |
+| `complete` | False if there was something no snapshot can include, such as a symbolic link |
 
-`sorrel run list` marks runs that tested exactly what HEAD records with `HEAD`
+The files are compared before and after the job. If it changes some of them and
+puts them back, the run still counts for the files it began with.
+
+`sorrel run list` marks runs on exactly the files HEAD records with `HEAD`
 (`testedHead`). That includes runs from just before the files were recorded.
 Ignored files such as dependencies and build output are not compared.
 
@@ -785,8 +791,9 @@ It makes all checks of the real command, fails where that would, and otherwise
 lists the paths that would change. For a merge it also says how it would end. JSON
 has `status: "preview"`, `changedPaths` and `diff` as usual, and for a merge
 `outcome` (`fastForward`, `merged` or `conflicts`) with the paths in `conflicts`.
-Working files, HEAD, lanes and the operation log stay as they are. Like `diff`, a
-preview can leave unreferenced objects in the store.
+Working files, HEAD, lanes and the operation log stay as they are, so it refuses
+while an interrupted command has to be undone, which `sorrel status` does. Like
+`diff`, a preview can leave unreferenced objects in the store.
 
 ### If a command stops while it changes files
 

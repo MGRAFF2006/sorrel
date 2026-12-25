@@ -126,7 +126,9 @@ fn approval_problem(grant: &Value, scope: &SecretGrantScope) -> Option<&'static 
                     verify_secret_grant_approval(scope, &change, &authority).unwrap_or(false)
                 })
             });
-            (!approved).then_some("was approved under another authority context; have it reissued")
+            (!approved).then_some(
+                "has an approval that this authority context does not confirm; have it reissued",
+            )
         }
         _ => Some("has no approval that can be checked"),
     }

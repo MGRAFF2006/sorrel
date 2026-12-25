@@ -14,6 +14,9 @@ pub struct Contents {
     pub tree: ObjectId,
     /// HEAD, if it records exactly this.
     pub snapshot: Option<ObjectId>,
+    /// False if there is something that no snapshot can include, such as a link.
+    /// The tree then does not describe everything.
+    pub complete: bool,
 }
 
 /// Looks at the working files. Needs no lock and changes nothing.
@@ -34,13 +37,15 @@ pub fn contents() -> io::Result<Contents> {
     .map_err(io::Error::other)?;
     preview.close()?;
     let tree = current.root_tree.id;
+    let complete = unrecordable.is_empty();
     let recorded = match &head {
-        Some(head) => unrecordable.is_empty() && tree_of(&store, head)? == tree,
+        Some(head) => complete && tree_of(&store, head)? == tree,
         None => false,
     };
     Ok(Contents {
         tree,
         snapshot: head.filter(|_| recorded),
+        complete,
     })
 }
 

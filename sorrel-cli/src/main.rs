@@ -778,28 +778,33 @@ fn only_shows(command: &Commands) -> bool {
         Commands::Status
         | Commands::Diff(_)
         | Commands::Log(_)
-        | Commands::Doctor
         | Commands::Path { .. }
         | Commands::Operation { .. }
         | Commands::Run { .. } => true,
-        Commands::Undo { dry_run } => *dry_run,
-        Commands::Merge(args) => args.dry_run,
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
-        Commands::Checkpoint { command } => matches!(
-            command,
-            CheckpointCommand::List | CheckpointCommand::Restore { dry_run: true, .. }
-        ),
+        Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
         Commands::Change { command } => matches!(command, ChangeCommand::List),
-        Commands::Lane { command } => match command {
-            LaneCommand::List => true,
-            LaneCommand::Switch(args) => args.dry_run,
-            _ => false,
-        },
+        Commands::Lane { command } => matches!(command, LaneCommand::List),
         Commands::Stack { command } => {
             matches!(command, StackCommand::List | StackCommand::Show(_))
         }
         Commands::Grant { command } => matches!(command, GrantCommand::List),
         Commands::Remote { command } => matches!(command, RemoteCommand::List),
+        _ => false,
+    }
+}
+
+/// Whether a command promises to change nothing, not even to recover.
+fn only_checks(command: &Commands) -> bool {
+    match command {
+        Commands::Doctor | Commands::Undo { dry_run: true } => true,
+        Commands::Merge(args) => args.dry_run,
+        Commands::Checkpoint { command } => {
+            matches!(command, CheckpointCommand::Restore { dry_run: true, .. })
+        }
+        Commands::Lane { command } => {
+            matches!(command, LaneCommand::Switch(args) if args.dry_run)
+        }
         _ => false,
     }
 }
@@ -854,6 +859,11 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } if !repo::is_initialized() => Some(args),
         _ => None,
     };
+    if only_checks(&command) && (restore::is_pending() || repo::metadata_transaction_pending()) {
+        return Err(io::Error::other(
+            "an earlier command was interrupted; run `sorrel status`, which finishes or undoes it, then this command again",
+        ));
+    }
     let preflight_under_lock = root.join("write.lock").exists();
     if let Some(args) = first_git_import {
         if !preflight_under_lock {
@@ -3923,9 +3933,17 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
     };
     let nothing = BTreeMap::new();
     let label = lane_label(selector, lane_id);
+    let publishable = |snapshot: String| {
+        let head = repo::Head {
+            lane: head.lane.clone(),
+            snapshot,
+        };
+        repo::prepare_head_transition(&head, None, "merge", None).map(|_| ())
+    };
 
     // Fast-forward: active lane has not diverged; just advance to theirs.
     if base_id == ours_id && dry_run {
+        publishable(theirs_hex.clone())?;
         let summary = format!("Would fast-forward to {label}");
         return preview(&theirs_id, "fastForward", &[], &nothing, &summary);
     }
@@ -4010,6 +4028,7 @@ fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput>
     };
 
     if dry_run {
+        publishable(result_snapshot.to_hex())?;
         let summary = format!("Would merge {label} without conflicts");
         return preview(&result_snapshot, "merged", &[], &nothing, &summary);
     }

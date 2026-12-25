@@ -96,3 +96,55 @@ fn a_handoff_is_pinned_to_the_recorded_and_tested_work() {
     let other = "0".repeat(64);
     fail(root, &[&since[..], &[&other]].concat(), "does not descend");
 }
+
+/// Imported history begins with its own first commit, not where the lane did.
+#[test]
+fn an_imported_lane_can_be_handed_over() {
+    let source = TempDir::new().unwrap();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(source.path())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(status.unwrap().success());
+    };
+    git(&["init", "-q"]);
+    fs::write(source.path().join("a.txt"), "one\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "first"]);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["git", "import", source.path().to_str().unwrap()]);
+    let made = ok(root, &["handoff", "create", "--task", "x"]);
+    let handoff = &made["handoff"];
+    assert_eq!(handoff["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        handoff["paths"],
+        json!([{"path": "a.txt", "kind": "added"}])
+    );
+}
+
+/// What a snapshot cannot include may have decided the result.
+#[cfg(unix)]
+#[test]
+fn a_run_that_saw_a_link_is_no_evidence() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    fs::write(
+        root.join("sorrel.workflow.yml"),
+        "jobs:\n  test:\n    command: test -L link\n",
+    )
+    .unwrap();
+    ok(root, &["change", "create", "-m", "base"]);
+    std::os::unix::fs::symlink("nowhere", root.join("link")).unwrap();
+    let run = ok(root, &["workflow", "run", "test"]);
+    assert_eq!(run["tested"]["complete"], false);
+    assert_eq!(run["tested"]["snapshot"], Value::Null);
+    fs::remove_file(root.join("link")).unwrap();
+    assert_eq!(ok(root, &["run", "list"])["runs"][0]["testedHead"], false);
+    let made = ok(root, &["handoff", "create", "--task", "x"]);
+    assert_eq!(made["handoff"]["verification"], json!([]));
+}
