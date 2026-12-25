@@ -93,15 +93,15 @@ impl Lanes {
         Ok(!self.is_in(self.target(id)?, id)?)
     }
 
-    /// Refuses a review against a lane that has moved on: it would show the new
-    /// work there as removed.
+    /// Refuses a review of a stacked lane against one that has moved on: it would
+    /// show the new work there as removed.
     pub fn check_submittable(&self, id: &str) -> io::Result<()> {
         let target = self.target(id)?;
-        if target == repo::DEFAULT_LANE_ID || self.is_in(target, id)? {
+        if self.get(id)?.parent.is_none() || self.is_in(target, id)? {
             return Ok(());
         }
         Err(io::Error::other(format!(
-            "lane {} does not have the latest work of {}, on which it builds; run `sorrel stack restack` on it first",
+            "lane {} does not have the latest work of {}, to which it goes; run `sorrel stack restack` on it first",
             self.name(id),
             self.name(target)
         )))
@@ -134,7 +134,8 @@ impl Lanes {
     pub fn to_submit<'a>(&'a self, id: &'a str) -> io::Result<Vec<(&'a str, ObjectId)>> {
         let mut lanes = Vec::new();
         for (id, _) in self.stack(id) {
-            if id != repo::DEFAULT_LANE_ID && !self.is_in(id, self.target(id)?)? {
+            // What is in `lane_main` is so whatever happens to the lane below.
+            if !self.is_in(id, repo::DEFAULT_LANE_ID)? && !self.is_in(id, self.target(id)?)? {
                 lanes.push((id, self.get(id)?.head));
             }
         }
@@ -210,10 +211,13 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
         });
         if remote.is_some() {
             let proposal = latest_open(&proposals, id);
+            let target_head = lanes.get(target)?.head.to_hex();
             object["proposal"] = json!(proposal.map(|proposal| {
                 let outdated = proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
                     || proposal["targetLane"] != target
-                    || needs_restack && target != repo::DEFAULT_LANE_ID;
+                    // `lane_main` moves all the time, as for lanes without a stack.
+                    || lane.parent.is_some()
+                        && proposal["targetSnapshot"] != target_head.as_str();
                 line.push_str(&format!(
                     "  {}{}",
                     proposal["id"].as_str().unwrap_or("?"),

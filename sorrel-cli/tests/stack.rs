@@ -146,3 +146,17 @@ fn lanes_are_only_stacked_on_request_and_never_in_a_circle() {
     ok(root, &["lane", "switch", "two"]);
     assert_eq!(status(root).as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn an_integrated_lane_does_not_hold_up_new_work_below() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "switch", "lane_main"]);
+    ok(root, &["merge", "two"]);
+    ok(root, &["lane", "switch", "one"]);
+    record(root, "one.txt", "2\n");
+    // It gets as far as looking for the Hub.
+    let error = fail(root, &["stack", "submit"]);
+    assert!(!error.contains("restack"), "{error}");
+    assert!(error.contains("remote"), "{error}");
+}

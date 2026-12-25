@@ -374,8 +374,9 @@ sorrel slice materialize ../app-slice.json ../app-context --project-root package
 The new directory holds the files at their paths in the workspace, and
 `sorrel-slice.json` with the snapshot, the files, the imports that were not
 resolved and what the patterns left out. A manifest made for other contents than
-the snapshot has is refused, because these could import other files; `--snapshot`
-takes another snapshot than the last recorded one. The directory is a copy to read:
+the snapshot has is refused, because these could import other files. Manifests of
+older versions do not say for which contents they are; `checkedDigests` is `false`
+then. `--snapshot` takes another snapshot than the last recorded one. The directory is a copy to read:
 it is no workspace, and changes there do not come back.
 
 ## Tools for agents (MCP)

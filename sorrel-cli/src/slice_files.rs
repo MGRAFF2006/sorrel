@@ -129,9 +129,20 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         "unresolvedImports": manifest.unresolved_imports,
     });
     fs::create_dir(&destination)?;
-    let written = restore_snapshot_to_directory(&selected, &slice.id, &destination)
-        .map_err(io::Error::other)
-        .and_then(|_| repo::write_json_atomic(&destination.join(REPORT_FILE), &report));
+    let write = || {
+        restore_snapshot_to_directory(&selected, &slice.id, &destination)
+            .map_err(io::Error::other)?;
+        // Names that differ only in case are one file in some places.
+        if files_in(&destination)? != keep
+            || fs::symlink_metadata(destination.join(REPORT_FILE)).is_ok()
+        {
+            return Err(io::Error::other(
+                "the filesystem of the destination cannot keep the names of all files apart",
+            ));
+        }
+        repo::write_json_atomic(&destination.join(REPORT_FILE), &report)
+    };
+    let written = write();
     if let Err(error) = written {
         // All of it is a copy made just now.
         let _ = fs::remove_dir_all(&destination);
@@ -178,6 +189,24 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
             "slice": report,
         }),
     })
+}
+
+/// The files in a directory, relative to it.
+fn files_in(root: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::new();
+    let mut open = vec![PathBuf::new()];
+    while let Some(directory) = open.pop() {
+        for entry in fs::read_dir(root.join(&directory))? {
+            let entry = entry?;
+            let path = directory.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                open.push(path);
+            } else {
+                files.insert(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// A relative path without `.` that stays where it begins.

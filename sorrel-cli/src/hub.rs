@@ -144,6 +144,14 @@ pub fn lane_submit_with_target_snapshot(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    // Hubs before this version look only at the source.
+    if proposal["targetLane"].as_str() != Some(target_lane) {
+        return Err(io::Error::other(format!(
+            "this Hub answered with proposal {}, which goes to another lane; close it there, or update the Hub, then submit again",
+            proposal["id"].as_str().unwrap_or("?")
+        )));
+    }
+
     Ok(LaneSubmitResult {
         proposal,
         reused,

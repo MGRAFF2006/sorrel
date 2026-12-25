@@ -24,6 +24,7 @@ export function createSliceManifest(options) {
   const queued = [];
   const excluded = new Map();
   const unresolved = new Map();
+  const digests = new Map();
 
   for (const entrypoint of entrypoints) {
     const rel = toProjectPath(projectRoot, path.resolve(projectRoot, entrypoint));
@@ -44,7 +45,10 @@ export function createSliceManifest(options) {
   for (let index = 0; index < queued.length; index += 1) {
     const fromRel = queued[index];
     const fromAbs = path.join(projectRoot, fromRel);
-    const imports = parseImports(fs.readFileSync(fromAbs, "utf8"));
+    // The digest says for which contents these are the imports.
+    const contents = fs.readFileSync(fromAbs);
+    digests.set(fromRel, digest(contents));
+    const imports = parseImports(contents.toString("utf8"));
 
     for (const importRef of imports) {
       if (importRef.kind === "dynamic") {
@@ -95,7 +99,10 @@ export function createSliceManifest(options) {
     includePatterns,
     excludePatterns,
     includedFiles,
-    fileDigests: Object.fromEntries(includedFiles.map((file) => [file, digest(path.join(projectRoot, file))])),
+    fileDigests: Object.fromEntries(includedFiles.map((file) => [
+      file,
+      digests.get(file) ?? digest(fs.readFileSync(path.join(projectRoot, file)))
+    ])),
     excludedFiles: sortObjects([...excluded.values()], ["path", "reason", "pattern"]),
     unresolvedImports: sortObjects([...unresolved.values()], ["from", "specifier", "reason"]),
     detectedPackageMetadata: packageMetadata,
@@ -103,8 +110,8 @@ export function createSliceManifest(options) {
   };
 }
 
-function digest(file) {
-  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+function digest(contents) {
+  return createHash("sha256").update(contents).digest("hex");
 }
 
 export function parseImports(source) {
