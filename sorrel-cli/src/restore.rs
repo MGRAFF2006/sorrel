@@ -114,7 +114,17 @@ fn scratch() -> io::Result<PathBuf> {
 /// Whether an earlier command stopped while it changed the working tree.
 #[must_use]
 pub fn is_pending() -> bool {
-    fs::symlink_metadata(state_path()).is_ok()
+    // If it cannot be told, `recover` says why.
+    is_pending_at(Path::new(".")).unwrap_or(true)
+}
+
+/// Like [`is_pending`], for the workspace rooted at `root`.
+pub fn is_pending_at(root: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(root.join(state_path())) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn clear() -> io::Result<()> {
@@ -139,7 +149,8 @@ fn remove_copies() -> io::Result<()> {
 /// Undoes an unfinished change. Call with the workspace lock held and pending
 /// metadata recovered, before reading HEAD or the working tree.
 pub fn recover() -> io::Result<Option<Undone>> {
-    if !is_pending() {
+    // Only certainty allows removing the copies.
+    if !is_pending_at(Path::new("."))? {
         // Not worth failing a command for.
         let _ = remove_copies();
         return Ok(None);
@@ -165,10 +176,11 @@ pub fn recover() -> io::Result<Option<Undone>> {
     // Starting or aborting a merge is no operation. If there were any since, an
     // older Sorrel may have begun or ended the merge instead.
     let undisturbed = head == state.head && operations.len() == state.operations;
+    let merging = repo::merge_in_progress_at(Path::new(".")).map_err(explain)?;
     let ended = match &state.end {
         End::Operation(id) => operations.iter().any(|(done, _)| done == id),
-        End::MergeStarted => repo::merge_in_progress() && undisturbed,
-        End::MergeEnded => !repo::merge_in_progress() && undisturbed,
+        End::MergeStarted => merging && undisturbed,
+        End::MergeEnded => !merging && undisturbed,
     };
     if ended {
         clear().map_err(explain)?;
@@ -176,8 +188,7 @@ pub fn recover() -> io::Result<Option<Undone>> {
     }
     // An older Sorrel, which does not know the record, went on from there. What
     // the files hold now is recorded, but not what they held before.
-    let merge_ended =
-        matches!(state.end, End::MergeEnded) && !repo::merge_in_progress() && !undisturbed;
+    let merge_ended = matches!(state.end, End::MergeEnded) && !merging && !undisturbed;
     if head != state.head || merge_ended {
         let paths: Vec<_> = state.originals.keys().cloned().collect();
         if let Some(saved) = keep_saved(&state.originals, &paths).map_err(explain)? {

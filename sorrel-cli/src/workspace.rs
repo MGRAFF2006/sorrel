@@ -587,8 +587,7 @@ fn write_bindings(
 fn check_recorded(target: &Layout, store: &sorrel_core::FileObjectStore) -> io::Result<()> {
     let root = &target.binding.root;
     let local = root.join(repo::SORREL_DIR);
-    if repo::merge_in_progress_at(root)? || local.join(crate::restore::RESTORE_STATE_FILE).exists()
-    {
+    if repo::merge_in_progress_at(root)? || crate::restore::is_pending_at(root)? {
         return Err(io::Error::other(format!(
             "an operation is unfinished in {}; run `sorrel status` there",
             repo::display_path(root)
@@ -642,7 +641,7 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
         validate_link(&target)?;
         started = Some((stamp_now(&root.join(repo::SORREL_DIR))?, directory));
         check_recorded(&target, &store)?;
-        if delete_ignored && root.join(".git").exists() {
+        if delete_ignored && root.join(".git").try_exists()? {
             return Err(invalid(
                 "the directory contains a Git repository; remove `.git` yourself or leave out --delete-ignored",
             ));
@@ -950,11 +949,7 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
 
     let registry = layout.common.join(repo::SECRETS_DIR);
     let from = if moved_by_hand { &root } else { old };
-    if from
-        .join(repo::SORREL_DIR)
-        .join(crate::restore::RESTORE_STATE_FILE)
-        .exists()
-    {
+    if crate::restore::is_pending_at(from)? {
         // The files, provider configuration included, are not the final ones.
         return Err(io::Error::other(format!(
             "a command was interrupted while it changed files there; {}run `sorrel status` in {} before you move it",

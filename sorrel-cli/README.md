@@ -706,12 +706,11 @@ extended attributes that a replacement would lose. On macOS and Windows, all
 files are written in place. If the process is killed while it writes one of these,
 the file is incomplete and treated like one that someone changed.
 
-A deleted file or directory that others could use through its group or an access
-list comes back for its owner only, and the message names it. So does a file
-whose directory was meanwhile created again with more access than before. Access
-lists are only noticed on Linux: on macOS and Windows a deleted file comes back
-with the one a new file gets, as it does when you switch to another lane and
-back.
+A file or directory that has to be created or written again comes back for its
+owner only if its group or access list would now be another, or if a directory
+above it lets in more people than before. The message names it. Access lists are
+only noticed on Linux: on macOS and Windows a deleted file comes back with the
+one a new file gets, as it does when you switch to another lane and back.
 
 A path with any other content was changed by someone else since: it is left alone
 and named in the message. If it had unrecorded contents before, these are copied

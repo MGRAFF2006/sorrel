@@ -104,7 +104,7 @@ pub enum Original {
     },
 }
 
-/// Affected paths, relative to the restored directory.
+/// Affected paths, relative to the restored directory, which is the empty path.
 pub type Originals = BTreeMap<PathBuf, Original>;
 
 /// Records what stands at every path that restoring `to` over `from` and then
@@ -125,7 +125,8 @@ pub fn record_originals(
     let old = read_entries(store, from)?;
     let recorded = read_entries(store, recorded)?;
     let new = read_entries(store, to)?;
-    let mut originals = Originals::new();
+    // Whom the root lets in counts for everything in it.
+    let mut originals = Originals::from([(PathBuf::new(), directory(root)?)]);
     for path in old
         .directories
         .iter()
@@ -306,7 +307,7 @@ pub fn undo_restore(
     let mut kept = BTreeSet::new();
 
     for (path, original) in originals {
-        if matches!(original, Original::File { .. }) {
+        if matches!(original, Original::File { .. }) || path.as_os_str().is_empty() {
             continue;
         }
         let target = safe_target_path(root, path)?;
@@ -345,7 +346,7 @@ pub fn undo_restore(
         {
             match look(root, path)? {
                 Found::Directory => {
-                    let target = safe_target_path(root, path)?;
+                    let target = root.join(path);
                     if permission_bits(&target)? & !mode & 0o077 != 0
                         || access(&target)? != *recorded
                     {
@@ -391,29 +392,30 @@ pub fn undo_restore(
             kept.insert(path.clone());
             continue;
         }
-        // A restore keeps who may read and write a file. If that is different
-        // now, someone changed it since, or created another file with the same
-        // content. Neither may open the original to more people.
+        let (now, in_place) = match &found {
+            Found::File(current) => (Some(permission_bits(&target)?), blob_id(current) == id),
+            _ => (None, false),
+        };
+        let linked = has_other_names(&target)?;
+        // Whether the permission bits let in the same people as before.
+        let same_people = !opened.iter().any(|directory| path.starts_with(directory))
+            && if now.is_some() && !linked {
+                access(&target)? == *recorded
+            } else {
+                new_has_access(&target, recorded)?
+            };
         let mut bits = *mode;
-        let mut in_place = false;
-        let mut linked = false;
-        if let Found::File(current) = &found {
-            let now = permission_bits(&target)?;
-            bits &= now | 0o111;
-            in_place = blob_id(current) == id;
+        if let Some(now) = now {
+            // A restore keeps who may read and write a file and decides about
+            // execution. Other differences are someone's wish, or those of
+            // another file with the same content.
+            bits &= now | if same_people { 0o111 } else { 0o100 };
             if in_place && bits == now {
                 continue;
             }
-            linked = has_other_names(&target)?;
         }
-        let same_access = if matches!(found, Found::File(_)) && !linked {
-            in_place || access(&target)? == *recorded
-        } else {
-            in_place = false;
-            new_has_access(&target, recorded)?
-        };
-        let opened = opened.iter().any(|directory| path.starts_with(directory));
-        let private = !same_access || !in_place && opened;
+        // Whoever reads the original content already may go on.
+        let private = !same_people && (linked || !in_place);
         if private {
             bits &= 0o700;
         }
@@ -731,6 +733,30 @@ mod tests {
         assert_eq!(permission_bits(&backup("script")).unwrap(), 0o644);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_root_opened_since_does_not_expose_what_is_put_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = InMemoryObjectStore::new();
+        let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = tree.path();
+        let to = snapshot(&store, root);
+        put(root, &[("file", "old")]);
+        fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let from = snapshot(&store, root);
+        let extra = BTreeMap::new();
+        let from = (&from, &from);
+        let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
+        fs::remove_file(root.join("file")).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+        let (saved, scratch) = (saved.path(), saved.path());
+        let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert_eq!(undone.restricted, [PathBuf::from("file")]);
+        assert_eq!(permission_bits(&root.join("file")).unwrap(), 0o600);
+        assert_eq!(permission_bits(root).unwrap(), 0o755);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_that_would_belong_to_another_group_is_for_its_owner_only() {
@@ -744,20 +770,27 @@ mod tests {
         let store = InMemoryObjectStore::new();
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
+        put(root, &[("tool", "same")]);
         let to = snapshot(&store, root);
         put(root, &[("team", "old")]);
-        fs::set_permissions(root.join("team"), fs::Permissions::from_mode(0o640)).unwrap();
+        let set =
+            |path, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode));
+        set("team", 0o640).unwrap();
+        set("tool", 0o710).unwrap();
         let from = snapshot(&store, root);
         let extra = BTreeMap::new();
         let from = (&from, &from);
         let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
         fs::remove_file(root.join("team")).unwrap();
+        set("tool", 0o600).unwrap();
+        chown(root.join("tool"), None, Some(other.as_raw())).unwrap();
         chown(root, None, Some(other.as_raw())).unwrap();
         fs::set_permissions(root, fs::Permissions::from_mode(0o2770)).unwrap();
         let (saved, scratch) = (saved.path(), saved.path());
         let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
         assert_eq!(undone.restricted, [PathBuf::from("team")]);
         assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
+        assert_eq!(permission_bits(&root.join("tool")).unwrap(), 0o700);
     }
 
     #[cfg(unix)]
