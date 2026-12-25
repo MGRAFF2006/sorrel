@@ -1572,8 +1572,8 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         if let Some((preview, hunks)) = hunks {
             // Exactly what was compared: the files may have changed since.
             if !hunks.whole.is_empty() {
-                snapshot = to_io(sorrel_core::record_selected_paths(
-                    &store,
+                let selected = to_io(sorrel_core::record_selected_paths(
+                    &preview,
                     &preview,
                     &snapshot,
                     &hunks.current,
@@ -1581,6 +1581,23 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                     options.clone(),
                 ))?
                 .id;
+                // The recorded configuration may name secrets that the one in the
+                // working directory does not name any more.
+                sorrel_core::validate_workspace_snapshot_secrets_at(
+                    &preview,
+                    &fs::canonicalize(".")?,
+                    &selected,
+                    &repo::registry_dir(repo::SECRETS_DIR),
+                )
+                .map_err(|error| match error {
+                    SnapshotError::TrackedSecret { path } => io::Error::other(format!(
+                        "{} is a secret according to the recorded secret configuration; to record it, select the change of that configuration too, with --path",
+                        repo::display_path(&path)
+                    )),
+                    error => io::Error::other(error),
+                })?;
+                to_io(sorrel_core::copy_snapshot(&preview, &store, &selected))?;
+                snapshot = selected;
             }
             if !hunks.partial.is_empty() {
                 snapshot = to_io(replace_snapshot_files(

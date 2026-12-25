@@ -133,6 +133,15 @@ pub fn materialize_workspace_snapshot_paths_with_registry(
     let root = root.as_ref();
     let mut selection =
         WorkspaceSelection::load_with_registry(store, root, Some(baseline), secret_registry)?;
+    for name in PROVIDER_CONFIGS {
+        // Unless selected too, it stays recorded with the secrets it names.
+        let is_selected = |path: &PathBuf| {
+            normalize_selector(path).is_ok_and(|path| Path::new(name).starts_with(path))
+        };
+        if !paths.iter().any(is_selected) {
+            selection.add_recorded_provider_config(store, baseline, name)?;
+        }
+    }
     selection.validate_tracked_paths()?;
     let mut selectors = BTreeSet::new();
     for path in paths {

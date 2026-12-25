@@ -277,3 +277,41 @@ fn a_deletion_is_not_mistaken_for_something_else() {
     fs::remove_file(root.join("dir")).unwrap();
     json(root, &["change", "create", "-m", "x", "--hunk", &deleted]);
 }
+
+/// The configuration that names a secret is removed, but only the secret is
+/// selected. Its name alone does not protect it.
+#[test]
+fn a_secret_of_the_recorded_configuration_is_not_recorded_without_it() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    json(root, &["init"]);
+    fs::write(
+        root.join("secretspec.toml"),
+        "provider = 'dotenv:src/.env.dev.example'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/a.txt"), "a\n").unwrap();
+    fs::write(root.join("src/.env.dev.example"), "TOKEN=REAL_SECRET\n").unwrap();
+    json(root, &["change", "create", "-m", "base"]);
+    fs::remove_file(root.join("secretspec.toml")).unwrap();
+    fs::write(root.join("src/a.txt"), "b\n").unwrap();
+    let store = sorrel_core::FileObjectStore::new(root.join(".sorrel")).unwrap();
+    let id = sorrel_core::ObjectId::for_bytes(b"sorrel.blob.v0\nTOKEN=REAL_SECRET\n");
+    let is_stored = || sorrel_core::ObjectStore::has(&store, &id).unwrap();
+
+    json(root, &["change", "create", "-m", "x", "--path", "src"]);
+    assert!(!is_stored());
+    let left: Vec<_> = hunks(root).into_iter().map(|hunk| hunk.0).collect();
+    assert_eq!(left, ["secretspec.toml", "src/.env.dev.example"]);
+    let hunk = id_of(root, "src/.env.dev.example", "REAL_SECRET");
+    let message = error(root, &["change", "create", "-m", "x", "--hunk", &hunk]);
+    assert!(
+        message.contains("src/.env.dev.example is a secret"),
+        "{message}"
+    );
+
+    // With the configuration it is an ordinary file.
+    json(root, &["change", "create", "-m", "x", "--path", "."]);
+    assert!(hunks(root).is_empty());
+}
