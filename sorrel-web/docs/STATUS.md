@@ -129,9 +129,10 @@ Important remaining product gaps:
   local root E2E with a stubbed browser session; a real invited user's WorkOS
   sign-in and push/pull on the hosted pilot are not yet verified.
 - Restore preflight handles known invalid paths, missing blobs, inconsistent
-  trees, ignored collisions, symlinks and Unix hardlinks. It does not provide
-  full filesystem rollback on arbitrary I/O failure, process death, or concurrent
-  external file edits. Back up important work and use separate checkouts.
+  trees, ignored collisions, symlinks and Unix hardlinks. A command that fails or
+  is killed while it changes working files is undone, and files edited since are
+  kept. Power loss and concurrent external edits are not covered. Back up
+  important work and use separate checkouts.
 - Git import protects conventional provider paths and current provider
   configuration, not arbitrary leaked credentials or every historical provider
   configuration. Audit existing history and rotate any exposed credentials.
@@ -228,8 +229,8 @@ dependencies and workspace Cargo commands from the repo root.
 
 1. Validate real WorkOS identity and a credentialed hosted pilot, including
    managed CLI onboarding, two-team access boundaries and backup restoration.
-2. Extend recovery to interrupted working-tree writes, directory lifecycle,
-   hunk staging and authenticated remote agent coordination.
+2. Add directory lifecycle for isolated lanes, hunk staging and authenticated
+   remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
 4. Add a narrow MCP adapter, handoff bundles, useful stacks and materialized slices.

@@ -1,0 +1,336 @@
+//! A command that stops while it changes the working tree leaves the old or the
+//! new files, never a mixture, and never loses anyone else's.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+    time::Duration,
+};
+
+use assert_cmd::cargo::CommandCargoExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn command(root: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::cargo_bin("sorrel").unwrap();
+    command.current_dir(root).args(args);
+    command
+}
+
+fn sorrel(root: &Path, args: &[&str]) -> Output {
+    command(root, args).output().unwrap()
+}
+
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let output = sorrel(root, &[args, &["--json"]].concat());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {stderr}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn fail(root: &Path, args: &[&str]) -> String {
+    let output = sorrel(root, args);
+    assert!(!output.status.success(), "{args:?} should fail");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn put(root: &Path, path: &str, content: &str) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn read(root: &Path, path: &str) -> String {
+    fs::read_to_string(root.join(path)).unwrap()
+}
+
+fn head(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join(".sorrel/HEAD")).unwrap()).unwrap()
+}
+
+/// Working files, without Sorrel's and Git's own.
+fn files(root: &Path) -> BTreeMap<PathBuf, String> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let relative = path.strip_prefix(root).unwrap().to_owned();
+            if relative == Path::new(".sorrel") || relative == Path::new(".git") {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.insert(relative, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// `lane_main` is active; lane `other` changes, removes and adds files, and
+/// turns a file into a directory.
+fn two_lanes() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    put(root, "same.txt", "same\n");
+    put(root, "changed.txt", "main\n");
+    put(root, "gone/file.txt", "main\n");
+    put(root, "shape", "a file\n");
+    ok(root, &["change", "create", "-m", "main"]);
+    ok(root, &["lane", "create", "--name", "other"]);
+    ok(root, &["lane", "switch", "other"]);
+    put(root, "changed.txt", "other\n");
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    fs::remove_file(root.join("shape")).unwrap();
+    put(root, "shape/inner.txt", "other\n");
+    put(root, "zz-new/file.txt", "other\n");
+    ok(root, &["change", "create", "-m", "other"]);
+    dir
+}
+
+/// The record a lane switch from `before` to `after` leaves when it is killed.
+fn leave_record(root: &Path, before: &Value, after: &Value) {
+    let record = json!({
+        "version": 1, "command": "lane switch",
+        "from": before["snapshot"], "to": after["snapshot"],
+        "headBefore": before, "headAfter": after, "files": {},
+    });
+    fs::write(root.join(".sorrel/RESTORE_STATE"), record.to_string()).unwrap();
+}
+
+#[test]
+fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
+    let dir = two_lanes();
+    let root = dir.path();
+    let other = head(root);
+    ok(root, &["lane", "switch", "lane_main"]);
+    let main = head(root);
+    let before = files(root);
+
+    leave_record(root, &main, &other);
+    put(root, "changed.txt", "other\n");
+    fs::remove_dir_all(root.join("gone")).unwrap();
+    fs::remove_file(root.join("shape")).unwrap();
+    put(root, "shape/inner.txt", "other\n");
+    let output = sorrel(root, &["status"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("interrupted `sorrel lane switch`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("left as they are"), "{stderr}");
+    assert_eq!(files(root), before);
+    assert_eq!(ok(root, &["status"])["status"], "clean");
+    assert!(!root.join(".sorrel/RESTORE_STATE").exists());
+
+    // Work done after the interruption is not the switch's to undo.
+    leave_record(root, &main, &other);
+    put(root, "changed.txt", "edited since\n");
+    put(root, "zz-new/file.txt", "other\n");
+    put(root, "zz-new/mine.txt", "mine\n");
+    let output = sorrel(root, &["status"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("left as they are: changed.txt"), "{stderr}");
+    assert_eq!(read(root, "changed.txt"), "edited since\n");
+    assert_eq!(read(root, "zz-new/mine.txt"), "mine\n");
+    assert!(!root.join("zz-new/file.txt").exists());
+}
+
+#[test]
+fn a_finished_switch_only_drops_its_record() {
+    let dir = two_lanes();
+    let root = dir.path();
+    let other = head(root);
+    let main = json!({
+        "lane": "lane_main",
+        "snapshot": serde_json::from_slice::<Value>(
+            &fs::read(root.join(".sorrel/heads/lane_main")).unwrap()
+        ).unwrap()["snapshot"],
+    });
+    leave_record(root, &main, &other);
+    let before = files(root);
+    assert_eq!(ok(root, &["status"])["status"], "clean");
+    assert_eq!(files(root), before);
+    assert!(!root.join(".sorrel/RESTORE_STATE").exists());
+
+    fs::write(root.join(".sorrel/RESTORE_STATE"), "{").unwrap();
+    let error = fail(root, &["status"]);
+    assert!(
+        error.contains("RESTORE_STATE") && error.contains("delete"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_switch_that_cannot_write_a_file_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = two_lanes();
+    let root = dir.path();
+    put(root, "zz-new/file.txt", "other, later\n");
+    ok(root, &["change", "create", "-m", "later"]);
+    ok(root, &["lane", "create", "--name", "third"]);
+    ok(root, &["lane", "switch", "third"]);
+    for path in ["changed.txt", "zz-new/file.txt"] {
+        put(root, path, "third\n");
+    }
+    ok(root, &["change", "create", "-m", "third"]);
+    let (before, head_before) = (files(root), head(root));
+
+    let locked = root.join("zz-new");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // Permissions do not stop root.
+    if fs::write(locked.join("probe"), "").is_ok() {
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let error = fail(root, &["lane", "switch", "other"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(error.contains("zz-new/file.txt"), "{error}");
+    assert_eq!(files(root), before);
+    assert_eq!(head(root), head_before);
+    assert!(!root.join(".sorrel/RESTORE_STATE").exists());
+    ok(root, &["lane", "switch", "other"]);
+    assert_eq!(read(root, "changed.txt"), "other\n");
+}
+
+#[test]
+fn an_import_that_cannot_save_its_map_puts_the_files_back() {
+    let git_temp = TempDir::new().unwrap();
+    let source = git_temp.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(source)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    put(source, "a.txt", "from git\n");
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    let dir = two_lanes();
+    let root = dir.path();
+    let (before, head_before) = (files(root), head(root));
+    put(root, ".sorrel/git-map.json/blocker", "");
+
+    fail(root, &["git", "import", source.to_str().unwrap()]);
+    assert_eq!(files(root), before);
+    assert_eq!(head(root), head_before);
+}
+
+#[test]
+fn an_interrupted_abort_is_finished_by_abort_and_never_recorded() {
+    let dir = two_lanes();
+    let root = dir.path();
+    fs::remove_dir_all(root.join("shape")).unwrap();
+    put(root, "shape", "a file\n");
+    ok(root, &["change", "create", "-m", "a file again"]);
+    ok(root, &["lane", "switch", "lane_main"]);
+    put(root, "changed.txt", "main again\n");
+    ok(root, &["change", "create", "-m", "main again"]);
+    let before = files(root);
+    let error = fail(root, &["merge", "other"]);
+    assert!(error.contains("merge conflicts in: changed.txt"), "{error}");
+    assert!(!root.join("gone").exists());
+
+    // Abort stopped after it restored some files.
+    let state = root.join(".sorrel/MERGE_STATE");
+    let mut record: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(record["aborting"], false);
+    record["aborting"] = true.into();
+    fs::write(&state, record.to_string()).unwrap();
+    put(root, "gone/file.txt", "main\n");
+
+    let error = fail(root, &["merge", "--continue", "--resolved", "changed.txt"]);
+    assert!(error.contains("run it again to finish"), "{error}");
+    ok(root, &["merge", "--abort"]);
+    assert_eq!(files(root), before);
+    assert_eq!(ok(root, &["status"])["status"], "clean");
+}
+
+/// Kills real commands at many points. Whatever is left, the next command must
+/// find exactly the files of the active lane, or a complete pending merge.
+#[test]
+fn killed_commands_leave_no_mixture() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let fill = |content: &str| {
+        for index in 0..40 {
+            put(root, &format!("d{}/f{index}.txt", index % 7), content);
+        }
+    };
+    fill("base\n");
+    ok(root, &["change", "create", "-m", "base"]);
+    ok(root, &["lane", "create", "--name", "other"]);
+    fill("main\n");
+    fs::remove_file(root.join("d0/f0.txt")).unwrap();
+    ok(root, &["change", "create", "-m", "main"]);
+    ok(root, &["lane", "switch", "other"]);
+    for index in 0..40 {
+        put(root, &format!("d{}/f{index}.txt", index % 7), "base\n");
+    }
+    fs::remove_file(root.join("d1/f1.txt")).unwrap();
+    put(root, "d2/f2.txt", "other\n");
+    for index in 0..30 {
+        put(root, &format!("new/f{index}.txt"), "other\n");
+    }
+    ok(root, &["change", "create", "-m", "other"]);
+    let snapshot_of = |lane: &str| {
+        ok(root, &["lane", "switch", lane]);
+        files(root)
+    };
+    let expected = BTreeMap::from([
+        ("other", snapshot_of("other")),
+        ("lane_main", snapshot_of("lane_main")),
+    ]);
+
+    // Learn how long a switch takes here, then stop at even steps within it.
+    let started = std::time::Instant::now();
+    ok(root, &["lane", "switch", "other"]);
+    let whole = started.elapsed();
+    let mut undone = 0;
+    for step in 0..9_u32 {
+        let on_main = head(root)["lane"] == "lane_main";
+        let args: &[&str] = match (step % 3, on_main) {
+            (0, true) => &["merge", "other"],
+            (_, true) => &["lane", "switch", "other"],
+            (_, false) => &["lane", "switch", "lane_main"],
+        };
+        let mut child = command(root, args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(whole.mul_f64(f64::from(step + 1) / 10.0) + Duration::from_millis(1));
+        let _ = child.kill();
+        child.wait().unwrap();
+
+        let output = sorrel(root, &["status", "--json"]);
+        assert!(output.status.success(), "{step}");
+        undone += usize::from(String::from_utf8_lossy(&output.stderr).contains("interrupted"));
+        if root.join(".sorrel/MERGE_STATE").exists() {
+            assert_eq!(read(root, "new/f29.txt"), "other\n");
+            assert!(read(root, "d2/f2.txt").contains(">>>>>>>"));
+            ok(root, &["merge", "--abort"]);
+        }
+        let lane = if head(root)["lane"] == "lane_main" {
+            "lane_main"
+        } else {
+            "other"
+        };
+        assert!(files(root) == expected[lane], "step {step}: {args:?}");
+        assert_eq!(ok(root, &["status"])["status"], "clean", "step {step}");
+    }
+    println!("{undone} commands were undone");
+}

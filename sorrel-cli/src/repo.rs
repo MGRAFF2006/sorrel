@@ -15,6 +15,7 @@
 //!   changes.index   JSON-lines snapshot → change id map (append-only)
 //!   git-map.json    Git SHA → snapshot/change map (from `sorrel git import`)
 //!   MERGE_STATE     in-progress conflicted merge (MergeResult id)
+//!   RESTORE_STATE   working-tree change in progress (see `restore`)
 //! ```
 //!
 //! `manifest.json` schema:
@@ -959,6 +960,8 @@ pub fn merge_in_progress_at(root: &Path) -> bool {
 /// On-disk record for an in-progress conflicted merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeState {
+    /// `merge --abort` started to restore the working tree.
+    pub aborting: bool,
     /// MergeResult object id (64-hex).
     pub merge_result: String,
     /// Lane id being merged into the active lane.
@@ -993,6 +996,7 @@ pub fn load_merge_state_record() -> io::Result<Option<MergeState>> {
         return Ok(None);
     }
     Ok(Some(MergeState {
+        aborting: value.get("aborting") == Some(&Value::Bool(true)),
         merge_result,
         lane: value
             .get("lane")
@@ -1050,6 +1054,7 @@ pub fn write_merge_state_record(state: &MergeState) -> io::Result<()> {
             "theirsSnapshot": state.theirs_snapshot,
             "workingSnapshot": state.working_snapshot,
             "message": state.message,
+            "aborting": state.aborting,
         }),
     )
 }
@@ -1066,6 +1071,7 @@ pub fn write_merge_state(merge_result_id: &str) -> io::Result<()> {
         theirs_snapshot: String::new(),
         working_snapshot: None,
         message: String::new(),
+        aborting: false,
     })
 }
 
@@ -1753,10 +1759,27 @@ fn read_state(lanes: impl Iterator<Item = String>) -> io::Result<LocalState> {
 
 /// Prepared publication validated before touching the working tree.
 pub struct PreparedTransition {
+    head: Option<Head>,
     before: LocalState,
     updates: Vec<(PathBuf, Vec<u8>)>,
     previous: Option<String>,
     pub operation_id: String,
+}
+
+impl PreparedTransition {
+    /// The HEAD this publishes.
+    #[must_use]
+    pub fn head(&self) -> Option<&Head> {
+        self.head.as_ref()
+    }
+}
+
+/// Whether a metadata publication was started and has to be finished.
+#[must_use]
+pub fn metadata_transaction_pending() -> bool {
+    crate::workspace::common_dir()
+        .join(TRANSACTION_FILE)
+        .exists()
 }
 
 fn prepare_transition(
@@ -1850,6 +1873,7 @@ fn prepare_transition(
         }
     }
     Ok(PreparedTransition {
+        head: after.head,
         before,
         updates,
         previous,

@@ -104,7 +104,7 @@ pub enum SnapshotError {
 }
 
 impl SnapshotError {
-    fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+    pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
             source,
@@ -658,12 +658,33 @@ pub fn restore_snapshot_to_directory(
     snapshot_id: &ObjectId,
     target: impl AsRef<Path>,
 ) -> SnapshotResult<()> {
-    let target = target.as_ref();
+    restore_snapshot(store, snapshot_id, target.as_ref(), None)
+}
+
+/// Like [`restore_snapshot_to_directory`], but replaces each file in one step,
+/// so a restore that stops early leaves no partial file. New contents are first
+/// written to `scratch`, an existing directory that should be on the same
+/// filesystem as `target`; files on another one are written in place.
+pub fn restore_snapshot_replacing(
+    store: &impl ObjectStore,
+    snapshot_id: &ObjectId,
+    target: impl AsRef<Path>,
+    scratch: &Path,
+) -> SnapshotResult<()> {
+    restore_snapshot(store, snapshot_id, target.as_ref(), Some(scratch))
+}
+
+fn restore_snapshot(
+    store: &impl ObjectStore,
+    snapshot_id: &ObjectId,
+    target: &Path,
+    scratch: Option<&Path>,
+) -> SnapshotResult<()> {
     let snapshot = read_snapshot(store, snapshot_id)?;
     validate_snapshot_restore(store, snapshot_id)?;
     validate_restore_destination(store, &snapshot.root_tree.id, target)?;
     fs::create_dir_all(target).map_err(|source| SnapshotError::io(target, source))?;
-    restore_tree(store, &snapshot.root_tree.id, target)
+    restore_tree(store, &snapshot.root_tree.id, target, scratch)
 }
 
 /// Checks every restore path and blob without changing the filesystem.
@@ -962,7 +983,12 @@ fn validate_restore_destination(
     Ok(())
 }
 
-fn restore_tree(store: &impl ObjectStore, tree_id: &ObjectId, target: &Path) -> SnapshotResult<()> {
+fn restore_tree(
+    store: &impl ObjectStore,
+    tree_id: &ObjectId,
+    target: &Path,
+    scratch: Option<&Path>,
+) -> SnapshotResult<()> {
     let tree = read_tree(store, tree_id)?;
     for entry in tree.entries {
         let output_path = safe_target_path(target, &entry.path)?;
@@ -974,12 +1000,17 @@ fn restore_tree(store: &impl ObjectStore, tree_id: &ObjectId, target: &Path) -> 
                 }
 
                 let blob = read_blob(store, &entry.object.id)?;
-                write_restored_file(&output_path, &blob.content, entry.mode)?;
+                match scratch {
+                    Some(scratch) => {
+                        replace_file(&output_path, &blob.content, Some(entry.mode), scratch)?;
+                    }
+                    None => write_restored_file(&output_path, &blob.content, entry.mode)?,
+                }
             }
             EntryType::Directory => {
                 fs::create_dir_all(&output_path)
                     .map_err(|source| SnapshotError::io(&output_path, source))?;
-                restore_tree(store, &entry.object.id, target)?;
+                restore_tree(store, &entry.object.id, target, scratch)?;
             }
         }
     }
@@ -1028,7 +1059,7 @@ fn validate_relative_path(path: &Path) -> SnapshotResult<()> {
     }
 }
 
-fn safe_target_path(target: &Path, relative_path: &Path) -> SnapshotResult<PathBuf> {
+pub(crate) fn safe_target_path(target: &Path, relative_path: &Path) -> SnapshotResult<PathBuf> {
     validate_relative_path(relative_path)?;
     let reserved = relative_path.components().next().is_some_and(|component| {
         let Component::Normal(name) = component else {
@@ -1106,6 +1137,80 @@ fn write_restored_file(path: &Path, content: &[u8], mode: EntryMode) -> Snapshot
     file.write_all(content)
         .map_err(|source| SnapshotError::io(path, source))?;
     set_file_mode(&file, path, mode)
+}
+
+/// Gives `path` this content in one step, through a temporary file in
+/// `scratch`. A file that already has it is not written. An existing file keeps
+/// its read and write permissions; `mode` decides about execution, `None` keeps
+/// that too.
+pub fn replace_file(
+    path: &Path,
+    content: &[u8],
+    mode: Option<EntryMode>,
+    scratch: &Path,
+) -> SnapshotResult<()> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(_) => {
+            return Err(SnapshotError::UnsupportedFileType {
+                path: path.to_owned(),
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(SnapshotError::io(path, error)),
+    };
+    let mode = match (mode, &existing) {
+        (Some(mode), _) => mode,
+        (None, Some(_)) => file_mode(path)?,
+        (None, None) => EntryMode::Normal,
+    };
+    if let Some(metadata) = &existing {
+        if metadata.len() == content.len() as u64
+            && fs::read(path).map_err(|source| SnapshotError::io(path, source))? == content
+        {
+            if file_mode(path)? == mode {
+                return Ok(());
+            }
+            let file = fs::File::open(path).map_err(|source| SnapshotError::io(path, source))?;
+            return set_file_mode(&file, path, mode);
+        }
+    }
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temporary = scratch.join(format!(
+        "restore-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = (|| {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        // Before the content, so a private file is never readable by others.
+        #[cfg(unix)]
+        if let Some(metadata) = &existing {
+            file.set_permissions(metadata.permissions())?;
+        }
+        file.write_all(content)?;
+        Ok(file)
+    })()
+    .map_err(|source| SnapshotError::io(&temporary, source))
+    .and_then(|file| set_file_mode(&file, &temporary, mode));
+    let replaced = written.and_then(|()| match fs::rename(&temporary, path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
+        Err(source) => Err(SnapshotError::io(path, source)),
+    });
+    if !matches!(replaced, Ok(true)) {
+        let _ = fs::remove_file(&temporary);
+    }
+    if replaced? {
+        Ok(())
+    } else {
+        write_restored_file(path, content, mode)
+    }
 }
 
 #[cfg(unix)]

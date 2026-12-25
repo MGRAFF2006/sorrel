@@ -15,6 +15,7 @@ pub mod merge3;
 pub mod object;
 pub mod permissions;
 pub mod policy;
+pub mod restore;
 pub mod snapshot;
 pub mod stat_cache;
 pub mod store;
@@ -63,11 +64,13 @@ pub use policy::{
     PrincipalDescriptor, PrincipalId, PrincipalKind, RedactionMarker, ResourceKind,
     ResourceRef as PolicyResourceRef, SecretRef,
 };
+pub use restore::undo_restore;
 pub use snapshot::{
     materialize_snapshot, materialize_snapshot_excluding,
     materialize_snapshot_excluding_with_stat_cache, materialize_snapshot_with_stat_cache,
-    read_blob, read_snapshot, read_snapshot_files, read_tree, restore_snapshot_to_directory,
-    validate_snapshot_restore, write_blob, write_snapshot, write_tree, write_tree_from_directory,
+    read_blob, read_snapshot, read_snapshot_files, read_tree, replace_file,
+    restore_snapshot_replacing, restore_snapshot_to_directory, validate_snapshot_restore,
+    write_blob, write_snapshot, write_tree, write_tree_from_directory,
     write_tree_from_directory_excluding, write_tree_from_directory_excluding_with_stat_cache,
     write_tree_from_directory_with_stat_cache, Blob, EntryMode, EntryType, ObjectKind, ObjectRef,
     Principal, Snapshot, SnapshotError, SnapshotOptions, SnapshotResult, Tree, TreeEntry,

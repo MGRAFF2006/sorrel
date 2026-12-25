@@ -116,8 +116,11 @@ metadata publication before reading state. Old repositories can omit operation
 and checkpoint registries without a format migration. Checkpoints name recorded
 snapshots; restore and undo refuse dirty work or pending merges, preflight the
 restore and publication, and compare saved ref state before publishing. Undo
-records a new transition and retains later history. This metadata recovery does
-not roll back arbitrary filesystem I/O or capture unfinished/ignored files.
+records a new transition and retains later history. Commands that change working
+files record both snapshots in `.sorrel/RESTORE_STATE` first and publish HEAD
+last. If they fail or are killed before that, the old files are put back, except
+for paths that match neither snapshot. Recovery does not capture unfinished or
+ignored files and does not cover power loss.
 Unknown format versions fail closed.
 There is no general migration framework yet, so alpha workspaces and Hub data
 must be backed up before upgrading.
@@ -206,7 +209,8 @@ For a conflicted merge, Core can also produce a tentative working snapshot that
 contains every clean change and retains unresolved file contents. The CLI
 restores that snapshot, overlays conflict markers, and keeps the lane head
 unchanged. It leaves marker-annotated working files and `MERGE_STATE` for
-`merge --continue` or restores the pre-merge tree with `merge --abort`.
+`merge --continue` or restores the pre-merge tree with `merge --abort`. An
+interrupted abort is marked there and must be finished by another abort.
 `MERGE_STATE` records the tentative snapshot as the tracked-file baseline, so
 incoming clean files remain tracked even when the receiving lane ignores them.
 Older merge records without that baseline fall back to HEAD.

@@ -14,6 +14,7 @@ pub mod env_cmd;
 pub mod hub;
 pub mod linediff;
 pub mod repo;
+pub mod restore;
 pub mod run_log;
 pub mod secret_cmd;
 pub mod secretspec_bridge;

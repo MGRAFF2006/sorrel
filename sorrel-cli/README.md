@@ -590,8 +590,8 @@ stages each file beside its destination and validates workspace registration,
 link identity, operation history, exact before/after refs and object closure
 before replay. Missing/moved roots, stale links or invalid refs fail closed; they
 are not recreated. Recovery completes before the next locked command publishes.
-It does not roll back interrupted working-file writes or make concurrent editing
-an atomic snapshot. Git import/export/sync remain available in the default
+An interrupted change of working files is undone by the next command in the same
+directory. Concurrent editing is not an atomic snapshot. Git import/export/sync remain available in the default
 directory; linked Git commands are refused before side effects. Directory moves,
 removal, ownership transfer, linked Git parity and SDK linkage are not supported.
 
@@ -637,8 +637,27 @@ the existing CLI contract: nonzero exit with a diagnostic on stderr.
 
 This is recovery of recorded local snapshot/ref transitions. It does not undo
 remote Hub/Git state, grants, external processes, or arbitrary filesystem actions,
-and does not back up secrets, ignored, or untracked files. A filesystem I/O error
-or process death during working-tree restore can leave a partial working tree;
-HEAD is published only after restore succeeds. The metadata journal recovers ref
-and operation publication together, not arbitrary working-tree I/O. There is no
+and does not back up secrets, ignored, or untracked files. There is no
 checkpoint overwrite, deletion, or automatic history pruning in this version.
+
+### If a command stops while it changes files
+
+Lane switch, pull, merge, Git import and sync, checkpoint restore and undo all
+change working files first and publish HEAD (or the pending merge) last. If
+writing a file or publishing fails, the command puts the old files back before it
+reports the error. If the process is killed, the next command does that and says
+so on stderr; JSON on stdout is unaffected.
+
+Each file is replaced in one step, so it has either its old or its new content.
+A path with any other content was changed by someone else since: it is left alone
+and named in the message. `.sorrel/RESTORE_STATE` holds what is needed for this.
+If undoing keeps failing, the message says what to fix; deleting that file keeps
+the working files exactly as they are.
+
+An interrupted `merge --abort` is finished by running it again. Until then
+`merge --continue` refuses, so a half-restored tree cannot be recorded.
+
+This covers failed writes and killed processes. After a power loss or a crash of
+the operating system, file contents that had not reached the disk can be missing.
+On a mounted filesystem inside the workspace, files are written in place, and one
+that was only partly written is reported instead of undone.
