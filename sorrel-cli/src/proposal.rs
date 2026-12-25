@@ -133,7 +133,7 @@ fn describe(proposal: &Value, integration: &Value, moved: Option<bool>) -> Strin
     }
     if moved == Some(true) {
         lines.push(
-            "The lane has changes that are not submitted; `sorrel lane submit` proposes them"
+            "The lane is not what was submitted here; `sorrel lane submit` proposes what it has now"
                 .to_owned(),
         );
     }

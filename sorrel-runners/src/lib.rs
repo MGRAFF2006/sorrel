@@ -1421,12 +1421,15 @@ impl Redactor {
             .filter(|(value, _)| !value.is_empty())
             .map(|(value, secret)| (value.clone(), format!("<sorrel:redacted {}>", secret.id)))
             .collect();
+        // The host replaces the others itself, but could not find what is left of
+        // those with several lines.
+        for (name, value) in env.iter().filter(|(_, value)| value.contains('\n')) {
+            if secrets.iter().all(|(known, _)| known != value) {
+                secrets.push((value.clone(), format!("<sorrel:redacted {name}>")));
+            }
+        }
         secrets.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-        let mut redactor = Self::new(context, secrets);
-        // The host may replace these itself.
-        let several_lines = env.values().filter(|value| value.contains('\n'));
-        redactor.whole.extend(several_lines.cloned());
-        redactor
+        Self::new(context, secrets)
     }
 
     fn inherited(metadata: &RedactionMetadata) -> Self {
@@ -1441,8 +1444,13 @@ impl Redactor {
     }
 
     fn new(context: RedactionContext, secrets: Vec<(String, String)>) -> Self {
-        let whole = context.terms.iter().filter(|term| term.contains('\n'));
-        let whole = whole.cloned().collect();
+        let whole = context
+            .terms
+            .iter()
+            .chain(secrets.iter().map(|(value, _)| value))
+            .filter(|text| text.contains('\n'))
+            .cloned()
+            .collect();
         Self {
             context,
             secrets,
@@ -1451,9 +1459,17 @@ impl Redactor {
     }
 
     fn redact(&self, text: &str) -> String {
-        let mut text = redact_text(text, &self.context);
-        for (value, marker) in &self.secrets {
-            text = text.replace(value, marker);
+        // Resolved values first: hiding the rest of a line, as after `TOKEN=`,
+        // would leave the other lines of a value that has several. The markers
+        // come last, because they contain ids that are hidden otherwise.
+        let place = |index: usize| format!("\u{f0000}{index}\u{f0001}");
+        let mut text = text.to_owned();
+        for (index, (value, _)) in self.secrets.iter().enumerate() {
+            text = text.replace(value, &place(index));
+        }
+        text = redact_text(&text, &self.context);
+        for (index, (_, marker)) in self.secrets.iter().enumerate() {
+            text = text.replace(&place(index), marker);
         }
         text
     }

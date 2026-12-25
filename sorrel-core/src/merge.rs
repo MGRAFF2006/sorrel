@@ -135,8 +135,8 @@ fn merge_snapshots_inner(
     let our_diff = snapshot_diff(store, base, ours)?;
     let their_diff = snapshot_diff(store, base, theirs)?;
 
-    let our_changes = file_change_map(&our_diff.changes, &base_files, &our_files, &their_files);
-    let their_changes = file_change_map(&their_diff.changes, &base_files, &our_files, &their_files);
+    let our_changes = file_change_map(&our_diff.changes, &base_files, &our_files);
+    let their_changes = file_change_map(&their_diff.changes, &base_files, &their_files);
 
     let mut merged = base_files.clone();
     let mut conflicts: BTreeMap<PathBuf, Conflict> = BTreeMap::new();
@@ -217,20 +217,26 @@ fn merge_snapshots_inner(
     Ok((write_merge_result(store, &result)?, working_snapshot))
 }
 
+/// What a side did to files. One that it exchanged with a directory is a file
+/// deleted or added, whatever else the path is.
 fn file_change_map(
     changes: &[crate::PathChange],
     base_files: &BTreeMap<PathBuf, FileEntry>,
-    our_files: &BTreeMap<PathBuf, FileEntry>,
-    their_files: &BTreeMap<PathBuf, FileEntry>,
+    side_files: &BTreeMap<PathBuf, FileEntry>,
 ) -> BTreeMap<PathBuf, PathChangeKind> {
     changes
         .iter()
-        .filter(|change| {
-            base_files.contains_key(&change.path)
-                || our_files.contains_key(&change.path)
-                || their_files.contains_key(&change.path)
+        .filter_map(|change| {
+            let was_file = base_files.contains_key(&change.path);
+            let is_file = side_files.contains_key(&change.path);
+            let kind = match (was_file, is_file) {
+                (true, true) => PathChangeKind::Modified,
+                (true, false) => PathChangeKind::Deleted,
+                (false, true) => PathChangeKind::Added,
+                (false, false) => return None,
+            };
+            Some((change.path.clone(), kind))
         })
-        .map(|change| (change.path.clone(), change.kind))
         .collect()
 }
 

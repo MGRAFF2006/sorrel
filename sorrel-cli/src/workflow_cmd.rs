@@ -129,12 +129,18 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
     };
 
     let redact = |text: &str| redact_text(text, &secret_env);
-    let mut recorder = Recorder::begin(new_run(&workflow, &bundle), &redact);
+    let mut recorder = Recorder::begin(
+        new_run(&workflow, &bundle, backend_for(&bundle, &secret_env)),
+        &redact,
+    );
     match run_job_with_backend(&bundle, &evaluator, &secret_env, &mut recorder) {
         Ok(mut outcome) => {
-            if recorder.stopped() {
+            let stopped = recorder.stopped();
+            if stopped {
                 outcome.status = RunStatus::Cancelled;
             }
+            // A job that was stopped has no result for any files.
+            let before = before.filter(|_| !stopped);
             let tested = before.and_then(|before| Some(Tested::new(&before, &look_at_files()?)));
             outcome.stdout = redact(&outcome.stdout);
             outcome.stderr = redact(&outcome.stderr);
@@ -255,6 +261,23 @@ fn run_error_output(
     }
 }
 
+fn backend_for(
+    bundle: &JobBundle,
+    secret_env: &crate::secretspec_bridge::ResolvedSecrets,
+) -> RunnerBackendKind {
+    // Secret env injection into devenv is deferred: when secrets are required we
+    // stay on the local runner so values stay in the child env only.
+    let simple_job = bundle
+        .native
+        .as_ref()
+        .is_none_or(|native| native.jobs.len() == 1 && native.jobs[0].env.is_empty());
+    if simple_job && secret_env.values.is_empty() {
+        select_backend(Path::new("."))
+    } else {
+        RunnerBackendKind::LocalFallback
+    }
+}
+
 fn run_job_with_backend(
     bundle: &JobBundle,
     evaluator: &CorePermissionEvaluator<'_>,
@@ -265,16 +288,7 @@ fn run_job_with_backend(
         message: error.to_string(),
     })?;
 
-    // Secret env injection into devenv is deferred: when secrets are required we
-    // stay on the local runner so values stay in the child env only.
-    let simple_job = bundle
-        .native
-        .as_ref()
-        .is_none_or(|native| native.jobs.len() == 1 && native.jobs[0].env.is_empty());
-    if simple_job
-        && secret_env.values.is_empty()
-        && select_backend(&cwd) == RunnerBackendKind::Devenv
-    {
+    if backend_for(bundle, secret_env) == RunnerBackendKind::Devenv {
         let redaction = bundle
             .native
             .as_ref()
@@ -380,14 +394,17 @@ fn job_digest(bundle: &JobBundle) -> std::io::Result<String> {
     Ok(sorrel_core::ObjectId::for_bytes(&job).to_hex())
 }
 
-fn new_run(workflow: &ParsedWorkflow, bundle: &JobBundle) -> RunManifest {
+fn new_run(
+    workflow: &ParsedWorkflow,
+    bundle: &JobBundle,
+    backend: RunnerBackendKind,
+) -> RunManifest {
     RunManifest {
         schema_version: 1,
         id: run_log::new_run_id(),
         started_at: run_log::now_rfc3339(),
         finished_at: None,
-        // Until it is known which one was able to run it.
-        backend: RunnerBackendKind::LocalFallback.as_str().to_owned(),
+        backend: backend.as_str().to_owned(),
         principal: CLI_AGENT_PRINCIPAL.to_owned(),
         workflow_id: Some(workflow.id.clone()),
         job_name: Some(bundle.job_name.clone()),

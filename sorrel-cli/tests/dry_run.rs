@@ -233,7 +233,12 @@ fn merges_keep_empty_directories_that_nobody_removed() {
     }
     record(
         root,
-        &[("a.txt", "base\n"), ("both/a", "1"), ("both/b", "2")],
+        &[
+            ("a.txt", "base\n"),
+            ("both/a", "1"),
+            ("both/b", "2"),
+            ("replaced", "file"),
+        ],
     );
     ok(root, &["lane", "create", "--name", "other"]);
     fs::remove_dir(root.join("ours")).unwrap();
@@ -244,11 +249,14 @@ fn merges_keep_empty_directories_that_nobody_removed() {
     fs::remove_dir(root.join("theirs")).unwrap();
     fs::remove_file(root.join("both/b")).unwrap();
     fs::create_dir_all(root.join("new/inner")).unwrap();
+    fs::remove_file(root.join("replaced")).unwrap();
+    fs::create_dir(root.join("replaced")).unwrap();
     record(root, &[("other.txt", "other\n")]);
     ok(root, &["lane", "switch", "lane_main"]);
     ok(root, &["merge", "other"]);
     assert!(root.join("kept").is_dir());
     assert!(root.join("new/inner").is_dir());
+    assert!(root.join("replaced").is_dir());
     for gone in ["ours", "theirs", "both"] {
         assert!(!root.join(gone).exists(), "{gone}");
     }

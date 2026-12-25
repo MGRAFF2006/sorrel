@@ -73,8 +73,9 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let group = Group::prepare(command);
+    Group::prepare(command);
     let mut child = command.spawn()?;
+    let group = Group::of(&child);
     let (sender, pieces) = mpsc::channel();
     // Not joined: a process that left the group can keep a pipe open for ever.
     read_in_background(child.stdout.take(), OutputStream::Stdout, sender.clone());
@@ -85,6 +86,7 @@ pub(crate) fn run(
     let mut asked = Instant::now();
     let mut stopping: Option<Instant> = None;
     let mut killed = false;
+    let mut ended = None;
     let status = loop {
         let closed = match pieces.recv_timeout(POLL) {
             Ok((OutputStream::Stdout, bytes)) => {
@@ -98,12 +100,15 @@ pub(crate) fn run(
             Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => true,
         };
-        // Until then its id cannot belong to another process.
         if closed {
-            if let Some(status) = child.try_wait()? {
-                break status;
+            if ended.is_none() {
+                ended = child.try_wait()?;
             }
-            thread::sleep(Duration::from_millis(5));
+            match ended {
+                // Others may still be cleaning up, or ignore the request.
+                Some(status) if stopping.is_none() || !group.is_alive() => break status,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
         }
         match stopping {
             None if asked.elapsed() >= POLL => {
@@ -118,7 +123,10 @@ pub(crate) fn run(
                 killed = true;
             }
             Some(since) if since.elapsed() >= GRACE + Duration::from_secs(1) => {
-                break child.wait()?;
+                break match ended {
+                    Some(status) => status,
+                    None => child.wait()?,
+                };
             }
             _ => {}
         }
@@ -130,7 +138,9 @@ pub(crate) fn run(
         stdout: stdout.all,
         stderr: stderr.all,
     };
-    Ok((output, stopping.is_some()))
+    // A request that came just before the end counts too.
+    let cancelled = stopping.is_some() || observer.is_cancelled();
+    Ok((output, cancelled))
 }
 
 fn read_in_background(
@@ -206,42 +216,32 @@ impl Stream {
     }
 }
 
-/// The processes of a job.
+/// The processes of a job, which are a process group. So signals reach all of
+/// them and nobody else.
 #[cfg(unix)]
-struct Group {
-    /// The job has a group of its own. In a terminal it stays in that of the
-    /// host, where it can ask for a password and gets Ctrl-C.
-    own: bool,
-}
+struct Group(rustix::process::Pid);
 
 #[cfg(unix)]
 impl Group {
-    fn prepare(command: &mut Command) -> Self {
-        use std::{io::IsTerminal, os::unix::process::CommandExt};
-        let own = !io::stdin().is_terminal();
-        if own {
-            command.process_group(0);
-        }
-        Self { own }
+    fn prepare(command: &mut Command) {
+        std::os::unix::process::CommandExt::process_group(command, 0);
     }
 
-    fn stop(&self, child: &mut Child) {
-        use rustix::process::{Signal, getpgrp, kill_process_group};
-        let _ = if self.own {
-            kill_process_group(rustix::process::Pid::from_child(child), Signal::TERM)
-        } else {
-            // What Ctrl-C does. The host expects that.
-            kill_process_group(getpgrp(), Signal::INT)
-        };
+    fn of(child: &Child) -> Self {
+        Self(rustix::process::Pid::from_child(child))
     }
 
-    fn kill(&self, child: &mut Child) {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        if self.own {
-            let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
-        } else {
-            let _ = child.kill();
-        }
+    fn stop(&self, _: &mut Child) {
+        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::TERM);
+    }
+
+    fn kill(&self, _: &mut Child) {
+        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+    }
+
+    /// Whether any of them is left. Its id is not used again before.
+    fn is_alive(&self) -> bool {
+        rustix::process::test_kill_process_group(self.0).is_ok()
     }
 }
 
@@ -250,8 +250,15 @@ struct Group;
 
 #[cfg(not(unix))]
 impl Group {
-    fn prepare(_: &mut Command) -> Self {
+    fn prepare(_: &mut Command) {}
+
+    fn of(_: &Child) -> Self {
         Self
+    }
+
+    /// They are killed together.
+    fn is_alive(&self) -> bool {
+        false
     }
 
     /// There is no way to ask that every program understands.
@@ -301,7 +308,7 @@ mod tests {
         redactor.whole.push(secret.to_owned());
         let text = format!(
             "a\n-----BEGIN\nabc\nno\nx{secret}\nMY_TOKEN=1234567890\nplainsecret ö\n\
-             {secret}{secret}\n-----BEGIN\nabc\nlast"
+             {secret}{secret}\nMY_TOKEN={secret}\n-----BEGIN\nabc\nlast"
         );
         let whole = redactor.redact(&text);
         assert!(!whole.contains("abd") && !whole.contains("plainsecret"));

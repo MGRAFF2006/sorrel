@@ -426,9 +426,9 @@ beginning of a secret with several lines waits until that is clear.
 `run cancel` asks the job and everything it started to stop and kills what is left
 after five seconds; on Windows it ends them at once. Ctrl-C and a termination
 signal do the same on Linux and macOS. The run then has the status `cancelled`,
-`workflow run` returns 130 and the result counts for no files. If the job was
-started from a terminal, cancelling works like Ctrl-C there. A run whose process
-was killed is shown as `interrupted`.
+`workflow run` returns 130 and the result counts for no files. A run whose process
+was killed is shown as `interrupted`. A job has no input and cannot ask questions
+in the terminal, for example for a password.
 
 Policy gates still apply to workflow execution. A run is denied when the CLI
 agent principal lacks grants for `workflow.run`, `runner.use`, or any declared

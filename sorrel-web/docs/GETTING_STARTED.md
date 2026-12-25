@@ -545,7 +545,7 @@ that project under **Projects**:
 
 The source CLI shows the same from the terminal. `sorrel proposal list` lists what
 is still open; `sorrel proposal show <id>` adds review comments, required checks,
-what blocks integration and whether the lane has changes since it was submitted.
+what blocks integration and whether the lane has changed since.
 
 After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.

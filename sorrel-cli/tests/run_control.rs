@@ -128,6 +128,8 @@ fn a_run_can_be_cancelled_with_all_its_processes() {
     wait_for("end of the process", || {
         (!is_alive(pid.trim())).then_some(())
     });
+    let shown = ok(root, &["run", "list"]);
+    assert_eq!(shown["runs"][0].get("tested"), None);
     // It is no result of the files, and there is nothing left to cancel.
     let handoff = ok(root, &["handoff", "create", "--task", "x"]);
     assert_eq!(handoff["handoff"]["verification"], Value::Array(vec![]));
@@ -165,4 +167,34 @@ fn a_run_whose_process_is_gone_is_not_shown_as_running() {
     assert!(!follow.status.success());
     assert!(String::from_utf8_lossy(&follow.stderr).contains("without a result"));
     fs::write(root.join("go"), "").unwrap();
+}
+
+/// Some of what a job started may outlive the job itself.
+#[test]
+fn what_ignores_the_request_is_killed() {
+    let (dir, run, id) = start(
+        "sh -c 'trap \"\" TERM; echo $$ > pid; while :; do sleep 0.1; done' > out 2>&1 & wait",
+    );
+    let root = dir.path();
+    let pid = wait_for("pid", || {
+        fs::read_to_string(root.join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    assert_eq!(ok(root, &["run", "cancel", &id])["status"], "cancelled");
+    result(run);
+    wait_for("end of the process", || {
+        (!is_alive(pid.trim())).then_some(())
+    });
+}
+
+#[test]
+fn a_job_that_ends_well_when_interrupted_is_cancelled() {
+    let (_dir, run, _) = start("trap 'exit 0' INT TERM; while :; do sleep 0.05; done");
+    let signal = format!("kill -s INT {}", run.id());
+    let status = Command::new("sh").args(["-c", &signal]).status();
+    assert!(status.unwrap().success());
+    let (output, json) = result(run);
+    assert_eq!(json["status"], "cancelled");
+    assert_eq!(output.status.code(), Some(130));
 }

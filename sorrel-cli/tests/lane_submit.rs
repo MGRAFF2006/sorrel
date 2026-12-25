@@ -495,7 +495,7 @@ fn proposal_shows_review_state_and_work_that_is_not_submitted() {
     assert!(human.contains("Two lines"), "{human}");
     assert!(human.contains("README.md:1"), "{human}");
     assert!(human.contains("Why? Closed"), "{human}");
-    assert!(human.contains("not submitted"), "{human}");
+    assert!(human.contains("not what was submitted"), "{human}");
 
     for (id, reason) in [
         ("prop_none", "404"),

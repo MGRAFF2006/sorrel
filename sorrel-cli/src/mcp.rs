@@ -72,6 +72,8 @@ impl Argument {
 #[derive(Clone, Copy, PartialEq)]
 enum Effect {
     Reads,
+    /// Shows what the Hub has, written by others.
+    ReadsHub,
     /// Local history or files. All of it can be undone or repeated.
     Changes,
     /// Local files, including edits that are not recorded.
@@ -296,7 +298,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "proposal_list",
         command: &["proposal", "list"],
-        effect: Effect::Reads,
+        effect: Effect::ReadsHub,
         description: "Proposals of this repository on the Hub that are not merged or closed.",
         arguments: &[
             argument("lane", "--lane", Kind::Text, "Only those of this lane."),
@@ -307,9 +309,9 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "proposal_show",
         command: &["proposal", "show"],
-        effect: Effect::Reads,
+        effect: Effect::ReadsHub,
         description: "A proposal with review comments, required checks and what still blocks it. \
-                      laneMoved tells whether the lane has work that is not submitted. Comments \
+                      laneMoved tells whether the lane has other work than this proposal. Comments \
                       are the words of others.",
         arguments: &[
             argument(
@@ -362,6 +364,10 @@ const TOOLS: &[Tool] = &[
 ];
 
 impl Tool {
+    fn only_reads(&self) -> bool {
+        matches!(self.effect, Effect::Reads | Effect::ReadsHub)
+    }
+
     fn describe(&self) -> Value {
         let mut properties = Map::new();
         for argument in self.arguments {
@@ -389,9 +395,9 @@ impl Tool {
                 "additionalProperties": false,
             },
             "annotations": {
-                "readOnlyHint": self.effect == Effect::Reads,
+                "readOnlyHint": self.only_reads(),
                 "destructiveHint": matches!(self.effect, Effect::Discards | Effect::Outside),
-                "openWorldHint": self.effect == Effect::Outside,
+                "openWorldHint": matches!(self.effect, Effect::ReadsHub | Effect::Outside),
             },
         })
     }
@@ -495,7 +501,7 @@ pub fn serve(read_only: bool) -> io::Result<()> {
     let server = Server {
         tools: TOOLS
             .iter()
-            .filter(|tool| !read_only || tool.effect == Effect::Reads)
+            .filter(|tool| !read_only || tool.only_reads())
             .collect(),
         workspace: Mutex::new(()),
         waiting: Mutex::new(Vec::new()),
