@@ -254,6 +254,8 @@ test('lane-submit creates open proposal and reuses same tip', async () => {
     // So is another state of that lane, if the client asks for it, also of `lane_main`.
     assert.equal((await submit({ ...exact, targetSnapshot: 'cc'.repeat(32) })).status, 201);
     assert.equal((await submit({ ...exact, targetSnapshot: 'cc'.repeat(32) })).status, 200);
+    const padded = { targetLane: ' lane_below ', targetSnapshot: ` ${'cc'.repeat(32)} `, exactTarget: true };
+    assert.equal((await submit(padded)).status, 200);
     assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32) })).status, 200);
     assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32), exactTarget: true })).status, 201);
 

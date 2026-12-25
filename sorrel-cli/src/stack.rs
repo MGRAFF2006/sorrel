@@ -59,19 +59,35 @@ impl Lanes {
     /// has all work of the lane below. Lanes further down do not count then, as
     /// `lane_main` already has what `id` needs of them.
     pub fn target<'a>(&'a self, id: &str) -> io::Result<&'a str> {
-        match self.below(id).first() {
+        match self.lanes.get(id).and_then(|lane| lane.parent.as_deref()) {
+            None | Some(repo::DEFAULT_LANE_ID) => Ok(repo::DEFAULT_LANE_ID),
+            // A review against `lane_main` would show the work of both.
+            Some(parent) if parent == id || !self.lanes.contains_key(parent) => {
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "lane {} builds on lane `{parent}`, which has no usable record or head; see `sorrel doctor`, or name a lane with `sorrel lane submit --target-lane`",
+                        self.name(id)
+                    ),
+                ))
+            }
             Some(parent) if !self.is_in(parent, repo::DEFAULT_LANE_ID)? => Ok(parent),
-            _ => Ok(repo::DEFAULT_LANE_ID),
+            Some(_) => Ok(repo::DEFAULT_LANE_ID),
         }
     }
 
-    /// The lanes that `id` builds on, closest first.
+    /// The lanes that `id` builds on, closest first, without `lane_main`, on
+    /// which every stack stands.
     fn below<'a>(&'a self, id: &str) -> Vec<&'a str> {
         let mut found: Vec<&str> = Vec::new();
         let mut next = self.lanes.get(id).and_then(|lane| lane.parent.as_deref());
         while let Some(parent) = next {
             // Records are files that anybody can edit.
-            if parent == id || found.contains(&parent) || !self.lanes.contains_key(parent) {
+            if parent == id
+                || parent == repo::DEFAULT_LANE_ID
+                || found.contains(&parent)
+                || !self.lanes.contains_key(parent)
+            {
                 break;
             }
             found.push(parent);
@@ -117,6 +133,9 @@ impl Lanes {
                 continue;
             }
             found.push((id, depth));
+            if id == repo::DEFAULT_LANE_ID {
+                continue;
+            }
             let mut above: Vec<_> = self
                 .lanes
                 .iter()
@@ -144,9 +163,11 @@ impl Lanes {
     /// Those that build directly on `id` and lack some of its work.
     pub fn left_behind(&self, id: &str) -> io::Result<Vec<&str>> {
         let mut behind = Vec::new();
-        for lane in self.lanes.keys() {
-            if self.target(lane)? == id
-                && id != repo::DEFAULT_LANE_ID
+        for (lane, record) in &self.lanes {
+            if id != repo::DEFAULT_LANE_ID
+                && record.parent.as_deref() == Some(id)
+                && !self.is_in(lane, repo::DEFAULT_LANE_ID)?
+                && self.target(lane)? == id
                 && self.needs_restack(lane)?
             {
                 behind.push(self.name(lane));
@@ -176,10 +197,14 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
     let mut lines = Vec::new();
     for (id, depth) in lanes.stack(&head.lane) {
         let lane = lanes.get(id)?;
-        let target = lanes.target(id)?;
+        let (target, problem) = match lanes.target(id) {
+            Ok(target) => (Some(target), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let is_main = id == repo::DEFAULT_LANE_ID;
         let integrated = !is_main && lanes.is_in(id, repo::DEFAULT_LANE_ID)?;
-        let needs_restack = !is_main && !integrated && lanes.needs_restack(id)?;
+        let needs_restack =
+            target.is_some() && !is_main && !integrated && lanes.needs_restack(id)?;
         let active = id == head.lane;
         let mut line = format!(
             "{} {}{}  {}",
@@ -191,11 +216,14 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
         if integrated {
             line.push_str("  in lane_main");
         }
-        if needs_restack {
+        if let Some(target) = target.filter(|_| needs_restack) {
             line.push_str(&format!(
                 "  needs restack ({} has moved)",
                 lanes.name(target)
             ));
+        }
+        if let Some(problem) = &problem {
+            line.push_str(&format!("  problem: {problem}"));
         }
         let mut object = json!({
             "kind": "Lane",
@@ -203,19 +231,25 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
             "name": lane.name,
             "active": active,
             "parent": lane.parent,
-            "target": (!is_main).then_some(target),
+            "target": target.filter(|_| !is_main),
             "headSnapshot": { "kind": "Snapshot", "id": lane.head.to_hex() },
             "integrated": integrated,
             "needsRestack": needs_restack,
+            "problem": problem,
         });
         if remote.is_some() {
-            let target_head = lanes.get(target)?.head.to_hex();
+            let target_head = match target {
+                Some(target) => Some(lanes.get(target)?.head.to_hex()),
+                None => None,
+            };
             let outdated = |proposal: &Value| {
-                proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
-                    || proposal["targetLane"] != target
-                    // `lane_main` moves all the time, as for lanes without a stack.
-                    || lane.parent.is_some()
-                        && proposal["targetSnapshot"] != target_head.as_str()
+                // What is in `lane_main` needs no other review.
+                !integrated
+                    && (proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
+                        || proposal["targetLane"].as_str() != target
+                        // `lane_main` moves all the time for lanes without a stack.
+                        || lane.parent.is_some()
+                            && proposal["targetSnapshot"].as_str() != target_head.as_deref())
             };
             // The Hub answers a submission with an older proposal if that fits.
             let proposal = proposals

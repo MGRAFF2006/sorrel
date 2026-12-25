@@ -75,7 +75,10 @@ async function laneSubmit(request, response, context) {
   await assertCollectionWrite(context, 'proposals', normalized);
   await assertCoreAccess(context, 'proposal.read', projectScope(context, normalized.projectId));
 
-  const targetLane = body.targetLane ?? 'lane_main';
+  // As they are stored, so that the same request finds its proposal.
+  const trimmed = (value) => (typeof value === 'string' ? value.trim() : value ?? undefined);
+  const targetLane = trimmed(body.targetLane) ?? 'lane_main';
+  const targetSnapshot = trimmed(body.targetSnapshot);
   // Prefer reusing an open/draft proposal for the same lane tip and target.
   const existing = store
     .listProposals({
@@ -90,7 +93,7 @@ async function laneSubmit(request, response, context) {
         proposal.targetLane === targetLane &&
         // Lanes of a stack ask for a review against exactly this state of the target.
         (body.exactTarget !== true ||
-          (proposal.targetSnapshot ?? null) === (body.targetSnapshot ?? null)) &&
+          proposal.targetSnapshot === targetSnapshot) &&
         (proposal.status === 'open' || proposal.status === 'draft'),
     );
 
@@ -117,7 +120,7 @@ async function laneSubmit(request, response, context) {
       sourceLane: sourceLane.trim(),
       targetLane,
       sourceSnapshot: sourceSnapshot.trim(),
-      targetSnapshot: body.targetSnapshot,
+      targetSnapshot,
       sourceBranch: body.sourceBranch ?? sourceLane.trim(),
       targetBranch: body.targetBranch ?? (targetLane === 'lane_main' ? 'main' : targetLane),
       status: open ? 'open' : 'draft',

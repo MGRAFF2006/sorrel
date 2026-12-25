@@ -352,7 +352,8 @@ lowest first, and run `sorrel stack restack`. It merges the lane below, with the
 same `--dry-run`, conflicts, `--continue` and `undo` as `sorrel merge`; no recorded
 change is rewritten. Submitting a lane that lacks work from the lane below is
 refused, since its review would show that work as removed. `--target-lane`
-compares with any lane you name.
+compares with any lane you name. The lowest lane is treated the same way with
+`lane_main`, if it was also created with `--stacked`.
 
 The relation is kept in this repository only. The Hub shows the proposals side by
 side and does not integrate them in order: integrate the lowest first.
@@ -376,8 +377,10 @@ The new directory holds the files at their paths in the workspace, and
 resolved and what the patterns left out. A manifest made for other contents than
 the snapshot has is refused, because these could import other files. Manifests of
 older versions do not say for which contents they are; `checkedDigests` is `false`
-then. `--snapshot` takes another snapshot than the last recorded one. The directory is a copy to read:
-it is no workspace, and changes there do not come back.
+then. `--snapshot` takes another snapshot than the last recorded one. Files that are
+protected as secrets are refused, also if they were recorded before that. The
+directory is a copy to read: it is no workspace, and changes there do not come
+back.
 
 ## Tools for agents (MCP)
 

@@ -155,6 +155,7 @@ fn an_integrated_lane_does_not_hold_up_new_work_below() {
     ok(root, &["merge", "two"]);
     ok(root, &["lane", "switch", "one"]);
     record(root, "one.txt", "2\n");
+    ok(root, &["stack", "restack"]);
     // It gets as far as looking for the Hub.
     let error = fail(root, &["stack", "submit"]);
     assert!(!error.contains("restack"), "{error}");
@@ -181,4 +182,40 @@ fn a_lane_does_not_fall_back_to_lanes_further_down() {
             ["three", "lane_main", false]
         ])
     );
+    // `two` needs nothing more, although `one` has moved.
+    assert_eq!(ok(root, &["stack", "restack"])["next"], json!([]));
+}
+
+#[test]
+fn the_lowest_lane_is_compared_with_the_latest_main() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "switch", "lane_main"]);
+    // Every stack stands on it, but it is part of none.
+    assert_eq!(status(root).as_array().unwrap().len(), 1);
+    record(root, "main.txt", "more\n");
+    ok(root, &["lane", "switch", "one"]);
+    assert_eq!(status(root)[0], json!(["one", "lane_main", true]));
+    let error = fail(root, &["stack", "submit"]);
+    assert!(error.contains("sorrel stack restack"), "{error}");
+}
+
+#[test]
+fn a_lane_whose_parent_is_lost_is_not_sent_to_main() {
+    let dir = stack();
+    let root = dir.path();
+    let parent = ok(root, &["stack", "status"])["lanes"][0]["id"].clone();
+    let record = format!(".sorrel/lanes/{}.json", parent.as_str().unwrap());
+    fs::remove_file(root.join(record)).unwrap();
+    for command in [
+        &["stack", "submit"][..],
+        &["stack", "restack"],
+        &["lane", "submit"],
+    ] {
+        let error = fail(root, command);
+        assert!(error.contains("no usable record or head"), "{error}");
+    }
+    let lane = ok(root, &["stack", "status"])["lanes"][0].clone();
+    assert_eq!(lane["target"], Value::Null);
+    assert!(lane["problem"].as_str().unwrap().contains("doctor"));
 }

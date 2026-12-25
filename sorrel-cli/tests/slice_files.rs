@@ -124,3 +124,31 @@ fn a_manifest_that_does_not_fit_is_refused() {
     fail(root, &args, "inside another Sorrel workspace");
     assert!(!dir.path().join("context").exists() && !root.join("inside").exists());
 }
+
+/// Recorded before it was named as a file with secrets.
+#[test]
+fn files_that_are_protected_now_are_refused() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    fs::write(
+        dir.path().join("slice.json"),
+        manifest(&[INDEX, DEP]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("secretspec.toml"),
+        "[project]\nname = \"app\"\nrevision = \"1.0\"\n\n[profiles.default]\nKEY = { description = \"key\", providers = [\"dotenv:app/src/dep.ts\"] }\n",
+    )
+    .unwrap();
+    let args = [
+        "slice",
+        "materialize",
+        "../slice.json",
+        "../context",
+        "--project-root",
+        "app",
+    ];
+    fail(root, &args, "dep.ts");
+    let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+}

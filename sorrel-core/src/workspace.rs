@@ -211,6 +211,24 @@ pub fn validate_workspace_snapshot_secrets(
     .validate_tracked_paths()
 }
 
+/// Like [`validate_workspace_snapshot_secrets`], for `paths` of a snapshot that
+/// are copied elsewhere. What the snapshot itself names as protected counts too.
+pub fn validate_copied_paths_secrets(
+    store: &impl ObjectStore,
+    root: impl AsRef<Path>,
+    snapshot: &ObjectId,
+    paths: &BTreeSet<PathBuf>,
+    secret_registry: &Path,
+) -> SnapshotResult<()> {
+    let mut selection =
+        WorkspaceSelection::load_with_registry(store, root.as_ref(), None, Some(secret_registry))?;
+    for name in PROVIDER_CONFIGS {
+        selection.add_recorded_provider_config(store, snapshot, name)?;
+    }
+    selection.tracked.clone_from(paths);
+    selection.validate_tracked_paths()
+}
+
 /// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
 /// removes files of the tentative `snapshot`. The merge may have changed the
 /// provider configuration, so what `recorded`, the snapshot to return to, names

@@ -2234,8 +2234,8 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
         "headSnapshot": { "kind": "Snapshot", "id": head_snapshot },
         "createdAt": lane.created_at,
     });
-    // Every lane goes to `lane_main` in the end.
-    if args.stacked && head.lane != repo::DEFAULT_LANE_ID {
+    // Also on `lane_main`, for the lane at the bottom of a stack.
+    if args.stacked {
         entry["parent"] = json!(head.lane);
     }
     repo::write_registry_entry(repo::LANES_DIR, &lane_id, &entry)?;

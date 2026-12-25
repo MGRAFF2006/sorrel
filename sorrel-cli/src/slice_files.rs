@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sorrel_core::{
     copy_snapshot_files, parse_object_id_hex, read_snapshot_files, restore_snapshot_to_directory,
-    FileObjectStore, InMemoryObjectStore, SnapshotError, SnapshotOptions,
+    validate_copied_paths_secrets, FileObjectStore, InMemoryObjectStore, SnapshotError,
+    SnapshotOptions,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,6 +84,15 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
     let source = parse_object_id_hex(snapshot).map_err(io::Error::other)?;
     let store =
         FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
+    // It may have been recorded before it was protected.
+    validate_copied_paths_secrets(
+        &store,
+        ".",
+        &source,
+        &keep,
+        &repo::registry_dir(repo::SECRETS_DIR),
+    )
+    .map_err(io::Error::other)?;
     let selected = InMemoryObjectStore::new();
     let options = SnapshotOptions::new("slice");
     let slice = copy_snapshot_files(&store, &source, &keep, &selected, options).map_err(
@@ -128,24 +138,28 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         "excludedFiles": manifest.excluded_files,
         "unresolvedImports": manifest.unresolved_imports,
     });
-    fs::create_dir(&destination)?;
+    // Nobody else writes to a directory with this name, so that all of it can be
+    // removed again. The destination appears when it is complete.
+    let mut name = std::ffi::OsString::from(".");
+    name.push(destination.file_name().unwrap_or_default());
+    name.push(format!(".sorrel-{}", std::process::id()));
+    let partial = destination.with_file_name(name);
+    fs::create_dir(&partial)?;
     let write = || {
-        restore_snapshot_to_directory(&selected, &slice.id, &destination)
-            .map_err(io::Error::other)?;
+        restore_snapshot_to_directory(&selected, &slice.id, &partial).map_err(io::Error::other)?;
         // Names that differ only in case are one file in some places.
-        if files_in(&destination)? != keep
-            || fs::symlink_metadata(destination.join(REPORT_FILE)).is_ok()
-        {
+        if files_in(&partial)? != keep || fs::symlink_metadata(partial.join(REPORT_FILE)).is_ok() {
             return Err(io::Error::other(
                 "the filesystem of the destination cannot keep the names of all files apart",
             ));
         }
-        repo::write_json_atomic(&destination.join(REPORT_FILE), &report)
+        repo::write_json_atomic(&partial.join(REPORT_FILE), &report)?;
+        // Fails if somebody has put files there in the meantime.
+        fs::rename(&partial, &destination)
     };
     let written = write();
     if let Err(error) = written {
-        // All of it is a copy made just now.
-        let _ = fs::remove_dir_all(&destination);
+        let _ = fs::remove_dir_all(&partial);
         return Err(error);
     }
 
