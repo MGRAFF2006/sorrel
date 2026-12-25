@@ -304,6 +304,27 @@ pub fn validate_workspace_snapshot_secrets_at(
     selection.validate_tracked_paths()
 }
 
+/// Paths that secret providers name in a directory, relative to it and in lower
+/// case. The configuration is read from `files`, and paths are resolved as if
+/// that directory were at the canonical path `at`. Names that are protected
+/// everywhere, such as `.env`, are left out.
+pub fn secret_provider_paths(
+    files: &Path,
+    at: &Path,
+    secret_registry: &Path,
+) -> SnapshotResult<BTreeSet<PathBuf>> {
+    let mut selection = WorkspaceSelection::empty(at);
+    selection.load_provider_registry(secret_registry)?;
+    for name in PROVIDER_CONFIGS {
+        if let Some(bytes) = read_optional(&files.join(name))? {
+            selection.add_provider_config(Path::new(name), &bytes)?;
+        }
+    }
+    let mut paths = selection.protected;
+    paths.retain(|path| !is_protected_environment_path(path));
+    Ok(paths)
+}
+
 fn overlay_selected_tree(
     store: &impl ObjectStore,
     base: Vec<TreeEntry>,
@@ -642,7 +663,9 @@ impl WorkspaceSelection {
                         .extension()
                         .is_some_and(|extension| extension == "json")
                     {
-                        let bytes = fs::read(&path).map_err(|error| config_io(&path, error))?;
+                        let Some(bytes) = read_optional(&path)? else {
+                            continue;
+                        };
                         let config: Value = serde_json::from_slice(&bytes)
                             .map_err(|error| config_error(&path, error))?;
                         self.json_providers(&config)?;

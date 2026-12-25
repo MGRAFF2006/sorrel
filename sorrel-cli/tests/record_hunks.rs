@@ -182,3 +182,35 @@ fn a_part_of_a_file_leaves_its_mode_change_for_later() {
     json(root, &["change", "create", "-m", "rest"]);
     assert_eq!(json(root, &["status"])["worktree"]["dirty"], false);
 }
+
+#[test]
+fn a_file_that_became_a_directory_is_not_recorded_by_hunk() {
+    let dir = edited();
+    let root = dir.path();
+    fs::remove_file(root.join("b.txt")).unwrap();
+    fs::create_dir(root.join("b.txt")).unwrap();
+    for file in ["b.txt/one", "b.txt/two"] {
+        fs::write(root.join(file), "inner\n").unwrap();
+    }
+    let head = fs::read(root.join(".sorrel/HEAD")).unwrap();
+    for (path, text) in [("b.txt", "\"b\""), ("b.txt/one", "inner")] {
+        let hunk = id_of(root, path, text);
+        let message = error(root, &["change", "create", "-m", "x", "--hunk", &hunk]);
+        assert!(message.contains("--path"), "{message}");
+    }
+    assert_eq!(fs::read(root.join(".sorrel/HEAD")).unwrap(), head);
+}
+
+#[test]
+fn a_path_spelled_differently_still_includes_its_hunks() {
+    for spelling in ["./a.txt", "."] {
+        let dir = edited();
+        let root = dir.path();
+        let middle = id_of(root, "a.txt", "middle");
+        let args = [
+            "change", "create", "-m", "x", "--hunk", &middle, "--path", spelling,
+        ];
+        json(root, &args);
+        assert!(hunks(root).iter().all(|hunk| hunk.0 != "a.txt"));
+    }
+}

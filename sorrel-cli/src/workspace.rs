@@ -302,7 +302,7 @@ pub fn enable(apply: bool) -> io::Result<Value> {
         "shared": ["objects", "lane heads", "changes index", "grants", "secret references", "remotes"],
         "local": ["HEAD", "MERGE_STATE", "stat cache", "operations", "checkpoints"],
         "git": "default directory only", "backup": "original mutable metadata, excluding objects, tmp and write.lock",
-        "recovery": "metadata publication only; no filesystem rollback", "format": SHARED_VERSION});
+        "recovery": "an interrupted command is finished or undone by the next one, files included", "format": SHARED_VERSION});
     if !apply {
         return Ok(
             json!({"command":"workspace enable", "mocked":false, "status":"preview", "compatibility":preview}),
@@ -501,17 +501,30 @@ fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Resul
     let workspaces = bindings(manifest)?;
     let path = new_root(Path::new(selector)).ok();
     let lane = repo::resolve_lane(selector).ok();
-    let id = workspaces
+    let found: Vec<_> = workspaces
         .iter()
-        .find(|(id, binding)| {
+        .filter(|(id, binding)| {
             *id == selector
                 || path.as_deref() == Some(&binding.root)
                 || lane.as_deref() == Some(&binding.lane)
         })
-        .map(|(id, _)| id)
-        .ok_or_else(|| {
-            invalid("no directory is registered under that id, lane or path; see `sorrel workspace list`")
-        })?;
+        .collect();
+    let id = match found[..] {
+        [(id, _)] => id,
+        [] => return Err(invalid(
+            "no directory is registered under that id, lane or path; see `sorrel workspace list`",
+        )),
+        _ => {
+            let found: Vec<_> = found
+                .iter()
+                .map(|(id, binding)| format!("{id} at {}", repo::display_path(&binding.root)))
+                .collect();
+            return Err(io::Error::other(format!(
+                "`{selector}` fits several directories: {}; use the id",
+                found.join(", ")
+            )));
+        }
+    };
     if id == "default" {
         return Err(invalid(
             "the default directory holds the common metadata and cannot be moved or removed",
@@ -549,6 +562,8 @@ fn check_recorded(target: &Layout, store: &sorrel_core::FileObjectStore) -> io::
         return Err(invalid("workspace HEAD disagrees with its owned lane"));
     }
     let head = sorrel_core::parse_object_id_hex(&head.snapshot).map_err(io::Error::other)?;
+    // The comparison below would not notice content the store has lost.
+    sorrel_core::validate_snapshot_restore(store, &head).map_err(io::Error::other)?;
     let preview = crate::preview::StatusPreview::new(store, &target.common.join("tmp"))?;
     let (current, unrecordable) = sorrel_core::preview_workspace_snapshot(
         &preview,
@@ -584,8 +599,10 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     let store =
         sorrel_core::FileObjectStore::open_existing(&layout.common).map_err(io::Error::other)?;
     let mut archive = None;
+    let mut started = None;
     if !missing {
         validate_link(&target)?;
+        started = Some(stamp_now(&root.join(repo::SORREL_DIR))?);
         check_recorded(&target, &store)?;
         if delete_ignored && root.join(".git").exists() {
             return Err(invalid(
@@ -604,12 +621,14 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     // there. An interruption leaves plain files.
     write_bindings(&layout.common, &mut manifest, &workspaces)?;
     let mut left = Vec::new();
-    if !missing {
+    if let Some(started) = started {
         if delete_ignored {
-            fs::remove_dir_all(root)
+            remove_older(root, started)
         } else {
-            remove_recorded_files(&target, &store).map(|paths| left = paths)
+            remove_recorded_files(&target, &store)
         }
+        .and_then(|()| finish_removal(root))
+        .map(|paths| left = paths)
         .map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -627,11 +646,87 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     )
 }
 
-/// Returns the top-level names that remain because Sorrel never recorded them.
-fn remove_recorded_files(
-    target: &Layout,
-    store: &sorrel_core::FileObjectStore,
-) -> io::Result<Vec<PathBuf>> {
+/// When a file last changed. On Unix that includes being moved or copied here.
+#[cfg(unix)]
+type Stamp = (i64, i64);
+#[cfg(not(unix))]
+type Stamp = std::time::SystemTime;
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn stamp(metadata: &fs::Metadata) -> io::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((metadata.ctime(), metadata.ctime_nsec()))
+}
+#[cfg(not(unix))]
+fn stamp(metadata: &fs::Metadata) -> io::Result<Stamp> {
+    let modified = metadata.modified()?;
+    Ok(metadata
+        .created()
+        .map_or(modified, |created| created.max(modified)))
+}
+
+/// The present by the clock and precision of the filesystem that holds `local`.
+fn stamp_now(local: &Path) -> io::Result<Stamp> {
+    // Files written just before must get an older stamp.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    stamp(
+        &tempfile::NamedTempFile::new_in(local)?
+            .as_file()
+            .metadata()?,
+    )
+}
+
+/// Deletes everything below `root` that did not change since `started`.
+fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
+    let mut directories = vec![root.to_owned()];
+    let mut files = Vec::new();
+    let mut next = 0;
+    // Look first: deleting one name of a file changes the stamp of the others.
+    while let Some(directory) = directories.get(next).cloned() {
+        next += 1;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                directories.push(entry.path());
+            } else if stamp(&metadata)? < started {
+                files.push((entry.path(), metadata.modified()?));
+            }
+        }
+    }
+    for (path, modified) in files {
+        if fs::symlink_metadata(&path)?.modified()? == modified {
+            fs::remove_file(path)?;
+        }
+    }
+    for directory in directories.iter().skip(1).rev() {
+        if fs::read_dir(directory)?.next().is_none() {
+            fs::remove_dir(directory)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the metadata and, if nothing else is left, `root`. Returns the
+/// top-level names that remain.
+fn finish_removal(root: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::remove_dir_all(root.join(repo::SORREL_DIR)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut left = fs::read_dir(root)?
+        .map(|entry| Ok(PathBuf::from(entry?.file_name())))
+        .collect::<io::Result<Vec<_>>>()?;
+    left.sort();
+    if left.is_empty() {
+        fs::remove_dir(root)?;
+    }
+    Ok(left)
+}
+
+/// Deletes the files that are recorded, and no others.
+fn remove_recorded_files(target: &Layout, store: &sorrel_core::FileObjectStore) -> io::Result<()> {
     let root = &target.binding.root;
     let head = repo::load_lane_head(&target.binding.lane)?
         .ok_or_else(|| invalid("lane has no recorded head"))?;
@@ -654,15 +749,7 @@ fn remove_recorded_files(
         &scratch,
     )
     .map_err(io::Error::other)?;
-    fs::remove_dir_all(root.join(repo::SORREL_DIR))?;
-    let mut left = fs::read_dir(root)?
-        .map(|entry| Ok(PathBuf::from(entry?.file_name())))
-        .collect::<io::Result<Vec<_>>>()?;
-    left.sort();
-    if left.is_empty() {
-        fs::remove_dir(root)?;
-    }
-    Ok(left)
+    Ok(())
 }
 
 /// Moves a linked directory, or registers the place it was already moved to.
@@ -708,6 +795,10 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     )
     .map_err(io::Error::other)?;
 
+    let registry = layout.common.join(repo::SECRETS_DIR);
+    let files = if moved_by_hand { &root } else { old };
+    let protected =
+        sorrel_core::secret_provider_paths(files, old, &registry).map_err(io::Error::other)?;
     if !moved_by_hand {
         fs::rename(old, &root).map_err(|error| {
             if error.kind() == io::ErrorKind::CrossesDevices {
@@ -719,6 +810,26 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
                 error
             }
         })?;
+    }
+    // Looked up at the new place, because links and paths may lead elsewhere now.
+    let checked = sorrel_core::secret_provider_paths(&root, &root, &registry)
+        .map_err(io::Error::other)
+        .and_then(|now| {
+            let exposed = protected
+                .iter()
+                .find(|path| !now.iter().any(|protected| path.starts_with(protected)));
+            exposed.map_or(Ok(()), |path| {
+                Err(io::Error::other(format!(
+                    "{} is protected as a secret by a provider path that would no longer lead to it at the new place; name it relative to the directory first",
+                    repo::display_path(path)
+                )))
+            })
+        });
+    if let Err(error) = checked {
+        if !moved_by_hand {
+            fs::rename(&root, old)?;
+        }
+        return Err(error);
     }
     // If this fails, the same command registers the moved directory.
     let binding = Binding {
@@ -809,4 +920,34 @@ pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
     Ok(
         json!({"command":"workspace add","mocked":false,"status":"created","workspaceId":workspace_id,"lane":lane,"path":root}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removal_keeps_what_appears_after_it_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("build/deep")).unwrap();
+        fs::write(root.join("build/deep/old"), "old").unwrap();
+        fs::write(root.join("edited"), "old").unwrap();
+        #[cfg(unix)]
+        fs::hard_link(root.join("build/deep/old"), root.join("same")).unwrap();
+        let started = stamp_now(temp.path()).unwrap();
+        fs::write(root.join("edited"), "new").unwrap();
+        fs::write(root.join("build/new"), "new").unwrap();
+        remove_older(&root, started).unwrap();
+        assert!(!root.join("build/deep").exists());
+        assert_eq!(
+            finish_removal(&root).unwrap(),
+            ["build", "edited"].map(PathBuf::from)
+        );
+
+        fs::remove_dir_all(root.join("build")).unwrap();
+        remove_older(&root, stamp_now(temp.path()).unwrap()).unwrap();
+        assert!(finish_removal(&root).unwrap().is_empty());
+        assert!(!root.exists());
+    }
 }

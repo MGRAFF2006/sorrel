@@ -97,6 +97,10 @@ fn two_lanes() -> TempDir {
 /// The record a lane switch from `before` to `after` leaves when it is killed.
 /// Call it before changing files the way the switch would.
 fn leave_record(root: &Path, before: &Value, after: &Value) {
+    leave_record_of(root, before, after, "never published");
+}
+
+fn leave_record_of(root: &Path, before: &Value, after: &Value, operation: &str) {
     let id = |head: &Value| parse_object_id_hex(head["snapshot"].as_str().unwrap()).unwrap();
     let store = FileObjectStore::open_existing(root.join(".sorrel")).unwrap();
     let saved = root.join(".sorrel/restore-saved");
@@ -106,7 +110,7 @@ fn leave_record(root: &Path, before: &Value, after: &Value) {
         record_originals(&store, root, &id(before), &id(after), &extra, &saved).unwrap();
     let record = json!({
         "version": 1, "command": "lane switch", "to": after["snapshot"],
-        "head": before, "end": {"head": after}, "files": {}, "originals": originals,
+        "head": before, "end": {"operation": operation}, "files": {}, "originals": originals,
     });
     fs::write(root.join(".sorrel/RESTORE_STATE"), record.to_string()).unwrap();
 }
@@ -151,6 +155,29 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     assert_eq!(read(root, "zz-new/mine.txt"), "mine\n");
     assert!(!root.join("zz-new/file.txt").exists());
 
+    // What was not recorded and could not go back is kept elsewhere.
+    put(root, "changed.txt", "never recorded\n");
+    leave_record(root, &main, &other);
+    put(root, "changed.txt", "edited since\n");
+    let error = fail(root, &["change", "create", "-m", "surprise"]);
+    let recovered = root.join(".sorrel/recovered");
+    let kept: Vec<_> = fs::read_dir(&recovered).unwrap().collect();
+    let [Ok(kept)] = &kept[..] else {
+        panic!("{kept:?}")
+    };
+    let name = kept.file_name().into_string().unwrap();
+    assert!(error.contains(&name), "{error}");
+    assert_eq!(read(&kept.path(), "changed.txt"), "never recorded\n");
+    assert_eq!(read(root, "changed.txt"), "edited since\n");
+    assert!(!root.join(".sorrel/restore-saved").exists());
+
+    // A command stopped before it wrote its record leaves nothing for long.
+    put(root, ".sorrel/restore-saved/copy", "private\n");
+    put(root, ".sorrel/tmp/restore-1-1", "private\n");
+    ok(root, &["status"]);
+    assert!(!root.join(".sorrel/restore-saved").exists());
+    assert!(!root.join(".sorrel/tmp/restore-1-1").exists());
+
     // Commands that run without the workspace lock stop as well.
     put(root, "changed.txt", "main\n");
     for args in [
@@ -176,7 +203,9 @@ fn a_finished_switch_only_drops_its_record() {
             &fs::read(root.join(".sorrel/heads/lane_main")).unwrap()
         ).unwrap()["snapshot"],
     });
-    leave_record(root, &main, &other);
+    let log = ok(root, &["operation", "log"]);
+    let operation = &log["operations"].as_array().unwrap()[0]["id"];
+    leave_record_of(root, &main, &other, operation.as_str().unwrap());
     let before = files(root);
     assert_eq!(ok(root, &["status"])["status"], "clean");
     assert_eq!(files(root), before);

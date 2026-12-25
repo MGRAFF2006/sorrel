@@ -1327,3 +1327,104 @@ fn a_directory_can_move_by_command_or_by_hand() {
     assert_eq!(fs::read(third.join("same.txt")).unwrap(), b"unfinished\n");
     record(&third, "finished\n");
 }
+
+#[test]
+fn an_ambiguous_name_selects_no_directory() {
+    let f = Fixture::new();
+    let list = ok(&f.main, &["workspace", "list"]);
+    let id = list["workspaces"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, entry)| entry["lane"] == f.lane.as_str())
+        .unwrap()
+        .0
+        .clone();
+    // A lane named like the id of another directory.
+    let lane = ok(&f.main, &["lane", "create", "--name", &id])["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third = f.other.with_file_name("third");
+    ok(
+        &f.main,
+        &["workspace", "add", &lane, third.to_str().unwrap()],
+    );
+    fail(&f.main, &["workspace", "remove", &id], "several");
+    assert!(f.other.exists() && third.exists());
+    ok(&f.main, &["workspace", "remove", f.other.to_str().unwrap()]);
+    assert!(!f.other.exists() && third.exists());
+}
+
+#[test]
+fn a_directory_stays_when_its_recorded_work_is_damaged() {
+    let f = Fixture::new();
+    record(&f.other, "the only copy\n");
+    let blob =
+        sorrel_core::write_blob(&sorrel_core::InMemoryObjectStore::new(), b"the only copy\n")
+            .unwrap()
+            .id
+            .to_hex();
+    fs::remove_file(f.common().join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    for options in [&[][..], &["--delete-ignored"]] {
+        fail(
+            &f.main,
+            &[&["workspace", "remove", &f.lane][..], options].concat(),
+            &blob,
+        );
+    }
+    assert_eq!(
+        fs::read(f.other.join("same.txt")).unwrap(),
+        b"the only copy\n"
+    );
+}
+
+#[test]
+fn a_move_that_would_expose_a_secret_is_refused() {
+    let f = Fixture::new();
+    let moved = f.other.with_file_name("moved");
+    let to = moved.to_str().unwrap();
+    fs::write(f.other.join("credentials.txt"), "synthetic\n").unwrap();
+    let config = f.other.join("sorrel.secrets.yml");
+    let absolute = f.other.join("credentials.txt");
+    fs::write(
+        &config,
+        format!("provider: 'dotenv:{}'\n", absolute.display()),
+    )
+    .unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, to],
+        "credentials.txt is protected",
+    );
+    assert!(!moved.exists());
+    ok(&f.other, &["status"]);
+    // Moving it by hand first makes no difference.
+    fs::rename(&f.other, &moved).unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, to],
+        "credentials.txt is protected",
+    );
+    fs::rename(&moved, &f.other).unwrap();
+
+    fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    ok(&f.main, &["workspace", "move", &f.lane, to]);
+    let explained = ok(&moved, &["path", "explain", "credentials.txt"]);
+    assert_eq!(explained["protected"], true, "{explained}");
+}
+
+/// `status` reads the registry; a pipe there must not make it wait.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_provider_registry_is_an_error() {
+    let f = Fixture::new();
+    let secrets = f.common().join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(secrets.join("pipe.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    fail(&f.main, &["status"], "regular file");
+}

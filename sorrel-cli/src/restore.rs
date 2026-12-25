@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sorrel_core::{
     parse_object_id_hex, read_snapshot_files, record_originals, replace_file,
     restore_snapshot_replacing, undo_restore, validate_snapshot_restore, write_blob,
-    FileObjectStore, ObjectId, Originals,
+    FileObjectStore, ObjectId, Original, Originals,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,6 +23,8 @@ use std::{
 pub(crate) const RESTORE_STATE_FILE: &str = "RESTORE_STATE";
 /// Unrecorded contents that RESTORE_STATE refers to.
 const SAVED_DIR: &str = "restore-saved";
+/// Unrecorded contents that could not be put back.
+const RECOVERED_DIR: &str = "recovered";
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -42,8 +44,8 @@ struct RestoreState {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum End {
-    /// This HEAD.
-    Head(repo::Head),
+    /// A HEAD, with the operation of this id.
+    Operation(String),
     /// A pending merge.
     MergeStarted,
     /// That there is no pending merge any more.
@@ -52,10 +54,9 @@ pub enum End {
 
 impl End {
     /// The HEAD `prepared` publishes.
-    pub fn head(prepared: &repo::PreparedTransition) -> io::Result<Self> {
-        let head = prepared.head().cloned();
-        head.map(Self::Head)
-            .ok_or_else(|| io::Error::other("the prepared transition does not set HEAD"))
+    #[must_use]
+    pub fn head(prepared: &repo::PreparedTransition) -> Self {
+        Self::Operation(prepared.operation_id.clone())
     }
 }
 
@@ -68,6 +69,8 @@ pub struct Undone {
     pub command: String,
     /// Paths that were changed since and therefore left alone.
     pub kept: Vec<PathBuf>,
+    /// Where the unrecorded contents went that stood at such paths before.
+    pub recovered: Option<PathBuf>,
 }
 
 fn state_path() -> PathBuf {
@@ -114,6 +117,25 @@ fn clear() -> io::Result<()> {
     }
 }
 
+/// Removes what a command left that stopped before it wrote its record or after
+/// it was done with it.
+fn remove_leftovers() -> io::Result<()> {
+    remove_saved()?;
+    let entries = match fs::read_dir(repo::sorrel_dir().join("tmp")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.file_name().to_string_lossy().starts_with("restore-")
+        {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes contents no record refers to.
 fn remove_saved() -> io::Result<()> {
     match fs::remove_dir_all(repo::sorrel_dir().join(SAVED_DIR)) {
@@ -126,14 +148,17 @@ fn remove_saved() -> io::Result<()> {
 /// metadata recovered, before reading HEAD or the working tree.
 pub fn recover() -> io::Result<Option<Undone>> {
     if !is_pending() {
+        // Not worth failing a command for.
+        let _ = remove_leftovers();
         return Ok(None);
     }
     let explain = |error: io::Error| {
         io::Error::new(
             error.kind(),
             format!(
-                "an earlier command stopped while changing the working tree and could not be undone: {error}; fix the cause and run any command again, or delete `{}` to keep the files as they are",
-                state_path().display()
+                "an earlier command stopped while changing the working tree and could not be undone: {error}; fix the cause and run any command again, or delete `{}` to keep the files as they are (first copy what you need from `{}`, which holds the unrecorded contents from before and is then removed)",
+                state_path().display(),
+                repo::sorrel_dir().join(SAVED_DIR).display()
             ),
         )
     };
@@ -145,7 +170,10 @@ pub fn recover() -> io::Result<Option<Undone>> {
     }
     let head = repo::load_head()?;
     let committed = match &state.end {
-        End::Head(after) => state.head.as_ref() != Some(after) && head.as_ref() == Some(after),
+        End::Operation(id) => repo::load_operations()
+            .map_err(explain)?
+            .iter()
+            .any(|(done, _)| done == id),
         End::MergeStarted => repo::merge_in_progress(),
         End::MergeEnded => !repo::merge_in_progress(),
     };
@@ -155,11 +183,49 @@ pub fn recover() -> io::Result<Option<Undone>> {
         return Ok(None);
     }
     let kept = undo(&state).map_err(explain)?;
+    let recovered = keep_saved(&state.originals, &kept).map_err(explain)?;
     clear().map_err(explain)?;
     Ok(Some(Undone {
         command: state.command,
         kept,
+        recovered,
     }))
+}
+
+/// Copies saved contents of paths that were not put back to a directory of
+/// their own, which is returned.
+fn keep_saved(originals: &Originals, kept: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+    let mut directory = None;
+    for path in kept {
+        let Some(Original::File {
+            blob, saved: true, ..
+        }) = originals.get(path)
+        else {
+            continue;
+        };
+        let directory = match &directory {
+            Some(directory) => directory,
+            None => {
+                let parent = own_directory(RECOVERED_DIR)?;
+                // Colons are not allowed in names everywhere.
+                let prefix = format!("{}-", repo::now_rfc3339().replace(':', ""));
+                let created = tempfile::Builder::new()
+                    .prefix(&prefix)
+                    .tempdir_in(parent)?;
+                directory.insert(created.keep())
+            }
+        };
+        let target = directory.join(path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(repo::sorrel_dir().join(SAVED_DIR).join(blob), &target)?;
+        fs::File::open(&target)?.sync_all()?;
+    }
+    if let Some(directory) = &directory {
+        sorrel_core::durability::flush_root_ancestors(directory)?;
+    }
+    Ok(directory)
 }
 
 fn undo(state: &RestoreState) -> io::Result<Vec<PathBuf>> {
@@ -188,7 +254,7 @@ pub fn switch(
     to: &ObjectId,
     prepared: repo::PreparedTransition,
 ) -> io::Result<()> {
-    let end = End::head(&prepared)?;
+    let end = End::head(&prepared);
     let files = BTreeMap::new();
     transition(store, command, (from, to), &files, end, || {
         repo::publish_prepared(prepared)
@@ -281,10 +347,17 @@ impl Undone {
             .iter()
             .map(|path| repo::display_path(path))
             .collect();
-        format!(
+        let mut text = format!(
             "these paths no longer had the content it wrote and were left as they are: {}",
             paths.join(", ")
-        )
+        );
+        if let Some(directory) = &self.recovered {
+            text.push_str(&format!(
+                "; the unrecorded contents they had before are in {}",
+                repo::display_path(directory)
+            ));
+        }
+        text
     }
 }
 

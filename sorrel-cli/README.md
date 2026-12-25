@@ -613,15 +613,17 @@ sorrel workspace move agent-b ../agent-b-review
 
 `remove` refuses while the directory has unrecorded changes or an unfinished
 merge. It deletes the recorded files and lists what it left in place, such as
-ignored build output and local secrets; `--delete-ignored` deletes that as well.
+ignored build output and local secrets; `--delete-ignored` deletes that as well,
+except files that appear or change while it runs.
 Recorded work stays on the lane, and the directory's operation log and
 checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
 already gone, `remove` only unregisters it. To hand a lane to a new directory,
 remove the old one and `workspace add` the lane again.
 
 `move` keeps unrecorded work. If you already moved the directory yourself, for
-example to another disk, the same command registers its new place. The default
-directory cannot be moved or removed.
+example to another disk, the same command registers its new place. It refuses a
+place where a secrets provider's absolute path would no longer protect the file
+it names. The default directory cannot be moved or removed.
 
 One common command lock serializes metadata operations. A typed common journal
 stages each file beside its destination and validates workspace registration,
@@ -693,11 +695,14 @@ given for other files. Look at `sorrel status` and run them again.
 
 Each file is replaced in one step, so it has either its old or its new content.
 A path with any other content was changed by someone else since: it is left alone
-and named in the message. `.sorrel/RESTORE_STATE` holds what is needed for this,
+and named in the message. If it had unrecorded contents before, these are copied
+to a new directory in `.sorrel/recovered/`, also named there; delete it when you
+no longer need it. `.sorrel/RESTORE_STATE` holds what is needed for this,
 with copies of unrecorded contents in the private `.sorrel/restore-saved/`; both
 are removed when the command is through. If undoing keeps failing, the message
 says what to fix; deleting `RESTORE_STATE` keeps the working files exactly as
-they are.
+they are. Copy what you need from `restore-saved` first, because the next command
+removes it then.
 
 On a filesystem that ignores case, a snapshot with two paths that differ only in
 case is refused before anything changes.

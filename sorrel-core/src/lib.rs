@@ -89,6 +89,7 @@ pub use workspace::{
     explain_workspace_path, explain_workspace_path_with_registry, materialize_workspace_snapshot,
     materialize_workspace_snapshot_paths, materialize_workspace_snapshot_paths_with_registry,
     materialize_workspace_snapshot_with_registry, preview_workspace_snapshot,
-    validate_workspace_snapshot_secrets, validate_workspace_snapshot_secrets_at,
-    validate_workspace_snapshot_secrets_during_merge, WorkspacePathExplanation,
+    secret_provider_paths, validate_workspace_snapshot_secrets,
+    validate_workspace_snapshot_secrets_at, validate_workspace_snapshot_secrets_during_merge,
+    WorkspacePathExplanation,
 };

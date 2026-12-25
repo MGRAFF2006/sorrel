@@ -246,8 +246,9 @@ signed desktop installers.
 - Lanes share one working directory unless you opt into separate lane
   directories (source only). These separate files; they are not a security
   sandbox.
-- Recovery covers recorded history. An interrupted file write or process crash
-  during restore can leave a partial working tree.
+- Recovery covers recorded history. On `main`, the next command also undoes a
+  switch, merge or restore that was interrupted while it changed files. In the
+  published release, and after a power loss, a partial working tree can remain.
 - The alpha Hub offers development auth for loopback demos and OIDC bearer-token
   verification, but no browser sign-in or sealed sessions. Browser sign-in and
   `sorrel login` exist only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any

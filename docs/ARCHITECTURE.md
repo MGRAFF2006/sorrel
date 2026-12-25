@@ -118,7 +118,8 @@ records a new transition and retains later history. Commands that change working
 files first record what stands at every affected path in `.sorrel/RESTORE_STATE`,
 and publish HEAD, or the start or end of a merge, last. If they fail or are killed
 before that, the old files are put back, unrecorded work included, except where
-someone else changed a path since. After undoing what a killed command did, the
+someone else changed a path since. Unrecorded contents from before that could not
+go back to such a path are copied to `.sorrel/recovered/`. After undoing what a killed command did, the
 next one goes on only if it just shows something. Power loss is not covered.
 Unknown format versions fail closed.
 There is no general migration framework yet, so alpha workspaces and Hub data
@@ -154,7 +155,8 @@ divergence parking. Default-directory Git behavior remains; linked-directory Git
 commands are refused before side effects. `workspace remove` unregisters a
 directory before it deletes the recorded files, and `workspace move` renames it
 before it updates the registration, so an interrupted run leaves either plain
-files or a directory the same command can register. There is no security sandbox
+files or a directory the same command can register. A move is refused if a file
+that a provider path protects would no longer be protected at the new place. There is no security sandbox
 and no SDK linkage. See
 [the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
@@ -216,7 +218,7 @@ contains every clean change and retains unresolved file contents. The CLI
 restores that snapshot, overlays conflict markers, and keeps the lane head
 unchanged. It leaves marker-annotated working files and `MERGE_STATE` for
 `merge --continue` or restores the pre-merge tree with `merge --abort`. An
-interrupted abort is marked there and must be finished by another abort.
+interrupted abort is undone by the next command, which keeps the merge pending.
 `MERGE_STATE` records the tentative snapshot as the tracked-file baseline, so
 incoming clean files remain tracked even when the receiving lane ignores them.
 Older merge records without that baseline fall back to HEAD.

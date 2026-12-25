@@ -111,8 +111,8 @@ off-host recovery of populated data.
 Important remaining product gaps:
 
 - Lanes keep independent heads and share one checkout unless a repository opts
-  into isolated lane directories. Hunk staging and authenticated remote agent
-  coordination remain future work. Local leases do not isolate execution or authorize writes.
+  into isolated lane directories. Authenticated remote agent coordination
+  remains future work. Local leases do not isolate execution or authorize writes.
 - Filesystem Hub integration prepares real Core candidates and conflicts,
   requires one authenticated non-author approval plus configured trusted test
   reporters bound to the exact candidate, and publishes with target CAS, a durable
@@ -230,7 +230,7 @@ dependencies and workspace Cargo commands from the repo root.
 
 1. Validate real WorkOS identity and a credentialed hosted pilot, including
    managed CLI onboarding, two-team access boundaries and backup restoration.
-2. Add hunk staging and authenticated remote agent coordination.
+2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
 4. Add a narrow MCP adapter, handoff bundles, useful stacks and materialized slices.

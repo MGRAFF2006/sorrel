@@ -789,7 +789,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     }
     // Headless commands must not create metadata. Only init and Git import
     // bootstrap a workspace; other writers require existing metadata.
-    let needsworkspace_lock = root.exists()
+    let needs_workspace_lock = root.exists()
         || matches!(
             &command,
             Commands::Init
@@ -818,7 +818,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
-    } else if needsworkspace_lock {
+    } else if needs_workspace_lock {
         Some(repo::WorkspaceLock::acquire(&root)?)
     } else {
         None
@@ -1312,14 +1312,23 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         options.message = Some(args.message.clone());
         options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base_id)];
         let mut paths = args.paths.clone();
-        let mut partial = BTreeMap::new();
-        if !args.hunks.is_empty() {
-            let (whole, some) = select_hunks(&store, &repo_id, &base_id, &args.hunks)?;
-            paths.extend(whole);
-            partial = some;
-        }
-        // A path selected as a whole includes its hunks.
-        partial.retain(|file, _| !paths.iter().any(|path| file.starts_with(path)));
+        let SelectedHunks { whole, mut partial } = if args.hunks.is_empty() {
+            SelectedHunks::default()
+        } else {
+            select_hunks(&store, &repo_id, &base_id, &args.hunks)?
+        };
+        paths.extend(whole.keys().cloned());
+        // A path selected as a whole includes its hunks. `./a` and `.` are such
+        // paths too.
+        partial.retain(|file, _| {
+            !paths.iter().any(|path| {
+                let path: PathBuf = path
+                    .components()
+                    .filter(|part| *part != std::path::Component::CurDir)
+                    .collect();
+                file.starts_with(path)
+            })
+        });
         let mut snapshot = base_id;
         if !paths.is_empty() {
             snapshot = to_io(
@@ -1337,6 +1346,19 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         }
         if !partial.is_empty() {
             snapshot = to_io(replace_snapshot_files(&store, &snapshot, &partial, options))?.id;
+        }
+        if !whole.is_empty() {
+            // These were read again.
+            let recorded = to_io(read_snapshot_files(&store, &snapshot))?;
+            if let Some((path, _)) = whole
+                .iter()
+                .find(|(path, content)| recorded.get(*path) != content.as_ref())
+            {
+                return Err(io::Error::other(format!(
+                    "{} changed while it was recorded; run `sorrel diff` again",
+                    repo::display_path(path)
+                )));
+            }
         }
         snapshot
     };
@@ -1457,22 +1479,32 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
 /// Unchanged lines shown around a change. Hunk ids depend on it.
 const DIFF_CONTEXT: usize = 3;
 
-/// Finds the hunks with these ids in the current diff. Returns paths to record
-/// as a whole, because all their hunks are selected, and the content to record
-/// for the others.
+/// What to record for selected hunks.
+#[derive(Default)]
+struct SelectedHunks {
+    /// Files with all their hunks selected, with the content that was compared,
+    /// or `None` for a deletion.
+    whole: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    /// The content to record for other files.
+    partial: restore::Contents,
+}
+
+/// Finds the hunks with these ids in the current diff.
 fn select_hunks(
     store: &FileObjectStore,
     repo_id: &str,
     base_id: &ObjectId,
     ids: &[String],
-) -> io::Result<(Vec<PathBuf>, restore::Contents)> {
-    let (current, _) = preview_worktree(store, repo_id, None, &[], None)?;
+) -> io::Result<SelectedHunks> {
+    let preview = StatusPreview::new(store, &repo::sorrel_dir().join("tmp"))?;
+    let (current, _) = preview_worktree(&preview, repo_id, None, &[], None)?;
     let base_files = to_io(read_snapshot_files(store, base_id))?;
-    let current_files = to_io(read_snapshot_files(store, &current))?;
+    let current_files = to_io(read_snapshot_files(&preview, &current))?;
+    let changes = to_io(snapshot_diff(&preview, base_id, &current))?.changes;
+    preview.close()?;
     let mut missing: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-    let mut whole = Vec::new();
-    let mut partial = BTreeMap::new();
-    for change in to_io(snapshot_diff(store, base_id, &current))?.changes {
+    let mut found = SelectedHunks::default();
+    for change in changes {
         let text = |files: &BTreeMap<PathBuf, Vec<u8>>| {
             String::from_utf8(files.get(&change.path).cloned().unwrap_or_default()).ok()
         };
@@ -1493,11 +1525,22 @@ fn select_hunks(
         if selected.is_empty() {
             continue;
         }
+        // Recording one would take along everything below the directory.
+        let replaces = base_files.keys().chain(current_files.keys()).any(|path| {
+            *path != change.path
+                && (path.starts_with(&change.path) || change.path.starts_with(path))
+        });
+        if replaces {
+            return Err(io::Error::other(format!(
+                "{name} is part of a file that became a directory or the other way round; select the replaced path with --path",
+            )));
+        }
         if selected.len() == hunks.len() {
-            whole.push(change.path);
+            let content = current_files.get(&change.path).cloned();
+            found.whole.insert(change.path, content);
         } else {
             let content = linediff::apply(&old, &selected).into_bytes();
-            partial.insert(change.path, content);
+            found.partial.insert(change.path, content);
         }
     }
     if !missing.is_empty() {
@@ -1506,7 +1549,7 @@ fn select_hunks(
             missing.into_iter().collect::<Vec<_>>().join(", ")
         )));
     }
-    Ok((whole, partial))
+    Ok(found)
 }
 
 fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
@@ -2419,7 +2462,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
             .map(|(sha, id)| (sha.clone(), Value::String(id.to_hex())))
             .collect::<serde_json::Map<String, Value>>(),
     });
-    let end = restore::End::head(&prepared)?;
+    let end = restore::End::head(&prepared);
     restore::transition(
         &store,
         "git import",

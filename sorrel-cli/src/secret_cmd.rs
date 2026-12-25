@@ -142,6 +142,14 @@ pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResul
 
     let provider = args.provider.as_deref();
     let resolved = resolve_handles(&cwd, &handles, &selected, provider).map_err(bridge_io)?;
+    // This runs without the workspace lock. Files change only while a restore
+    // is pending, so none did while the configuration was read, or it is whole.
+    if crate::restore::is_pending() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another command is changing the files; run this again when it is done",
+        ));
+    }
 
     // Strip a leading `--` if clap left it in trailing args.
     let mut command = args.command;
