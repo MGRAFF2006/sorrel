@@ -13,7 +13,7 @@ export type HubCapabilities = {
     objectStorage: 'fs' | 'memory';
   };
   auth: {
-    mode: 'dev' | 'workos' | 'oidc';
+    mode: 'dev' | 'workos' | 'oidc' | 'invite';
     /** Present when sessions are established (never WorkOS on hot path). */
     session?: 'cookie' | 'bearer' | 'none';
     browserLogin?: boolean;
@@ -31,14 +31,14 @@ export type HubCapabilities = {
 
 export type HubSessionInfo = {
   auth: {
-    mode: 'dev' | 'workos' | 'oidc';
+    mode: 'dev' | 'workos' | 'oidc' | 'invite';
     session: 'cookie' | 'bearer' | 'none';
     browserLogin?: boolean;
     cliLogin?: 'device' | 'none';
   };
   session: {
     sessionId: string;
-    authMode: 'dev' | 'workos' | 'oidc';
+    authMode: 'dev' | 'workos' | 'oidc' | 'invite';
     principal: Principal;
     idpSubject: string | null;
     expiresAt: number | null;

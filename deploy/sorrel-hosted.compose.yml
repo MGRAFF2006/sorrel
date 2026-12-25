@@ -1,4 +1,4 @@
-# Overlay for source-built WorkOS pilots; use with sorrel-server.compose.yml.
+# Overlay for source-built invite-only Hubs; use with sorrel-server.compose.yml.
 # Requires Docker Compose 2.24.4+ for port overrides.
 # Only Caddy exposes public ports. API and web ports remain on loopback.
 services:
@@ -9,9 +9,11 @@ services:
       dockerfile: sorrel-hub/Dockerfile
     environment:
       SORREL_HUB_DEPLOY: saas
-      SORREL_HUB_AUTH: workos
+      # invite: links from scripts/people.mjs. workos: AuthKit, needs the WORKOS_ values.
+      SORREL_HUB_AUTH: "${SORREL_HUB_AUTH:-workos}"
+      SORREL_HUB_PEOPLE_FILE: /app/config/people.json
       SORREL_HUB_PUBLIC_URL: "${SORREL_HUB_PUBLIC_URL:?Set the public HTTPS origin}"
-      WORKOS_COOKIE_PASSWORD: "${WORKOS_COOKIE_PASSWORD:?Set the WorkOS cookie password}"
+      WORKOS_COOKIE_PASSWORD: "${WORKOS_COOKIE_PASSWORD:-}"
       SORREL_HUB_LOCAL_DEMO: "0"
       SORREL_HUB_BOOTSTRAP_GRANTS: "0"
       SORREL_HUB_ALLOW_INSECURE_DEV_AUTH: "0"

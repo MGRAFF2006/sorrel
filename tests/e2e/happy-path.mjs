@@ -25,6 +25,7 @@ import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { runCliLogin } from './cli-login.mjs';
+import { runInviteLogin } from './invite-login.mjs';
 import { runPilotWorkflow, stopPilotWorkflow } from './pilot-workflow.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -492,6 +493,7 @@ jobs:
   log('sorrel-runners', 'exercised via CLI workflow run');
 
   await runCliLogin();
+  await runInviteLogin();
   await runPilotWorkflow();
   run('node', ['--test', 'tests/e2e/pilot-workflow-cancellation.test.mjs'], { cwd: ROOT });
   console.log('\nAll E2E checks passed.');

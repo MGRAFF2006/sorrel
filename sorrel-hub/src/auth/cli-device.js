@@ -263,7 +263,7 @@ export function createCliDeviceFlow({ cliTokens, browserAuth, now = Date.now, au
       return sendJson(response, 200, { data: { status: 'denied', label: entry.label } });
     }
     entry.state = 'approved';
-    entry.approval = { principal: { ...session.principal }, authMode: session.authMode, idpSubject: session.idpSubject };
+    entry.approval = { principal: { ...session.principal }, authMode: session.authMode, idpSubject: session.idpSubject, generation: session.generation };
     audit('cli_device.approved', { requestId: entry.requestId, principal: principalKey, label: entry.label });
     return sendJson(response, 200, { data: { status: 'approved', label: entry.label } });
   }

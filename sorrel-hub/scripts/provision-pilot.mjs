@@ -24,14 +24,20 @@ const ROLES = {
   integrator: { repo: ['proposal.integrate'] },
 };
 
+/** The identity of a WorkOS user or of a person invited with people.mjs. */
+function principalId(subject) {
+  if (subject.startsWith('user_')) return `workos:${subject}`;
+  if (/^person_[0-9a-f]{16}$/.test(subject)) return `invite:${subject}`;
+  throw new Error('subject must be a WorkOS user id (user_…) or an invited person (person_…), not an email address');
+}
+
 /** Operator-owned Core records, scoped to one invited subject and workspace. */
 export function pilotGrants({ subject, organization, project, repository, role = 'member' }) {
   if (!Object.hasOwn(ROLES, role)) throw new Error(`role must be one of ${Object.keys(ROLES).join(', ')}`);
   for (const [name, value] of Object.entries({ subject, organization, project, repository })) {
     if (typeof value !== 'string' || !/^[a-zA-Z0-9_:-]+$/.test(value) || value.includes('*')) throw new Error(`${name} must be a concrete identifier`);
   }
-  if (!subject.startsWith('user_')) throw new Error('subject must be the WorkOS user id (user_…), not an email address');
-  const principal = { kind: 'user', id: `workos:${subject}` };
+  const principal = { kind: 'user', id: principalId(subject) };
   const ids = { org: organization, project, repo: repository };
   return Object.fromEntries(Object.entries(ROLES[role]).map(([kind, capabilities]) => {
     const id = ids[kind];
@@ -72,7 +78,7 @@ export function provisionPilot(options) {
     mkdirSync(dirname(grantsPath), { recursive: true });
     atomicWrite(grantsPath, `${JSON.stringify({ ...existing, ...grants }, null, 2)}\n`, dirname(grantsPath));
   }
-  return { principal: `user:workos:${options.subject}`, records, grants, written: Boolean(options.write) };
+  return { principal: `user:${principalId(options.subject)}`, records, grants, written: Boolean(options.write) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
