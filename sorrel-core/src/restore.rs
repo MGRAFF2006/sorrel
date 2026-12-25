@@ -347,6 +347,11 @@ pub fn undo_restore(
             match look(root, path)? {
                 Found::Directory => {
                     let target = root.join(path);
+                    let is_root = path.as_os_str().is_empty();
+                    if !is_root && permission_bits(&target)? == 0o700 && mode & 0o077 != 0 {
+                        // Perhaps by an attempt to undo that stopped.
+                        restricted.push(path.clone());
+                    }
                     if permission_bits(&target)? & !mode & 0o077 != 0
                         || access(&target)? != *recorded
                     {
