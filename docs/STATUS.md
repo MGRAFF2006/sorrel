@@ -78,7 +78,11 @@ checks paths and objects before deleting files. Regression coverage is in
 [`sync.rs`](../sorrel-cli/tests/sync.rs), and
 [`workos-browser.test.js`](../sorrel-hub/test/workos-browser.test.js).
 
-**Hosted sign-in.** WorkOS browser sign-in with sealed cookies, refresh, logout,
+**Hosted sign-in.** After `v0.1.0-alpha.3`, `main` adds sign-in by a personal
+invitation link (`SORREL_HUB_AUTH=invite`): no identity provider, no passwords and
+no e-mail. An [end-to-end test](../tests/e2e/invite-login.mjs) runs two teams through
+upload, review, a trusted check, integration, expiry, sign-out and a restart.
+The release has WorkOS browser sign-in with sealed cookies, refresh, logout,
 authenticated UI gating, and an invite-only HTTPS deployment and provisioning
 path. `sorrel login <hub-url>` signs the CLI in through a device code approved
 in that browser session and stores a revocable, Hub-specific token;
@@ -108,7 +112,11 @@ configuration context):
   store was empty at the time, so this does not prove populated or authenticated
   recovery ([evidence](https://github.com/MGRAFF2006/sorrel/issues/171#issuecomment-6188394580)).
 
-Not yet verified on the live pilot: session refresh and revocation, two-team
+The pilot will move from WorkOS to invitation links; the
+[steps](GETTING_STARTED.md#move-a-hub-from-workos-to-invitations) are ready and not yet
+run. Whether a standard provider (GitHub or any OIDC provider) follows is open.
+
+Not yet verified on the live pilot: session end and revocation, two-team
 isolation, CLI upload, proposal integration with trusted reporters, and
 off-host recovery of populated data.
 
@@ -131,8 +139,8 @@ Important remaining product gaps:
   signed-in browser and stores a Hub-issued, revocable `srl_cli_` token (30 days
   by default; hashed on the Hub; a `0600` file locally on Unix) for that Hub only. CLI tokens cannot
   perform policy administration or proposal approval/integration. Covered by a
-  local root E2E with a stubbed browser session; a real invited user's WorkOS
-  sign-in and push/pull on the hosted pilot are not yet verified.
+  local root E2E; a real invited user's sign-in and push/pull on the hosted pilot
+  are not yet verified.
 - Restore preflight handles known invalid paths, missing blobs, inconsistent
   trees, ignored collisions, symlinks and Unix hardlinks. A command that fails or
   is killed while it changes working files is undone, and files edited since are
@@ -194,7 +202,7 @@ actual native grants. Authority-chain signatures remain unverified.
 
 | Area | Gap |
 | --- | --- |
-| **Production auth** | WorkOS browser sign-in with sealed sessions exists for an invite-only pilot; live refresh/revocation and two-team isolation are unverified. |
+| **Production auth** | Sign-in by invitation (`main`) and WorkOS browser sign-in exist for an invite-only pilot; live revocation and two-team isolation are unverified. There is no self-service sign-up, and no browser sign-in with GitHub or a general OIDC provider. |
 | **Format migrations** | Protocol and object stores are `v0`; unknown versions fail closed, but no general workspace/Hub migration framework is shipped. |
 | **Agents control plane** | Register/claim/active-work with leased advisory claims; no authentication, enforcement, Hub API or instruction overlays yet. |
 | **SDKs** | Minimal Hub JS client + Rust `Workspace` wrapper shipped; embedding surface (C ABI / N-API / WASM / daemon) not shipped. |
@@ -230,7 +238,7 @@ dependencies and workspace Cargo commands from the repo root.
 
 ## Next up (from roadmap)
 
-1. Validate real WorkOS identity and a credentialed hosted pilot, including
+1. Move the hosted pilot to invitation links and validate it, including
    managed CLI onboarding, two-team access boundaries and backup restoration.
 2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;

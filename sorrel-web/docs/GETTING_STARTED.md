@@ -274,9 +274,11 @@ Cloudflare Tunnel source deployments; their overlays use `!override`.
 The pilot runs containers built from source, because the hosted Compose overlay
 builds them. It is not verified with real teams yet.
 
-Register a WorkOS AuthKit application with exact callback
-`https://YOUR-HUB-HOST/api/auth/callback` and sign-out URI
-`https://YOUR-HUB-HOST/`. Configure invitations/login methods in WorkOS. Point
+People sign in with [personal links](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-hub/README.md#sign-in-by-invitation)
+that you create on the server (`SORREL_HUB_AUTH=invite`), or through WorkOS
+(`SORREL_HUB_AUTH=workos`). For WorkOS, register an AuthKit application with exact
+callback `https://YOUR-HUB-HOST/api/auth/callback` and sign-out URI
+`https://YOUR-HUB-HOST/`, and configure its login methods. Point
 the chosen hostname at the deployment host; Caddy requires ports 80/443 to serve
 HTTPS and obtain certificates. Keep the API/web ports on loopback.
 
@@ -286,8 +288,9 @@ chmod 600 deploy/.env
 mkdir -p deploy/config
 ```
 
-Edit the ignored `.env` with the hostname, matching HTTPS origin, WorkOS API
-key/client id, and a random cookie password of at least 32 characters. Keep
+Edit the ignored `.env` with the hostname, matching HTTPS origin and sign-in mode;
+for WorkOS also its API key/client id and a random cookie password of at least 32
+characters. Keep
 credentials in Bitwarden and this private file, never in tracked examples or
 issue text. Prepare the source-built images:
 
@@ -315,18 +318,28 @@ and [DNS routing](https://developers.cloudflare.com/cloudflare-one/networks/conn
 The selected operator pilot is `sorrel.humunkulud.com` on `homelab-services`,
 using its existing tunnel. Put data under the services SSD's appdata root,
 include it and private configuration in consistent backups, and verify a
-restore before invitations. Keep the public HTTPS origin for WorkOS cookies
-and callback configuration even though the tunnel-to-web connection uses HTTP.
+restore before invitations. Keep the public HTTPS origin for cookies
+and links even though the tunnel-to-web connection uses HTTP.
 
-With Hub stopped, provision an invited WorkOS subject and concrete workspace.
-Use the user's WorkOS `user_…` id, not an email address. Omit `--write` to preview
-the records first. Repeat for another subject to share the same workspace;
+Add the first person and keep the printed link for them (skip this with WorkOS):
+
+```sh
+people() {
+  dc run --rm --no-deps --user root -v "$PWD/deploy/config:/operator-config" hub \
+    node scripts/people.mjs "$@" --people-file /operator-config/people.json
+}
+people create "First Person"
+```
+
+With Hub stopped, give the person access to a concrete workspace.
+Use the printed `person_…` id, or the WorkOS `user_…` id, not an email address. Omit
+`--write` to preview the records first. Repeat for another subject to share the same workspace;
 choose different organization/project/repository ids for another team.
 
 ```sh
 dc run --rm --no-deps --user root \
   -v "$PWD/deploy/config:/operator-config" hub sh -c '
-    node scripts/provision-pilot.mjs --subject user_REPLACE \
+    node scripts/provision-pilot.mjs --subject person_REPLACE \
       --organization org_pilot --project proj_pilot --repository repo_pilot \
       --name "Pilot project" --metadata-dir /app/data/metadata \
       --grants-file /operator-config/grants.json --write &&
@@ -341,9 +354,9 @@ the default `member`, see [the steps for a second team](#add-a-second-team-and-a
 membership does not grant Sorrel access automatically. Hub mounts operator
 configuration read-only; restart it after later provisioning changes.
 
-The browser offers Sign in, then projects shared through Core grants. Cookies
-are HttpOnly, Secure, host-only and SameSite=Lax; login uses browser-bound state
-and PKCE. AuthKit seals/verifies sessions and refreshes expired access tokens.
+After signing in, the browser shows the projects shared through Core grants. Cookies
+are HttpOnly, Secure, host-only and SameSite=Lax. With WorkOS, login uses browser-bound
+state and PKCE, and AuthKit seals/verifies sessions and refreshes expired access tokens.
 Cookie-authenticated writes require the configured origin. Signing out clears
 the local cookie even when the identity provider is unavailable; in that case
 the UI distinguishes local sign-out from incomplete identity-provider sign-out.
@@ -394,8 +407,9 @@ Do not run `down --volumes` on data you intend to retain.
 
 This is how an operator prepares two-team isolation and the review → checks →
 integration path of a pilot. Run it on the Docker host in the deployment checkout,
-with the `dc` function from above. `user_A` works in the existing project and `user_B`
-is the second identity; both ids are in the WorkOS dashboard. Keep them out of issues
+with the `dc` function from above. `person_A` works in the existing project and `person_B`
+is the second identity. Create it with `people create`; `people list` shows the ids.
+With WorkOS the ids are in its dashboard. Keep them out of issues
 and screenshots. The roles need a Hub built from source that has `--role`; after updating
 the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hub hub-web`.
 
@@ -424,22 +438,22 @@ the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hu
          --grants-file /operator-config/grants.json "$@"; result=$?
        chown -R node:node /app/data /operator-config; exit $result' sh "$@"
    }
-   pilot --subject user_B --organization org_second --project proj_second --repository repo_second
+   pilot --subject person_B --organization org_second --project proj_second --repository repo_second
    ```
 
-   Check that every resource is one of the three new ids and the principal is `user_B`.
+   Check that every resource is one of the three new ids and the principal is `person_B`.
    Then run the last line again with `--write`.
 
 4. Start the Hub with `dc up -d --wait hub hub-web` and test the isolation of the teams
-   before `user_B` gets anything in the first project.
+   before `person_B` gets anything in the first project.
 
 5. For reviews and checks, stop the Hub again and add three roles, each first without
    and then with `--write`. Use the ids of the existing workspace:
 
    ```sh
-   pilot --role integrator --subject user_A --organization org_pilot --project proj_pilot --repository repo_pilot
-   pilot --role reviewer --subject user_B --organization org_pilot --project proj_pilot --repository repo_pilot
-   pilot --role reporter --subject user_B --organization org_pilot --project proj_pilot --repository repo_pilot
+   pilot --role integrator --subject person_A --organization org_pilot --project proj_pilot --repository repo_pilot
+   pilot --role reviewer --subject person_B --organization org_pilot --project proj_pilot --repository repo_pilot
+   pilot --role reporter --subject person_B --organization org_pilot --project proj_pilot --repository repo_pilot
    ```
 
    A reviewer approves but cannot push. A reporter sends test results and an integrator
@@ -447,16 +461,61 @@ the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hu
    next to the entries of other repositories if there are any:
 
    ```sh
-   SORREL_HUB_REQUIRED_CHECKS_JSON='{"repo_pilot":{"version":1,"checks":[{"id":"tests","reporter":{"type":"user","id":"workos:user_B"}}]}}'
+   SORREL_HUB_REQUIRED_CHECKS_JSON='{"repo_pilot":{"version":1,"checks":[{"id":"tests","reporter":{"type":"user","id":"invite:person_B"}}]}}'
    ```
 
-   Start the Hub again. Reports need a browser session: CLI tokens cannot send them, approve
+   The reporter is the `principalId` that `people list` shows. Start the Hub again. Reports need a browser session: CLI tokens cannot send them, approve
    or integrate.
 
 To undo it, stop the Hub, move `grants.json.before` and `.env.before` back and start it.
 Access ends with the grants. The empty second project stays in the metadata, where nobody
 can see it. Restore the backup only if data was damaged. Two logins of one person test the
 rules, but they are no independent review.
+
+#### Move a Hub from WorkOS to invitations
+
+People keep their grants, their proposals and their history, because `--as` keeps the
+WorkOS identity as their name inside Sorrel. Nobody has to sign in to WorkOS for it, and
+nothing is deleted there. Everyone has to sign in again, in the browser and with
+`sorrel login`. Run it on the Docker host in the deployment checkout, with `dc` and
+`people` from above.
+
+1. Back up, update the checkout and build. This does not change the sign-in yet:
+
+   ```sh
+   deploy/backup-pilot.sh
+   git log -1 --format=%H > deploy/config/revision.before
+   git fetch origin && git merge --ff-only origin/main
+   dc build
+   ```
+
+2. Add the people. The first keeps the WorkOS identity that is already in
+   `deploy/config/grants.json`, for example `workos:user_A`. Nothing changes for them yet:
+
+   ```sh
+   grep -o 'workos:user_[A-Za-z0-9]*' deploy/config/grants.json | sort -u
+   people create "First Person" --as workos:user_A
+   ```
+
+3. Switch. Run `cp -p deploy/.env deploy/.env.before`, then set `SORREL_HUB_AUTH=invite`
+   in `deploy/.env`. Leave the `WORKOS_` values for the way back. Then:
+
+   ```sh
+   dc config --quiet && dc up -d --wait hub hub-web
+   dc logs --since 5m hub | grep 'auth=invite'
+   ```
+
+4. Check: `/api/capabilities` reports the mode `invite`; `/api/projects` returns 401
+   without a session; the link signs in after the button and is refused the second time;
+   the existing project is there; `sorrel login https://YOUR-HUB-HOST/api` and
+   `sorrel auth status` work; the session survives `dc restart hub`.
+
+To go back, restore `deploy/.env.before` and run `dc up -d --wait hub hub-web`. WorkOS
+sign-in, its sessions and its unexpired CLI logins work as before, because the switch
+changed neither data nor grants. If the new version itself is the problem, also check out
+the commit in `deploy/config/revision.before` and run `dc build` first; that version also
+accepts CLI logins made in the meantime until they expire or are revoked on the profile
+page. People created without `--as` cannot sign in with WorkOS.
 
 ### One-command local dashboard (recommended for testing)
 
@@ -523,8 +582,8 @@ Useful Hub env vars:
   identities in development mode; Core grants are still required
 - `SORREL_HUB_BOOTSTRAP_GRANTS=1` — explicitly enable broad local demo grants
   (disabled by default)
-- `SORREL_HUB_AUTH` — `dev` (default), `workos`, or `oidc`. WorkOS adds browser
-  sign-in with sealed sessions for the invite-only pilot; `oidc` verifies
+- `SORREL_HUB_AUTH` — `dev` (default), `invite`, `workos`, or `oidc`. `invite` and
+  `workos` add browser sign-in for an invite-only Hub; `oidc` verifies
   bearer tokens only
 - `SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1` — permit dev auth/bootstrap grants on
   a non-loopback bind for an isolated demo only
@@ -608,8 +667,8 @@ Hub's “Mark as merged” only records the decision.
 
 ### Hosted Hubs and authentication
 
-The Hub verifies OIDC bearer tokens, or signs people in with WorkOS in the
-browser and with a device code in the CLI on an operator-provisioned Hub. That
+The Hub verifies OIDC bearer tokens, or signs people in with an invitation link or WorkOS
+in the browser and with a device code in the CLI on an operator-provisioned Hub. That
 hosted setup is not verified with real teams yet; do not expose a Hub to an
 untrusted network. See [`SECURITY.md`](https://github.com/MGRAFF2006/sorrel/blob/main/SECURITY.md).
 

@@ -20,8 +20,8 @@ the protocol `Principal` shape, policies reference protocol `Policy` and
 `AgentPolicy` objects, and Core grants, policy decisions, and audit events are
 kept as external references.
 
-The server has development, WorkOS, and OIDC AuthAdapters, SDK-sealed WorkOS
-browser sessions and an invite-only hosting path;
+The server has development, WorkOS, OIDC and invitation sign-in and an
+invite-only hosting path;
 see the browser login and operator provisioning settings below.
 Live credentialed deployment remains a launch gate. The alpha also
 omits merge queue behavior, hosted compute, and secret values. Two further
@@ -142,7 +142,10 @@ request data are omitted; the client response remains redacted.
   replacing the `client_id` check. See the
   [WorkOS session-token contract](https://workos.com/docs/reference/authkit/session-tokens).
 
-OIDC and WorkOS tokens must contain a finite numeric `exp` claim. Generic OIDC
+- `invite` signs people in with a personal link from the operator, without an
+  identity provider; see [sign-in by invitation](#sign-in-by-invitation).
+
+Any other value stops the start. OIDC and WorkOS tokens must contain a finite numeric `exp` claim. Generic OIDC
 also requires an `aud` claim matching its configured audience (a string or
 array of strings). Expiry retains the existing 60-second clock-skew allowance.
 Tokens without expiry are rejected.
@@ -156,8 +159,8 @@ identity and expiry, never access/refresh tokens. CLI bearer authentication stil
 works; browser login does not provision authority. Hosted startup
 (`SORREL_HUB_DEPLOY=saas`) requires operator grants and rejects demo bypasses.
 
-For an invited WorkOS subject, preview native Core grants and workspace metadata
-with `node scripts/provision-pilot.mjs --subject user_ID --organization org_ID
+For an invited person, preview native Core grants and workspace metadata
+with `node scripts/provision-pilot.mjs --subject person_ID (or user_ID for WorkOS) --organization org_ID
 --project proj_ID --repository repo_ID --metadata-dir <metadata-directory>
 --grants-file <grants-file>`. Stop Hub, repeat with `--write`, configure
 `SORREL_HUB_TRUSTED_GRANTS_FILE` and `SORREL_HUB_METADATA_DIR` to those paths,
@@ -167,6 +170,44 @@ access of a member.
 Pending browser logins are bounded to 1,000 transactions for ten minutes in one
 API instance; a restart requires starting login again. Multiple API instances
 require a shared transaction store before hosting this flow.
+
+### Sign-in by invitation
+
+`SORREL_HUB_AUTH=invite` needs `SORREL_HUB_PUBLIC_URL` (an HTTPS origin),
+`SORREL_HUB_PEOPLE_FILE` and persistent storage; otherwise the Hub does not start.
+There are no passwords, no e-mails and no sign-up. The operator runs these commands on
+the server, also while the Hub runs:
+
+| `node scripts/people.mjs …` | Effect |
+| --- | --- |
+| `create NAME` | Add a person and print their link. `--as workos:user_…` keeps an identity from WorkOS sign-in, with its grants and history. |
+| `list` | Everyone with id, principal and state; no secrets. |
+| `link PERSON` | Print a new link for the same person. The previous one stops working. |
+| `sign-out PERSON` | End all browser sessions, CLI logins and open links. |
+| `disable PERSON`, `enable PERSON` | The same and refuse new links, until enabled again. |
+
+A link looks like `<origin>/invite#srl_invite_…`. Browsers do not send the part after
+`#`, so it reaches no server or proxy log, and the page takes it out of the address bar.
+Opening it shows whose link it is; only the button signs in, so previews in mail and
+chat do not use it up. It works once, for 24 hours (`--hours`, at most 72). Whoever has
+the link can sign in as that person: send it to them alone, and use `sign-out` if it went
+elsewhere.
+
+- `POST /auth/invite` with `{ "token", "confirm": false }` returns the name; with
+  `"confirm": true` it signs in and sets the cookie `__Host-sorrel-session` (HttpOnly,
+  Secure, SameSite=Lax). It requires the configured origin. Wrong, used, replaced and
+  expired links all return `404 invalid_invite`; more than 30 of them a minute return
+  `429`, which never affects a valid link.
+- A session lasts seven days and is not extended. Signing in again replaces it.
+  `POST /auth/logout` ends it.
+- The people file and the session records contain only SHA-256 hashes of the secrets.
+  Audit lines `invite.accepted`, `invite.refused` and `browser_session.ended` name ids.
+- The principal is `user:invite:person_…`, or the one given with `--as`. Signing in
+  grants nothing; Core grants decide. `sorrel login` works as below. Its tokens end with
+  "sign out everywhere", and tokens from another sign-in mode do not work in this one.
+- If the people file is missing or damaged, requests with a session return `503`.
+- After restoring a backup, sign everyone out: it can bring back ended sessions and used
+  links.
 
 ### CLI tokens
 
@@ -212,8 +253,8 @@ advertise `auth.cliLogin: "device"` (otherwise `"none"`, and these routes return
    (`<SORREL_HUB_PUBLIC_URL>/cli/activate`), `verification_uri_complete`,
    `expires_in` (600) and `interval` (5). Each caller address may start 10
    logins a minute; at most 1,000 codes are pending (`429 slow_down`).
-2. The user opens the activation page in `sorrel-hub-ui`, signs in with the
-   existing WorkOS browser flow (which returns to the page), checks the code and
+2. The user opens the activation page in `sorrel-hub-ui`, signs in
+   (WorkOS returns to the page; invited people open their link and reload it), checks the code and
    approves or denies it. `POST /auth/cli/approve` with
    `{ "user_code", "decision": "approve" | "deny" }` requires a cookie session
    from the configured origin. The principal always comes from that session;
@@ -262,8 +303,8 @@ remain public. No credentials are returned by discovery.
 isolated local clients: absent headers act as `user:local`, and supplied acting
 headers select a development identity. Actual configured Core grants are still
 required. Set `SORREL_HUB_BOOTSTRAP_GRANTS=1` as well to provision the local demo
-read/write grants. This flag never supplies a development identity in OIDC or
-WorkOS mode.
+read/write grants. This flag never supplies a development identity in another
+sign-in mode.
 
 ### Private route capabilities
 

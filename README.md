@@ -235,7 +235,8 @@ embedding API, and signed desktop installers.
   partial working tree can remain.
 - The Hub offers development auth for loopback demos, OIDC bearer-token
   verification, and WorkOS browser sign-in with `sorrel login` for an
-  operator-provisioned, invite-only Hub. That hosted setup is not verified with
+  operator-provisioned, invite-only Hub. `main` adds personal invitation links,
+  which need no identity provider. That hosted setup is not verified with
   real teams yet. Do not expose any Hub to an untrusted network.
 - Hub "Mark as merged" only records a decision; it does not merge files.
 - Git import does not detect arbitrary credentials in history. Audit before

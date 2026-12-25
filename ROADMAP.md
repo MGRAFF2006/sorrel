@@ -9,8 +9,11 @@ changelogs record shipped work. These are future milestones, not shipped claims.
 
 ## 1. Validate an invite-only hosted pilot
 
-Finish credentialed WorkOS AuthKit validation at a real HTTPS origin: login,
-callback, expiry, refresh, logout, invitation and revoked access. Configure exact
+Move the pilot to personal invitation links and validate them at the real HTTPS
+origin: sign-in, expiry, sign-out, a new link, and revoked access. The pilot no
+longer depends on WorkOS. A standard provider (GitHub or any OIDC provider) stays an
+open decision for when teams need one; two logins of one person never count as an
+independent reviewer. Configure exact
 Core organization/project/repository grants. Test two teams through the browser
 proxy, including private metadata, counters, objects, reviews and CLI uploads.
 Exercise restart and backup restoration on the intended host. Verify actual
@@ -21,7 +24,7 @@ disposable checkout, uploads a lane and reviews recorded changes without editing
 policy JSON, signing the CLI in with `sorrel login` instead of manual bearer
 tokens.
 Desktop remote-Hub selection and secure credentials follow the verified session
-path. The old alpha artifacts do not contain new source changes.
+path.
 
 ## 2. Make daily agent work recoverable and isolated
 

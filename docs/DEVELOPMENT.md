@@ -172,7 +172,7 @@ Important Hub variables:
 | `SORREL_HUB_DATA_DIR` | Sync object/ref storage |
 | `SORREL_HUB_METADATA_DIR` | Product metadata storage |
 | `SORREL_HUB_SYNC_STORE=memory` | Ephemeral test stores |
-| `SORREL_HUB_AUTH=dev|workos|oidc` | AuthAdapter selection |
+| `SORREL_HUB_AUTH=dev|workos|oidc|invite` | AuthAdapter selection |
 | `SORREL_HUB_BOOTSTRAP_GRANTS=1` | Broad local demo grants; never production |
 | `SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1` | Allow dev auth on non-loopback for isolated demos |
 | `CONVEX_URL` | Hub-to-Convex internal URL |
