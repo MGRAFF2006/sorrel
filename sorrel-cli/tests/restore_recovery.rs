@@ -94,6 +94,12 @@ fn two_lanes() -> TempDir {
     dir
 }
 
+fn operations(root: &Path) -> usize {
+    fs::read_dir(root.join(".sorrel/operations"))
+        .unwrap()
+        .count()
+}
+
 /// The record a lane switch from `before` to `after` leaves when it is killed.
 /// Call it before changing files the way the switch would.
 fn leave_record(root: &Path, before: &Value, after: &Value) {
@@ -117,7 +123,7 @@ fn leave_record_of(root: &Path, before: &Value, after: &Value, operation: &str) 
     .unwrap();
     let record = json!({
         "version": 1, "command": "lane switch", "to": after["snapshot"],
-        "head": before, "end": {"operation": operation}, "files": {}, "originals": originals,
+        "head": before, "operations": operations(root), "end": {"operation": operation}, "files": {}, "originals": originals,
     });
     fs::write(root.join(".sorrel/RESTORE_STATE"), record.to_string()).unwrap();
 }
@@ -228,6 +234,16 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("not recorded"));
     assert_eq!(saved(root), count + 1);
+    // Or completed it and undid that.
+    put(root, "changed.txt", "a resolution\n");
+    leave_record(root, &main, &other);
+    state["end"] = json!("mergeEnded");
+    state["head"] = head(root);
+    state["operations"] = json!(operations(root) - 2);
+    fs::write(&record, state.to_string()).unwrap();
+    put(root, "changed.txt", "main\n");
+    ok(root, &["status"]);
+    assert_eq!(saved(root), count + 2);
 
     // Clearing up does not follow links.
     #[cfg(unix)]

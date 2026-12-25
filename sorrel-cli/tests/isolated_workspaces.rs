@@ -1457,6 +1457,16 @@ fn a_move_that_would_expose_a_secret_is_refused() {
         args[3],
     ];
     fail(&f.main, &args, "inside another Sorrel workspace");
+    // A link to the place is not the place.
+    #[cfg(unix)]
+    {
+        fs::rename(&f.other, &moved).unwrap();
+        let link = f.main.with_file_name("link");
+        std::os::unix::fs::symlink(&moved, &link).unwrap();
+        let args = ["workspace", "move", &f.lane, link.to_str().unwrap()];
+        fail(&f.main, &args, "contains a symlink");
+        fs::rename(&moved, &f.other).unwrap();
+    }
     // An interrupted command may be about to put another configuration back.
     let pending = f.other.join(".sorrel/RESTORE_STATE");
     fs::write(&pending, "{}").unwrap();
@@ -1481,4 +1491,9 @@ fn a_pipe_in_the_provider_registry_is_an_error() {
     assert!(made.success());
     fail(&f.main, &["status"], "regular file");
     fail(&f.main, &["secret", "list"], "regular file");
+
+    // What a broken link protected is unknown.
+    fs::remove_file(secrets.join("pipe.json")).unwrap();
+    std::os::unix::fs::symlink("gone", secrets.join("link.json")).unwrap();
+    fail(&f.main, &["change", "create", "-m", "x"], "link.json");
 }

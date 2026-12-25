@@ -731,9 +731,9 @@ impl WorkspaceSelection {
                         .extension()
                         .is_some_and(|extension| extension == "json")
                     {
-                        let Some(bytes) = read_optional(&path)? else {
-                            continue;
-                        };
+                        // A link that leads nowhere may have named a secret.
+                        let bytes = read_optional(&path)?
+                            .ok_or_else(|| config_io(&path, io::ErrorKind::NotFound.into()))?;
                         let config: Value = serde_json::from_slice(&bytes)
                             .map_err(|error| config_error(&path, error))?;
                         self.json_providers(&config)?;

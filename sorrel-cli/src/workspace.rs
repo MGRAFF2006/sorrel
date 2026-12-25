@@ -626,13 +626,17 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
                 "the directory contains a Git repository; remove `.git` yourself or leave out --delete-ignored",
             ));
         }
-        if delete_ignored {
-            if let Some(mount) = mount_below(root)? {
-                return Err(io::Error::other(format!(
-                    "another filesystem or directory is mounted at {}; unmount it first or leave out --delete-ignored",
-                    repo::display_path(&mount)
-                )));
-            }
+        // Without the option, only the metadata is deleted as a whole.
+        let doomed = if delete_ignored {
+            root.clone()
+        } else {
+            root.join(repo::SORREL_DIR)
+        };
+        if let Some(mount) = mount_below(&doomed)? {
+            return Err(io::Error::other(format!(
+                "another filesystem or directory is mounted at {}; unmount it first",
+                repo::display_path(&mount)
+            )));
         }
         archive = Some(archive_metadata(
             &layout.common,
@@ -897,6 +901,8 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
                 "the directory at the destination is not that workspace",
             ));
         }
+        canonical_directory(&root)?;
+        canonical_directory(&root.join(repo::SORREL_DIR))?;
         // Where these led before the move is unknown.
         if let Some(name) = sorrel_core::PROVIDER_CONFIGS
             .iter()

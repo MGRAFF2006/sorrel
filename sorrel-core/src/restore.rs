@@ -274,11 +274,17 @@ pub fn undo_restore(
         }
     }
 
+    // Only these get their mode back. A restore never changes that of a directory
+    // it finds, so another mode is someone's wish or that of a new directory.
+    let mut recreated = Vec::new();
     for (path, original) in originals {
-        if let Original::Directory { .. } = original {
+        if let Original::Directory { mode } = original {
             match look(root, path)? {
                 Found::Directory => {}
-                Found::Missing => create_private_dir(&safe_target_path(root, path)?)?,
+                Found::Missing => {
+                    create_private_dir(&safe_target_path(root, path)?)?;
+                    recreated.push((path, *mode));
+                }
                 Found::File(_) | Found::Blocked | Found::Other => {
                     kept.insert(path.clone());
                 }
@@ -320,18 +326,10 @@ pub fn undo_restore(
     }
     // Last, because the mode may forbid creating what belongs inside.
     #[cfg(unix)]
-    for (path, original) in originals.iter().rev() {
+    for (path, mode) in recreated.into_iter().rev() {
         use std::os::unix::fs::PermissionsExt;
-        if let Original::Directory { mode } = original {
-            // A restore leaves directories that it needs alone.
-            if !created.contains(&**path)
-                && matches!(look(root, path)?, Found::Directory)
-                && permission_bits(&root.join(path))? != *mode
-            {
-                fs::set_permissions(root.join(path), fs::Permissions::from_mode(*mode))
-                    .map_err(|source| SnapshotError::io(root.join(path), source))?;
-            }
-        }
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode))
+            .map_err(|source| SnapshotError::io(root.join(path), source))?;
     }
     Ok(kept.into_iter().collect())
 }
@@ -512,6 +510,30 @@ mod tests {
             assert_eq!(after[Path::new(path)].as_deref(), Some(content));
         }
         assert!(!after.contains_key(Path::new("same")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_directory_in_an_old_place_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = InMemoryObjectStore::new();
+        let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = tree.path();
+        let to = snapshot(&store, root);
+        put(root, &[("dir/file", "old")]);
+        let set = |mode| fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(mode));
+        set(0o755).unwrap();
+        let from = snapshot(&store, root);
+        let extra = BTreeMap::new();
+        let from = (&from, &from);
+        let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
+        fs::remove_dir_all(root.join("dir")).unwrap();
+        put(root, &[("dir/private", "new")]);
+        set(0o700).unwrap();
+        let (saved, scratch) = (saved.path(), saved.path());
+        undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert!(root.join("dir/file").exists() && root.join("dir/private").exists());
+        assert_eq!(permission_bits(&root.join("dir")).unwrap(), 0o700);
     }
 
     #[cfg(unix)]

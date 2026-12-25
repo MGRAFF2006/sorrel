@@ -4496,6 +4496,12 @@ fn pull_output(args: PullArgs) -> io::Result<CommandOutput> {
     let after_snapshot = parse_object_id_hex(&result.snapshot)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     if before_snapshot != after_snapshot {
+        // The download can take a while, and nobody has to stop working for it.
+        if worktree_is_dirty(&store, &repo_id, &before_snapshot)? {
+            return Err(io::Error::other(
+                "files changed while pulling; record them and pull again",
+            ));
+        }
         let prepared = repo::prepare_head_transition(
             &repo::Head {
                 lane: before.lane,

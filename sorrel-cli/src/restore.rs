@@ -34,6 +34,8 @@ struct RestoreState {
     command: String,
     to: String,
     head: Option<repo::Head>,
+    /// How many there were.
+    operations: usize,
     end: End,
     /// Files written after `to`: path → blob.
     files: BTreeMap<PathBuf, String>,
@@ -157,23 +159,24 @@ pub fn recover() -> io::Result<Option<Undone>> {
         return Err(explain(io::Error::other("unsupported record version")));
     }
     let head = repo::load_head()?;
+    let operations = repo::load_operations().map_err(explain)?;
+    // Starting or aborting a merge is no operation. If there were any since, an
+    // older Sorrel may have begun or ended the merge instead.
+    let undisturbed = head == state.head && operations.len() == state.operations;
     let ended = match &state.end {
-        End::Operation(id) => repo::load_operations()
-            .map_err(explain)?
-            .iter()
-            .any(|(done, _)| done == id),
-        End::MergeStarted => repo::merge_in_progress(),
-        End::MergeEnded => !repo::merge_in_progress(),
+        End::Operation(id) => operations.iter().any(|(done, _)| done == id),
+        End::MergeStarted => repo::merge_in_progress() && undisturbed,
+        End::MergeEnded => !repo::merge_in_progress() && undisturbed,
     };
-    // Starting or aborting a merge leaves HEAD alone, so if it is another one,
-    // the merge may have begun or ended by an older Sorrel instead (see below).
-    if ended && (head == state.head || matches!(state.end, End::Operation(_))) {
+    if ended {
         clear().map_err(explain)?;
         return Ok(None);
     }
     // An older Sorrel, which does not know the record, went on from there. What
     // the files hold now is recorded, but not what they held before.
-    if head != state.head {
+    let merge_ended =
+        matches!(state.end, End::MergeEnded) && !repo::merge_in_progress() && !undisturbed;
+    if head != state.head || merge_ended {
         let paths: Vec<_> = state.originals.keys().cloned().collect();
         if let Some(saved) = keep_saved(&state.originals, &paths).map_err(explain)? {
             eprintln!(
@@ -315,6 +318,7 @@ pub fn transition(
         command: command.to_owned(),
         to: to.to_hex(),
         head,
+        operations: repo::load_operations()?.len(),
         end,
         files: blobs
             .into_iter()

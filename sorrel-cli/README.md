@@ -122,7 +122,8 @@ sorrel change create -m "Fix the parser" --hunk 3f9a1c0b77de --path tests/parser
 An id names exactly that change at that place. If the file was edited since, or
 an earlier hunk was recorded, look at `diff` again; an id that is no longer in it
 stops the command and nothing is recorded. Selecting all hunks of a file is the
-same as selecting its path. Selecting some leaves a mode change for later. Binary
+same as selecting its path, except that this also works for a recorded file that a
+newer ignore rule matches. Selecting some leaves a mode change for later. Binary
 files have no hunks, so select their path.
 
 Selected additions, modifications, deletions, and executable-mode changes are
@@ -614,8 +615,8 @@ sorrel workspace move agent-b ../agent-b-review
 `remove` refuses while the directory has unrecorded changes or an unfinished
 merge. It deletes the recorded files and lists what it left in place, such as
 ignored build output and local secrets; `--delete-ignored` deletes that as well,
-except files that appear or change while it runs. It refuses while something is
-mounted in the directory.
+except files that appear or change while it runs. Nothing is
+removed while another filesystem is mounted where `remove` would delete.
 Recorded work stays on the lane, and the directory's operation log and
 checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
 already gone, `remove` only unregisters it. To hand a lane to a new directory,
