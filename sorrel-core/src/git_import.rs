@@ -671,7 +671,7 @@ mod tests {
         git(git_dir.path(), &["commit", "-m", "it holds secrets now"]);
         let store = InMemoryObjectStore::new();
         let error = import(&store).unwrap_err().to_string();
-        assert!(error.contains("examples/.env.dev.example"), "{error}");
+        assert!(error.contains(".env.dev.example"), "{error}");
         assert_eq!(store.len(), 0);
     }
 

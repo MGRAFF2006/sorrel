@@ -54,6 +54,14 @@ export function createProposalIntegration(store, options) {
     }
     return published[0] ?? DEFAULT_LANE_REFS[0];
   }
+  /** Refs whose absence decided what the inputs name, so publication checks it again. */
+  function absentRefs({ targetBranch, targetLane }, { sourceRef, sourceGeneration, targetRef }) {
+    const absent = sourceGeneration === SUBMITTED ? [sourceRef] : [];
+    const wasChosen = targetLane === DEFAULT_LANE && targetRef !== DEFAULT_LANE && (!targetBranch || targetBranch === 'main');
+    if (!wasChosen) return absent;
+    const names = targetBranch ? DEFAULT_LANE_REFS : [DEFAULT_LANE, ...DEFAULT_LANE_REFS];
+    return [...absent, ...names.filter(name => name !== targetRef)];
+  }
   function proposalInputs(proposal) {
     const provenance = lookup('proposalAuthors', proposal.id);
     if (!provenance || !proposal.authorPrincipal || provenance.principal.type !== proposal.authorPrincipal.type || provenance.principal.id !== proposal.authorPrincipal.id) {
@@ -180,10 +188,8 @@ export function createProposalIntegration(store, options) {
       store.sync.publishRef(receipt.repoId, receipt.targetRef, body.expectedTargetSnapshot, receipt.candidateSnapshot, result.closure, receipt, () => {
         context.datasetLease?.assert();
         if (result.authorityValidUntil && Date.now() >= Date.parse(result.authorityValidUntil)) throw blocked('authority lifetime changed; retry with fresh validation');
-      }, { targetGeneration: binding.inputs.targetGeneration, sourceRef: binding.inputs.sourceRef,
-        // Without them the ref must still not exist.
-        ...(binding.inputs.sourceGeneration === SUBMITTED ? {} : { sourceSnapshot: binding.inputs.sourceSnapshot, sourceGeneration: binding.inputs.sourceGeneration }),
-        authorityValidUntil: result.authorityValidUntil });
+      }, { targetGeneration: binding.inputs.targetGeneration, sourceRef: binding.inputs.sourceRef, sourceSnapshot: binding.inputs.sourceSnapshot, sourceGeneration: binding.inputs.sourceGeneration,
+        absentRefs: absentRefs(proposal, binding.inputs), authorityValidUntil: result.authorityValidUntil });
       options.integrationFault?.('ref');
       const outcome = finish(operation, receipt).outcome;
       options.integrationFault?.('metadata');

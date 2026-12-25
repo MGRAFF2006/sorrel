@@ -160,7 +160,8 @@ export async function acquireDatasetWriter(roots) {
         if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error('write is outside its root');
         return path.join(canonicalRoot, relative);
       };
-      const nativeGuard = guard ? { ...guard, target: { ...guard.target, path: inside(guard.target.path) }, source: { ...guard.source, path: inside(guard.source.path) } } : undefined;
+      const locate = ref => ref && { ...ref, path: inside(ref.path) };
+      const nativeGuard = guard ? { ...guard, target: locate(guard.target), source: locate(guard.source), absent: guard.absent.map(inside) } : undefined;
       const injected = fault?.target === path.resolve(target) ? fault.stage : undefined;
       if (injected) fault = undefined;
       const content = Buffer.from(bytes);

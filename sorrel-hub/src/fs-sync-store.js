@@ -239,7 +239,9 @@ export class FsRepoSyncStore {
       beforeRename?.();
     }, publication ? {
       target: { path: this.#refPath(repoId, name), snapshot: expected, generation: publication.targetGeneration },
-      source: { path: this.#refPath(repoId, publication.sourceRef), snapshot: publication.sourceSnapshot, generation: publication.sourceGeneration },
+      source: publication.absentRefs.includes(publication.sourceRef) ? null
+        : { path: this.#refPath(repoId, publication.sourceRef), snapshot: publication.sourceSnapshot, generation: publication.sourceGeneration },
+      absent: publication.absentRefs.map(ref => this.#refPath(repoId, ref)),
       authorityValidUntil: publication.authorityValidUntil,
     } : undefined);
   }

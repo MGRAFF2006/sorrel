@@ -1103,7 +1103,16 @@ pub(crate) fn is_protected_environment_path(path: &Path) -> bool {
     path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|name| {
             let name = name.to_ascii_lowercase();
-            name == ".env" || (name.starts_with(".env.") && !name.ends_with(".example"))
+            let is_example = |rest: &str| {
+                rest == "example"
+                    || rest
+                        .strip_suffix(".example")
+                        .is_some_and(|name| !name.is_empty())
+            };
+            name == ".env"
+                || name
+                    .strip_prefix(".env.")
+                    .is_some_and(|rest| !is_example(rest))
         })
     })
 }

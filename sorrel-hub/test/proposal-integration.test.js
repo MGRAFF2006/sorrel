@@ -594,10 +594,10 @@ test('a default submission integrates its snapshot into the ref the CLI publishe
   assert.deepEqual(f.sync.listRefs('repo_test').map(ref => ref.name).sort(), ['HEAD', 'source']);
 });
 
-test('publication refuses a source ref that appears after the last evaluation', async t => {
+for (const [what, name] of [['a source ref', 'lane_feature'], ['another ref for the default lane', 'HEAD']]) test(`publication refuses ${what} that appears after the last evaluation`, async t => {
   const f = await fixture(t, { integrationFault: stage => { if (stage === 'journal') appear(); } });
-  const appear = () => fs.writeFileSync(path.join(f.data, 'repo_test/refs/lane_feature'),
-    JSON.stringify({ name: 'lane_feature', snapshot: f.ids.target, generation: 'new' }));
+  const appear = () => fs.writeFileSync(path.join(f.data, 'repo_test/refs', name),
+    JSON.stringify({ name, snapshot: f.ids.target, generation: 'new' }));
   const review = reviewWith(f);
   const endpoint = await review.submit();
   const b = await review.ready(endpoint);
