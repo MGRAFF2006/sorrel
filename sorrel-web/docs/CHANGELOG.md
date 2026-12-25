@@ -32,8 +32,8 @@ Hub that integrates a reviewed proposal only after an approval and trusted tests
 
 ### Before you upgrade
 
-- Back up `.sorrel/` and Hub data. Formats are still `v0`, without a general
-  migration path.
+- Back up `.sorrel/` and Hub data. Formats are `v0`, and `v1` for
+  workspaces with separate lane directories, without a general migration path.
 - `sorrel lane create` needs `--name`.
 - Update every client of a repository before turning on separate lane
   directories (`sorrel workspace enable --apply`). `v0.1.0-alpha.2` does not
@@ -43,7 +43,8 @@ Hub that integrates a reviewed proposal only after an approval and trusted tests
 - A local demo Hub also needs `SORREL_HUB_LOCAL_DEMO=1`, which the old Compose
   file does not pass on. The Hub web server listens on loopback unless `HOST` is
   set.
-- Hub grants need an explicit `effect` and `resource`, and reading projects,
+- Hub grants need an explicit `effect` and either `resource` or `resources`, and
+  reading projects,
   proposals and comments now needs
   [grants too](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-hub/README.md#private-route-capabilities).
 - Secret grants recorded by `v0.1.0-alpha.2` no longer count; create them again
