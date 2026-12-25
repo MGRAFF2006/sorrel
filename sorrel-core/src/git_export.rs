@@ -177,8 +177,11 @@ pub struct GitExportOptions {
     pub branch: String,
     /// Tip snapshot to export (inclusive ancestors).
     pub tip_snapshot: ObjectId,
-    /// Git SHA → snapshot id of commits exported or imported before. Those that
-    /// exist at the destination are reused instead of written again.
+    /// Optional snapshot id → existing Git SHA map (skip re-export).
+    pub snapshot_to_git: BTreeMap<ObjectId, String>,
+    /// Git SHA → snapshot id of commits exported or imported before, possibly
+    /// several for a snapshot. Those that exist at the destination and fit its
+    /// history are reused instead of written again.
     pub known_commits: BTreeMap<String, ObjectId>,
     /// When true, create the destination repo with `git init` if missing.
     pub init_if_missing: bool,
@@ -192,6 +195,7 @@ impl GitExportOptions {
             git_path: git_path.into(),
             branch: "main".to_owned(),
             tip_snapshot,
+            snapshot_to_git: BTreeMap::new(),
             known_commits: BTreeMap::new(),
             init_if_missing: true,
         }
@@ -218,6 +222,8 @@ pub struct ExportResult {
     pub commits: Vec<ExportedCommit>,
     /// Git SHA of the tip commit after export.
     pub head_git_sha: String,
+    /// Updated snapshot → Git SHA map (includes reused entries).
+    pub snapshot_to_git: BTreeMap<ObjectId, String>,
     /// Git SHA → snapshot id for every known commit, including
     /// [`GitExportOptions::known_commits`]. A snapshot has several commits when
     /// repositories hold different ones for it.
@@ -267,14 +273,19 @@ pub fn git_export_recorded(
         open_or_init_repository(&options.git_path, &options.branch, options.init_if_missing)?;
     let ordered = topological_ancestors(store, options.tip_snapshot)?;
 
-    let mut exported = commits_at_destination(&repo, &options.branch, &options.known_commits)?;
+    let known = KnownCommits::find(&repo, &options)?;
+    let mut exported: BTreeMap<ObjectId, git2::Oid> = BTreeMap::new();
+    let mut snapshot_to_git = options.snapshot_to_git;
     let mut git_to_snapshot = options.known_commits;
     let mut commits = Vec::with_capacity(ordered.len());
     let mut tree_cache: BTreeMap<ObjectId, git2::Oid> = BTreeMap::new();
 
     for snapshot_id in ordered {
-        if let Some(existing) = exported.get(&snapshot_id) {
-            let snapshot = read_snapshot(store, &snapshot_id)?;
+        let snapshot = read_snapshot(store, &snapshot_id)?;
+        if let Some(existing) = known.reusable(&repo, &snapshot, &exported)? {
+            exported.insert(snapshot_id, existing);
+            snapshot_to_git.insert(snapshot_id, existing.to_string());
+            git_to_snapshot.insert(existing.to_string(), snapshot_id);
             commits.push(ExportedCommit {
                 snapshot_id,
                 git_sha: existing.to_string(),
@@ -284,7 +295,6 @@ pub fn git_export_recorded(
             continue;
         }
 
-        let snapshot = read_snapshot(store, &snapshot_id)?;
         let tree = read_tree(store, &snapshot.root_tree.id)?;
         let git_tree = export_tree(store, &repo, &tree, &mut tree_cache)?;
 
@@ -308,6 +318,7 @@ pub fn git_export_recorded(
         )?;
         let git_sha = commit_oid.to_string();
         exported.insert(snapshot_id, commit_oid);
+        snapshot_to_git.insert(snapshot_id, git_sha.clone());
         git_to_snapshot.insert(git_sha.clone(), snapshot_id);
         commits.push(ExportedCommit {
             snapshot_id,
@@ -328,6 +339,7 @@ pub fn git_export_recorded(
     let result = ExportResult {
         commits,
         head_git_sha,
+        snapshot_to_git,
         git_to_snapshot,
         branch: options.branch,
     };
@@ -389,37 +401,73 @@ fn open_repository(path: &Path) -> GitExportResult<Option<git2::Repository>> {
     Ok(Some(repo))
 }
 
-/// The commit in `repo` for each known snapshot that has one. If there are
-/// several, one that `branch` contains is chosen, so the export continues it.
-fn commits_at_destination(
-    repo: &git2::Repository,
-    branch: &str,
-    known: &BTreeMap<String, ObjectId>,
-) -> GitExportResult<BTreeMap<ObjectId, git2::Oid>> {
-    let tip = repo
-        .find_reference(&branch_ref_name(branch)?)
-        .and_then(|reference| reference.peel_to_commit())
-        .ok()
-        .map(|commit| commit.id());
-    let on_branch = |oid: git2::Oid| -> GitExportResult<bool> {
-        Ok(match tip {
-            Some(tip) => tip == oid || repo.graph_descendant_of(tip, oid)?,
-            None => false,
-        })
-    };
-    let mut commits: BTreeMap<ObjectId, git2::Oid> = BTreeMap::new();
-    for (sha, snapshot_id) in known {
-        let Ok(oid) = git2::Oid::from_str(sha) else {
-            continue;
-        };
-        if repo.find_commit(oid).is_err() {
-            continue;
+/// Commits at the destination that already stand for a snapshot. There can be
+/// several, since repositories may hold different commits for the same one.
+struct KnownCommits {
+    candidates: BTreeMap<ObjectId, Vec<git2::Oid>>,
+    tip: Option<git2::Oid>,
+}
+
+impl KnownCommits {
+    fn find(repo: &git2::Repository, options: &GitExportOptions) -> GitExportResult<Self> {
+        let mut candidates: BTreeMap<ObjectId, Vec<git2::Oid>> = BTreeMap::new();
+        let mapped = options.snapshot_to_git.iter().map(|(id, sha)| (sha, id));
+        for (sha, snapshot_id) in mapped.chain(&options.known_commits) {
+            if let Ok(oid) = git2::Oid::from_str(sha) {
+                if repo.find_commit(oid).is_ok() {
+                    candidates.entry(*snapshot_id).or_default().push(oid);
+                }
+            }
         }
-        if !commits.contains_key(snapshot_id) || on_branch(oid)? {
-            commits.insert(*snapshot_id, oid);
-        }
+        let tip = repo
+            .find_reference(&branch_ref_name(&options.branch)?)
+            .and_then(|reference| reference.peel_to_commit())
+            .ok()
+            .map(|commit| commit.id());
+        Ok(Self { candidates, tip })
     }
-    Ok(commits)
+
+    /// The commit to use for `snapshot`, whose parents are in `exported`. One
+    /// that continues other commits than those is only right if the branch
+    /// already contains it.
+    fn reusable(
+        &self,
+        repo: &git2::Repository,
+        snapshot: &Snapshot,
+        exported: &BTreeMap<ObjectId, git2::Oid>,
+    ) -> GitExportResult<Option<git2::Oid>> {
+        let Some(candidates) = self.candidates.get(&snapshot.id) else {
+            return Ok(None);
+        };
+        let mut fitting = Vec::new();
+        for oid in candidates {
+            let parents: Vec<_> = repo.find_commit(*oid)?.parent_ids().collect();
+            let fits = snapshot
+                .parents
+                .iter()
+                .filter_map(|parent| exported.get(&parent.id))
+                .all(|parent| parents.contains(parent));
+            if fits {
+                fitting.push(*oid);
+            }
+        }
+        if let [only] = fitting[..] {
+            return Ok(Some(only));
+        }
+        let choices = if fitting.is_empty() {
+            candidates
+        } else {
+            &fitting
+        };
+        if let Some(tip) = self.tip {
+            for oid in choices {
+                if *oid == tip || repo.graph_descendant_of(tip, *oid)? {
+                    return Ok(Some(*oid));
+                }
+            }
+        }
+        Ok(fitting.first().copied())
+    }
 }
 
 /// Completes or discards an export that was killed while it moved the branch
@@ -661,6 +709,15 @@ fn update_branch(
     let mut moved = false;
     let published = (|| {
         refuse_branch_in_use(repo, &refname)?;
+        // `git switch` waits for the index lock; `git symbolic-ref` does not.
+        if let Some((_, moves_with_branch)) = &index {
+            if (resolve_ref_name(repo, "HEAD")? == refname) != *moves_with_branch {
+                return Err(git2::Error::from_str(
+                    "the checkout switched branches during the export; run it again",
+                )
+                .into());
+            }
+        }
         move_branch(repo, &refname, current, oid)?;
         moved = true;
         #[cfg(test)]
@@ -1916,6 +1973,30 @@ mod tests {
         git_export(&store, options).unwrap();
         assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
         assert_eq!(git_out(dest.path(), &["show", ":a.txt"]), "two\n");
+    }
+
+    #[test]
+    fn a_checkout_that_changes_branch_meanwhile_stops_the_export() {
+        let (store, dest, options) = exported_once();
+        git(dest.path(), &["branch", "other"]);
+        for (from, to) in [("main", "other"), ("other", "main")] {
+            let set_head = |branch: &str| {
+                let target = format!("refs/heads/{branch}");
+                git(dest.path(), &["symbolic-ref", "HEAD", &target]);
+            };
+            set_head(from);
+            let before = git_out(dest.path(), &["rev-parse", "main"]);
+            let error = git_export_recorded(&store, options.clone(), false, |_| {
+                set_head(to);
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("switched branches"), "{error}");
+            assert_eq!(git_out(dest.path(), &["rev-parse", "main"]), before);
+            assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
+        }
+        git_export(&store, options).unwrap();
+        assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
     }
 
     #[test]
