@@ -301,7 +301,16 @@ pub fn undo_restore(
             continue;
         };
         let id: ObjectId = parse_object_id(blob)?;
-        let restore = match look(root, path)? {
+        let found = look(root, path)?;
+        // A restore keeps who may read and write a file. If that is different
+        // now, someone changed it since.
+        let mode = match &found {
+            Found::File(_) => {
+                permission_bits(&safe_target_path(root, path)?)? & !0o111 | mode & 0o111
+            }
+            _ => *mode,
+        };
+        let restore = match found {
             // A restore never leaves a path missing that it writes over.
             Found::Missing => !new.files.contains_key(path),
             Found::File(current) => blob_id(&current) == id || written(path, &current),
@@ -322,7 +331,7 @@ pub fn undo_restore(
             read_blob(store, &id)?.content
         };
         let target = safe_target_path(root, path)?;
-        replace_file_with_mode(&target, &content, FileMode::Exact(*mode), scratch)?;
+        replace_file_with_mode(&target, &content, FileMode::Exact(mode), scratch)?;
     }
     // Last, because the mode may forbid creating what belongs inside.
     #[cfg(unix)]
@@ -514,26 +523,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_new_directory_in_an_old_place_keeps_its_mode() {
+    fn permissions_restricted_since_stay_restricted() {
         use std::os::unix::fs::PermissionsExt;
         let store = InMemoryObjectStore::new();
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
         let to = snapshot(&store, root);
-        put(root, &[("dir/file", "old")]);
-        let set = |mode| fs::set_permissions(root.join("dir"), fs::Permissions::from_mode(mode));
-        set(0o755).unwrap();
+        put(root, &[("dir/file", "old"), ("secret", "old")]);
+        let set =
+            |path, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode));
+        set("dir", 0o755).unwrap();
+        set("secret", 0o644).unwrap();
         let from = snapshot(&store, root);
         let extra = BTreeMap::new();
         let from = (&from, &from);
         let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
         fs::remove_dir_all(root.join("dir")).unwrap();
         put(root, &[("dir/private", "new")]);
-        set(0o700).unwrap();
+        set("dir", 0o700).unwrap();
+        set("secret", 0o600).unwrap();
         let (saved, scratch) = (saved.path(), saved.path());
         undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
         assert!(root.join("dir/file").exists() && root.join("dir/private").exists());
         assert_eq!(permission_bits(&root.join("dir")).unwrap(), 0o700);
+        assert_eq!(permission_bits(&root.join("secret")).unwrap(), 0o600);
     }
 
     #[cfg(unix)]
@@ -562,7 +575,7 @@ mod tests {
 
         let outside = TempDir::new().unwrap();
         put(outside.path(), &[("file", "new")]);
-        set("run", 0o644);
+        set("run", 0o600);
         set("private", 0o700);
         fs::remove_dir_all(root.join("private")).unwrap();
         fs::remove_dir_all(root.join("dir")).unwrap();

@@ -616,7 +616,7 @@ sorrel workspace move agent-b ../agent-b-review
 merge. It deletes the recorded files and lists what it left in place, such as
 ignored build output and local secrets; `--delete-ignored` deletes that as well,
 except files that appear or change while it runs. Nothing is
-removed while another filesystem is mounted where `remove` would delete.
+removed while something is mounted in the directory.
 Recorded work stays on the lane, and the directory's operation log and
 checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
 already gone, `remove` only unregisters it. To hand a lane to a new directory,

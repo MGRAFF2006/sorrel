@@ -1215,7 +1215,7 @@ fn removing_a_directory_frees_its_lane_and_keeps_what_was_never_recorded() {
     let other = f.other.to_str().unwrap();
     fs::create_dir(f.other.join("src")).unwrap();
     fs::write(f.other.join("src/work.txt"), "recorded\n").unwrap();
-    fs::write(f.other.join(".sorrelignore"), "local/\n").unwrap();
+    fs::write(f.other.join(".sorrelignore"), "local/\n*.odd\n").unwrap();
     ok(&f.other, &["change", "create", "-m", "work"]);
     ok(&f.other, &["checkpoint", "create", "tip"]);
     let tip = head(&f.other)["snapshot"].clone();
@@ -1242,8 +1242,18 @@ fn removing_a_directory_frees_its_lane_and_keeps_what_was_never_recorded() {
 
     fs::create_dir(f.other.join("local")).unwrap();
     fs::write(f.other.join("local/notes.txt"), "only here\n").unwrap();
+    // Not every name is UTF-8.
+    #[cfg(target_os = "linux")]
+    let odd = f
+        .other
+        .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff.odd"));
+    #[cfg(not(target_os = "linux"))]
+    let odd = f.other.join("x.odd");
+    fs::write(&odd, "").unwrap();
     let removed = ok(&f.main, &["workspace", "remove", other]);
-    assert_eq!(removed["leftInPlace"], json!(["local"]));
+    assert_eq!(removed["leftInPlace"][0], "local");
+    assert_eq!(removed["leftInPlace"].as_array().unwrap().len(), 2);
+    fs::remove_file(odd).unwrap();
     assert_eq!(
         fs::read(f.other.join("local/notes.txt")).unwrap(),
         b"only here\n"
@@ -1465,6 +1475,12 @@ fn a_move_that_would_expose_a_secret_is_refused() {
         std::os::unix::fs::symlink(&moved, &link).unwrap();
         let args = ["workspace", "move", &f.lane, link.to_str().unwrap()];
         fail(&f.main, &args, "contains a symlink");
+        let manifest = moved.join(".sorrel/manifest.json");
+        fs::rename(&manifest, moved.join(".sorrel/aside")).unwrap();
+        std::os::unix::fs::symlink("aside", &manifest).unwrap();
+        let args = ["workspace", "move", &f.lane, to];
+        fail(&f.main, &args, "contains a symlink");
+        fs::rename(moved.join(".sorrel/aside"), &manifest).unwrap();
         fs::rename(&moved, &f.other).unwrap();
     }
     // An interrupted command may be about to put another configuration back.

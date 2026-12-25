@@ -34,6 +34,16 @@ struct Link {
     workspace_id: String,
     common_dir: PathBuf,
 }
+impl Link {
+    fn of(layout: &Layout) -> Self {
+        Self {
+            schema_version: LINK_VERSION.to_owned(),
+            repo_id: layout.repo_id.clone(),
+            workspace_id: layout.id.clone(),
+            common_dir: layout.common.clone(),
+        }
+    }
+}
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -169,14 +179,7 @@ pub(crate) fn validate_link(layout: &Layout) -> io::Result<()> {
     }
     if layout.id != "default" {
         let link: Link = serde_json::from_slice(&fs::read(local.join(repo::MANIFEST_FILE))?)?;
-        if link
-            != (Link {
-                schema_version: LINK_VERSION.to_owned(),
-                repo_id: layout.repo_id.clone(),
-                workspace_id: layout.id.clone(),
-                common_dir: layout.common.clone(),
-            })
-        {
+        if link != Link::of(layout) {
             return Err(invalid("invalid or stale workspace link"));
         }
     }
@@ -626,13 +629,8 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
                 "the directory contains a Git repository; remove `.git` yourself or leave out --delete-ignored",
             ));
         }
-        // Without the option, only the metadata is deleted as a whole.
-        let doomed = if delete_ignored {
-            root.clone()
-        } else {
-            root.join(repo::SORREL_DIR)
-        };
-        if let Some(mount) = mount_below(&doomed)? {
+        // Even recorded files there belong to more than this workspace.
+        if let Some(mount) = mount_below(root)? {
             return Err(io::Error::other(format!(
                 "another filesystem or directory is mounted at {}; unmount it first",
                 repo::display_path(&mount)
@@ -649,7 +647,7 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     // From here on the directory belongs to nobody, and nothing recorded is only
     // there. An interruption leaves plain files.
     write_bindings(&layout.common, &mut manifest, &workspaces)?;
-    let mut left = Vec::new();
+    let mut left: Vec<PathBuf> = Vec::new();
     if let Some((started, directory)) = started {
         if delete_ignored {
             remove_older(root, &directory, started)
@@ -668,6 +666,7 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
             )
         })?;
     }
+    let left: Vec<_> = left.iter().map(|name| repo::display_path(name)).collect();
     Ok(
         json!({"command":"workspace remove","mocked":false,"status":"removed",
         "workspaceId":target.id,"lane":target.binding.lane,"path":root,"wasMissing":missing,
@@ -876,7 +875,7 @@ fn is_directory_of(target: &Layout, root: &Path) -> bool {
     fs::read(root.join(repo::SORREL_DIR).join(repo::MANIFEST_FILE))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Link>(&bytes).ok())
-        .is_some_and(|link| link.workspace_id == target.id && link.common_dir == target.common)
+        .is_some_and(|link| link == Link::of(target))
 }
 
 /// Moves a linked directory, or registers the place it was already moved to.
@@ -903,6 +902,7 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
         }
         canonical_directory(&root)?;
         canonical_directory(&root.join(repo::SORREL_DIR))?;
+        repo::validate_metadata_path(&root.join(repo::SORREL_DIR), Path::new(repo::MANIFEST_FILE))?;
         // Where these led before the move is unknown.
         if let Some(name) = sorrel_core::PROVIDER_CONFIGS
             .iter()
