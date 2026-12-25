@@ -2106,16 +2106,16 @@ fn load_head_raw() -> io::Result<Option<Head>> {
     let value: Value = serde_json::from_slice(&bytes)?;
     let lane = value
         .get("lane")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_LANE_ID)
-        .to_owned();
-    if !is_lane_id_syntax(&lane) {
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_LANE_ID.into());
+    let Some(lane) = lane.as_str().filter(|lane| is_lane_id_syntax(lane)) else {
         return Err(invalid_record(&format!(
-            "`{}` names lane {lane:?}, which is not a lane id; set its \"lane\" to {DEFAULT_LANE_ID:?} or to an id from `{}`",
+            "`{}` names lane {lane}, which is not a lane id; set its \"lane\" to {DEFAULT_LANE_ID:?} or to an id from `{}`",
             path.display(),
             registry_dir(LANES_DIR).display()
         )));
-    }
+    };
+    let lane = lane.to_owned();
     let snapshot = value
         .get("snapshot")
         .and_then(Value::as_str)

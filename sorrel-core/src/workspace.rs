@@ -211,9 +211,11 @@ pub fn validate_workspace_snapshot_secrets(
     .validate_tracked_paths()
 }
 
-/// Like [`validate_workspace_snapshot_secrets`], for undoing a merge that left
-/// provider configuration unparseable: such a file is replaced by its version
-/// in the `recorded` snapshot, or ignored if that has none.
+/// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
+/// removes files of the tentative `snapshot`. The merge may have changed the
+/// provider configuration or left it unparseable, so what `recorded`, the
+/// snapshot to return to, names as protected counts as well. Only files that
+/// exist can be lost; the others do not matter.
 pub fn validate_workspace_snapshot_secrets_during_merge(
     store: &impl ObjectStore,
     root: impl AsRef<Path>,
@@ -224,22 +226,21 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
     let root = root.as_ref();
     let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
     let mut selection = WorkspaceSelection::empty(&root);
+    let recorded = read_tree(store, &read_snapshot(store, recorded)?.root_tree.id)?;
     for name in PROVIDER_CONFIGS {
-        let Some(bytes) = read_optional(&root.join(name))? else {
-            continue;
-        };
-        match selection.add_provider_config(Path::new(name), &bytes) {
-            Err(SnapshotError::WorkspaceConfiguration { .. }) => {
-                let tree = read_snapshot(store, recorded)?.root_tree.id;
-                let entry = read_tree(store, &tree)?.entries.into_iter().find(|entry| {
-                    entry.entry_type == EntryType::File && entry.path == Path::new(name)
-                });
-                if let Some(entry) = entry {
-                    let blob = crate::read_blob(store, &entry.object.id)?;
-                    selection.add_provider_config(Path::new(name), &blob.content)?;
-                }
+        if let Some(bytes) = read_optional(&root.join(name))? {
+            match selection.add_provider_config(Path::new(name), &bytes) {
+                Err(SnapshotError::WorkspaceConfiguration { .. }) => {}
+                result => result?,
             }
-            result => result?,
+        }
+        let entry = recorded
+            .entries
+            .iter()
+            .find(|entry| entry.entry_type == EntryType::File && entry.path == Path::new(name));
+        if let Some(entry) = entry {
+            let blob = crate::read_blob(store, &entry.object.id)?;
+            selection.add_provider_config(Path::new(name), &blob.content)?;
         }
     }
     selection.load_provider_registry(secret_registry)?;
@@ -250,6 +251,9 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
         &mut selection.tracked,
         &mut selection.tracked_directories,
     )?;
+    selection
+        .tracked
+        .retain(|path| fs::symlink_metadata(root.join(path)).is_ok());
     selection.validate_tracked_paths()
 }
 

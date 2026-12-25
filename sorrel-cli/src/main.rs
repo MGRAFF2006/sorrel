@@ -684,7 +684,7 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         write_json(io::stdout().lock(), &output.json)?;
     } else {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{}", output.human)?;
+        writeln!(stdout, "{}", neutralize_message(&output.human))?;
     }
     Ok(ExitCode::from(code))
 }
@@ -2965,16 +2965,25 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         } => (from, left_in_place),
     };
     // Removing merge-added paths must not delete a file that is now a
-    // protected secret provider. The provider configuration may itself be
-    // conflicted; HEAD's version then says what is protected.
-    to_io(validate_workspace_snapshot_secrets_during_merge(
+    // protected secret provider.
+    validate_workspace_snapshot_secrets_during_merge(
         &store,
         Path::new("."),
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
         &head_snapshot,
-    ))?;
-    restore_worktree_to_snapshot(&store, &merge_snapshot, &head_snapshot)?;
+    )
+    .map_err(|error| match error {
+        SnapshotError::TrackedSecret { path } => io::Error::other(format!(
+            "aborting would delete {}, which is now a protected secret file; move it out of the workspace, abort again and put it back",
+            repo::display_path(&path)
+        )),
+        error => io::Error::other(error.to_string()),
+    })?;
+    if let Some(layout) = workspace::current() {
+        workspace::validate_recorded_secrets(layout, &store, &head_snapshot)?;
+    }
+    replace_worktree(&store, &merge_snapshot, &head_snapshot)?;
     repo::clear_merge_state()?;
 
     let mut human = format!(
@@ -3684,6 +3693,15 @@ fn restore_worktree_to_snapshot(
     if let Some(layout) = workspace::current() {
         workspace::validate_snapshot_secrets(layout, store, target)?;
     }
+    replace_worktree(store, current, target)
+}
+
+/// [`restore_worktree_to_snapshot`] after the caller checked for secrets.
+fn replace_worktree(
+    store: &FileObjectStore,
+    current: &ObjectId,
+    target: &ObjectId,
+) -> io::Result<()> {
     // Validate the complete object graph before removing any existing file.
     let current_paths = to_io(validate_snapshot_restore(store, current))?;
     let target_paths = to_io(validate_snapshot_restore(store, target))?;

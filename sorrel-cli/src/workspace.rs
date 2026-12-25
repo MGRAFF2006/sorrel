@@ -237,11 +237,21 @@ pub fn validate_snapshot_secrets(
         &registry,
     )
     .map_err(io::Error::other)?;
+    validate_recorded_secrets(layout, store, snapshot)
+}
+
+/// Checks `snapshot` against the registry and its own provider configuration,
+/// for a restore that replaces the configuration in the directory.
+pub fn validate_recorded_secrets(
+    layout: &Layout,
+    store: &sorrel_core::FileObjectStore,
+    snapshot: &sorrel_core::ObjectId,
+) -> io::Result<()> {
     sorrel_core::validate_workspace_snapshot_secrets_at(
         store,
         &layout.binding.root,
         snapshot,
-        &registry,
+        &layout.common.join(repo::SECRETS_DIR),
     )
     .map_err(io::Error::other)
 }

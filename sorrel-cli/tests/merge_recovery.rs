@@ -97,19 +97,30 @@ fn abort_keeps_a_provider_file_that_only_the_recorded_configuration_names() {
     sorrel_ok(root, &["lane", "switch", "lane_main"]);
     record(root, "sorrel.secrets.yml", &config("ours"));
 
-    // Whether the merge starts or is refused, the file named by HEAD's
-    // configuration must not be removed by abort.
-    let output = sorrel(root, &["merge", "other"]);
-    assert!(!output.status.success());
-    if root.join(".sorrel/MERGE_STATE").exists() {
-        std::fs::write(root.join("local-secrets"), "TOKEN=real\n").unwrap();
+    sorrel_error(root, &["merge", "other"]);
+    let conflicted = std::fs::read(root.join("sorrel.secrets.yml")).unwrap();
+    assert!(String::from_utf8_lossy(&conflicted).contains("<<<<<<< ours"));
+    std::fs::write(root.join("local-secrets"), "TOKEN=real\n").unwrap();
+    // Still conflicted, resolved without the declaration, and removed.
+    for config in [Some(&conflicted[..]), Some(b"secretRefs: []\n"), None] {
+        match config {
+            Some(config) => std::fs::write(root.join("sorrel.secrets.yml"), config).unwrap(),
+            None => std::fs::remove_file(root.join("sorrel.secrets.yml")).unwrap(),
+        }
         let error = sorrel_error(root, &["merge", "--abort"]);
-        assert!(error.contains("local-secrets"), "{error}");
+        assert!(error.contains("move it out of the workspace"), "{error}");
         assert_eq!(
             std::fs::read_to_string(root.join("local-secrets")).unwrap(),
             "TOKEN=real\n"
         );
     }
+
+    // The advice works.
+    std::fs::remove_file(root.join("local-secrets")).unwrap();
+    sorrel_ok(root, &["merge", "--abort"]);
+    assert!(std::fs::read_to_string(root.join("sorrel.secrets.yml"))
+        .unwrap()
+        .contains("dotenv:local-secrets"));
 }
 
 #[test]
@@ -154,8 +165,16 @@ fn a_head_that_names_no_lane_id_is_refused() {
     let mut head: Value = serde_json::from_slice(&recorded).unwrap();
     let main_head = std::fs::read(root.join(".sorrel/heads/lane_main")).unwrap();
 
-    for lane in ["lane+main", "LANE_MAIN", "../heads/lane_main", ""] {
-        head["lane"] = lane.into();
+    let malformed: [Value; 6] = [
+        "lane+main".into(),
+        "LANE_MAIN".into(),
+        "../heads/lane_main".into(),
+        "".into(),
+        Value::Null,
+        1.into(),
+    ];
+    for lane in malformed {
+        head["lane"] = lane.clone();
         std::fs::write(&head_path, serde_json::to_vec(&head).unwrap()).unwrap();
         std::fs::write(root.join("a.txt"), "two\n").unwrap();
         for args in [&["status"][..], &["change", "create", "-m", "x"]] {

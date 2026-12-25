@@ -131,6 +131,8 @@ fn terminal_output_escapes_text_that_reorders_a_file_name() {
         assert!(error.contains(r#""photo\u{202e}gpj.exe""#), "{error}");
         assert!(!error.contains('\u{202e}'), "{error}");
     }
+    ok(root, &["lane", "create", "--name", "a\u{202e}b"]);
+    assert!(!ok(root, &["lane", "list"]).contains('\u{202e}'));
     let (_, _, error) = sorrel(root, &["lane", "switch", "no\u{202e}lane"]);
     assert!(!error.contains('\u{202e}'), "{error}");
 }
