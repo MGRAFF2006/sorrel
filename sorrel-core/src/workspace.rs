@@ -215,9 +215,9 @@ pub fn validate_workspace_snapshot_secrets(
 /// removes files of the tentative `snapshot`. The merge may have changed the
 /// provider configuration, so what `recorded`, the snapshot to return to, names
 /// as protected counts as well. `conflicted` holds the content with conflict
-/// markers the merge wrote. Only a configuration that is still exactly that may
-/// be unparseable, since any other could hide a protected file; what both
-/// sides, `recorded` and `incoming`, name counts then. Only files that exist can
+/// markers the merge wrote. While a configuration is still exactly that, it says
+/// nothing by itself, and what `incoming` names counts instead. Any other must
+/// be readable, since it could hide a protected file. Only files that exist can
 /// be lost; the others do not matter.
 pub fn validate_workspace_snapshot_secrets_during_merge(
     store: &impl ObjectStore,
@@ -233,12 +233,11 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
     let mut selection = WorkspaceSelection::empty(&root);
     for name in PROVIDER_CONFIGS {
         if let Some(bytes) = read_optional(&root.join(name))? {
-            match parse_provider_config(&root.join(name), &bytes) {
-                Ok(config) => selection.protect_providers(Path::new(name), &config)?,
-                Err(_) if conflicted.get(Path::new(name)) == Some(&bytes) => {
-                    selection.add_recorded_provider_config(store, incoming, name)?;
-                }
-                Err(error) => return Err(error),
+            // Not even a successful parse means anything with markers in it.
+            if conflicted.get(Path::new(name)) == Some(&bytes) {
+                selection.add_recorded_provider_config(store, incoming, name)?;
+            } else {
+                selection.add_provider_config(Path::new(name), &bytes)?;
             }
         }
         selection.add_recorded_provider_config(store, recorded, name)?;
@@ -909,5 +908,41 @@ mod tests {
         ));
         fs::remove_file(root.join("secretspec.toml")).unwrap();
         check().unwrap();
+    }
+
+    /// YAML reads some conflicted files as one long text.
+    #[test]
+    fn conflict_markers_that_parse_do_not_hide_an_incoming_provider() {
+        let store = InMemoryObjectStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let snapshot = || {
+            materialize_snapshot(&store, root, SnapshotOptions::new("repo"))
+                .unwrap()
+                .id
+        };
+        fs::write(root.join("local-secrets"), "placeholder\n").unwrap();
+        let recorded = snapshot();
+        let config = root.join("sorrel.secrets.yml");
+        let declared = "secretRefs:\n  - id: a\n    provider: dotenv:local-secrets\n";
+        fs::write(&config, declared).unwrap();
+        let incoming = snapshot();
+        let markers = b"<<<<<<< ours\n{\"a\":1}\n=======\n{\"b\":2}\n>>>>>>> theirs\n";
+        parse_provider_config(&config, markers).unwrap();
+        fs::write(&config, markers).unwrap();
+        let conflicted = BTreeMap::from([(PathBuf::from("sorrel.secrets.yml"), markers.to_vec())]);
+        let result = validate_workspace_snapshot_secrets_during_merge(
+            &store,
+            root,
+            &recorded,
+            &root.join("no-registry"),
+            &recorded,
+            &incoming,
+            &conflicted,
+        );
+        assert!(
+            matches!(result, Err(SnapshotError::TrackedSecret { .. })),
+            "{result:?}"
+        );
     }
 }

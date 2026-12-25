@@ -1909,6 +1909,12 @@ pub fn prepare_undo() -> io::Result<(Head, PreparedTransition)> {
         .head
         .clone()
         .ok_or_else(|| io::Error::other("initialization cannot be undone"))?;
+    if !is_lane_id_syntax(&target.lane) {
+        return Err(io::Error::other(format!(
+            "the previous HEAD names `{}`, which is not a lane id; use `sorrel lane switch` instead",
+            target.lane
+        )));
+    }
     let before = read_state(operation.after.lane_heads.keys().cloned())?;
     if before != operation.after {
         return Err(io::Error::other(
