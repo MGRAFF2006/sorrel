@@ -196,7 +196,7 @@ test('signing out everywhere and disabling end sessions, terminals and open link
   people('enable', alice.id);
   const cookie = await signIn(people('link', alice.id).link);
   const { data } = (await call('/auth/cli/tokens', { cookie })).body;
-  assert.deepEqual(data.map(token => token.status), ['revoked', 'revoked'], 'old terminals stay signed out');
+  assert.deepEqual(data.map(token => token.status), ['unusable', 'unusable'], 'old terminals stay signed out');
   assert.ok(data.every(token => !('secretHash' in token) && !('generation' in token)));
   assert.equal((await post('/auth/cli/approve', { user_code: 'BCDF-GHJK', decision: 'approve' })).status, 401);
 });
@@ -228,6 +228,11 @@ test('a kept WorkOS identity stays the same, and tokens do not cross modes', asy
   const foreign = other.cliTokens.issue({ principal: { type: 'user', id: 'workos:user_fixture' }, authMode: 'workos', idpSubject: 'user_fixture' });
   assert.ok(other.cliTokens.resolve(`Bearer ${foreign.token}`));
   assert.equal(await invited.who({ bearer: foreign.token }), null);
+  // Its owner sees that it is not gone, and can revoke it for every mode.
+  const { data } = (await invited.call('/auth/cli/tokens', { cookie })).body;
+  assert.deepEqual(data.map(token => token.status).sort(), ['active', 'unusable']);
+  assert.equal((await invited.call('/auth/cli/tokens', { method: 'DELETE', cookie })).body.data.revoked, 2);
+  assert.equal(other.cliTokens.resolve(`Bearer ${foreign.token}`), null);
 });
 
 test('used links and sessions survive a restart, and damaged records stop it', async t => {

@@ -512,8 +512,8 @@ nothing is deleted there. Everyone has to sign in again, in the browser and with
    `sorrel auth status` work; the session survives `dc restart hub`.
 
 To go back, set `SORREL_HUB_AUTH=workos` in `deploy/.env` and run `dc up -d --wait hub hub-web`. WorkOS
-sign-in, its sessions and its unexpired CLI logins work as before, because the switch
-changed neither data nor grants. If the new version itself is the problem, also check out
+sign-in works as before, because the switch changed neither data nor grants. Browsers and
+terminals that were used in the meantime have to sign in again. If the new version itself is the problem, also check out
 the commit in `deploy/config/revision.before` and run `dc build` first; that version also
 accepts CLI logins made in the meantime until they expire or are revoked on the profile
 page. People created without `--as` cannot sign in with WorkOS.

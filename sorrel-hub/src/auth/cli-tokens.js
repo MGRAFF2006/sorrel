@@ -121,9 +121,10 @@ export function createCliTokens(store, options = {}) {
   const accepts = options.accepts ?? (() => true);
   const records = () => store.cliCredentials;
 
+  /** `unusable`: not revoked, but the sign-in that approved it does not count here. */
   function status(record, at) {
     const own = lifetime(record, at);
-    return own === 'active' && !accepts(record) ? 'revoked' : own;
+    return own === 'active' && !accepts(record) ? 'unusable' : own;
   }
 
   /** Owner-facing view: everything except how the Hub checks the token. */
@@ -247,12 +248,12 @@ export function createCliTokens(store, options = {}) {
       return publicView(revoked, at);
     },
 
-    /** Revoke every active token owned by `principal`; returns the count. */
+    /** Revoke every token of `principal` that has not ended, also unusable ones; returns the count. */
     revokeAll(principal) {
       const at = now();
       let count = 0;
       for (const record of [...records().values()]) {
-        if (samePrincipal(record.principal, principal) && status(record, at) === 'active') {
+        if (samePrincipal(record.principal, principal) && lifetime(record, at) === 'active') {
           this.revoke(principal, record.id, 'owner_all');
           count += 1;
         }

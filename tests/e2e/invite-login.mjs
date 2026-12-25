@@ -73,7 +73,8 @@ export async function runInviteLogin() {
 
   const secrets = [];
   async function people(...args) {
-    const { stdout } = await run(process.execPath, ['scripts/people.mjs', ...args, '--people-file', peopleFile, '--origin', ORIGIN], { cwd: join(ROOT, 'sorrel-hub') });
+    const { stdout } = await run(process.execPath, ['scripts/people.mjs', ...args, '--people-file', peopleFile,
+      ...(['create', 'link'].includes(args[0]) ? ['--origin', ORIGIN] : [])], { cwd: join(ROOT, 'sorrel-hub') });
     const token = /\/invite#(\S+)/.exec(stdout)?.[1];
     if (token) secrets.push(token.slice(-43));
     return { ...JSON.parse(/^\{[\s\S]*?^\}/m.exec(stdout)[0]), token };

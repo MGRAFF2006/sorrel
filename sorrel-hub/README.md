@@ -282,9 +282,9 @@ Hub UI profile lists and revokes them):
 
 | Route | Behavior |
 | --- | --- |
-| `GET /auth/cli/tokens` | The caller's tokens, newest first, with `status` (`active`, `expired`, `revoked`); no hashes. |
+| `GET /auth/cli/tokens` | The caller's tokens, newest first, with `status` (`active`, `unusable`, `expired`, `revoked`); no hashes. `unusable` tokens were approved in another sign-in mode or before the operator's `sign-out`; they do not work, but can be revoked. |
 | `DELETE /auth/cli/tokens/:id` | Revoke one of the caller's tokens; other principals' tokens are `404`. |
-| `DELETE /auth/cli/tokens` | Revoke all of the caller's active tokens; returns `{ revoked }`. |
+| `DELETE /auth/cli/tokens` | Revoke all of the caller's active and unusable tokens; returns `{ revoked }`. |
 | `DELETE /auth/cli/tokens/current` | Revoke the CLI token that authenticated this request (`sorrel logout`). |
 
 A CLI-token session may only call `DELETE /auth/cli/tokens/current`; listing
