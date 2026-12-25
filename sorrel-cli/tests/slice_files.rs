@@ -93,7 +93,10 @@ fn a_slice_has_its_recorded_files_and_says_what_is_missing() {
     assert_eq!(report["projectRoot"], "app");
     assert_eq!(report["unresolvedImports"][0]["specifier"], "react");
     let lanes = ok(root, &["lane", "list"]);
-    assert_eq!(report["snapshot"], lanes["objects"][0]["headSnapshot"]["id"]);
+    assert_eq!(
+        report["snapshot"],
+        lanes["objects"][0]["headSnapshot"]["id"]
+    );
     fail(root, &args, "exists already");
 }
 
