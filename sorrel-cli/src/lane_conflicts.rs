@@ -13,7 +13,7 @@ use sorrel_core::{
     merge_base, merge_path_collisions, merge_snapshots, read_conflict, FileObjectStore, MergeError,
     MergeOptions, ObjectId, ObjectStore, Principal,
 };
-use std::{collections::BTreeSet, fmt, io};
+use std::{fmt, io, path::PathBuf};
 
 /// Merges every pair of lanes with open work, and each of them with `lane_main`.
 /// The results are thrown away: no lane, file or stored object changes.
@@ -90,14 +90,14 @@ pub fn describe(tip: &Tip) -> Value {
 }
 
 pub enum Conflict {
-    Path(String, &'static str),
+    Path(PathBuf, &'static str),
     Unrelated,
 }
 
 impl Conflict {
     pub fn json(&self) -> Value {
         match self {
-            Self::Path(path, kind) => json!({ "path": path, "type": kind }),
+            Self::Path(path, kind) => json!({ "path": path.to_string_lossy(), "type": kind }),
             Self::Unrelated => json!({ "path": null, "type": "unrelated_histories" }),
         }
     }
@@ -106,7 +106,7 @@ impl Conflict {
 impl fmt::Display for Conflict {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Path(path, kind) => write!(formatter, "  {path}  ({kind})"),
+            Self::Path(path, kind) => write!(formatter, "  {}  ({kind})", display_path(path)),
             Self::Unrelated => write!(formatter, "  no common history"),
         }
     }
@@ -139,19 +139,15 @@ pub fn merge(
         return Ok(Ok(snapshot));
     }
     let mut found = Vec::new();
-    let mut paths = BTreeSet::new();
     for id in merged.iter().flat_map(|merged| &merged.conflicts) {
         let conflict = read_conflict(store, id).map_err(io::Error::other)?;
         let kind = conflict.conflict_type.as_protocol();
-        found.push(Conflict::Path(display_path(&conflict.path), kind));
-        paths.insert(conflict.path);
+        found.push(Conflict::Path(conflict.path, kind));
     }
     for path in
         merge_path_collisions(store, &base, one, other, &options).map_err(io::Error::other)?
     {
-        if !paths.contains(&path) {
-            found.push(Conflict::Path(display_path(&path), "file_directory"));
-        }
+        found.push(Conflict::Path(path, "file_directory"));
     }
     Ok(Err(found))
 }

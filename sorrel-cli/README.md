@@ -396,8 +396,10 @@ the status `conflict` if the lanes do not merge. `combined` in the JSON names th
 lanes and their snapshots.
 
 The directory has only recorded files: the job has to install what it needs, such as
-`node_modules`. The policy of the workspace applies, and jobs that need secrets are
-refused, because the code has not been reviewed yet. This is no sandbox; the job runs
+`node_modules`. The policy of the workspace applies, and jobs that declare
+secret references are refused, because the code has not been reviewed yet. So is a
+combination with files that are protected as secrets, also if they were recorded
+before that. This is no sandbox; the job runs
 with your rights and sees your environment variables, like `workflow run`. Its output
 is shown but not kept as a run.
 
@@ -467,7 +469,9 @@ undo a command that was interrupted, and keep caches in `.sorrel`. There are no 
 `--force`; a workflow that needs a secret still needs its grant.
 
 Calls that use the workspace wait for each other; a running workflow does not
-block them. A client that cancels a call gets no answer, but the command
+block them. While `lane_test` still merges the lanes, other calls can fail with
+"workspace is busy", and so can `lane_test` itself while another call works; repeat
+the call then. A client that cancels a call gets no answer, but the command
 finishes; `run_cancel` stops a workflow. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
 2025-06-18 for clients that open with `initialize`.
 

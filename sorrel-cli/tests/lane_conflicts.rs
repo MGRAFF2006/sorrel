@@ -306,6 +306,58 @@ fn every_path_that_is_a_file_and_a_directory_is_named() {
     assert_eq!(pairs(root)[0][1], all);
 }
 
+#[test]
+fn a_changed_file_that_became_a_directory_is_named_as_both() {
+    let dir = repository();
+    let root = dir.path();
+    ok(root, &["lane", "create", "--name", "directory"]);
+    ok(root, &["lane", "switch", "directory"]);
+    fs::remove_file(root.join("b.txt")).unwrap();
+    fs::create_dir(root.join("b.txt")).unwrap();
+    change(root, "directory", &[("b.txt/x", Some("x"))]);
+    ok(root, &["lane", "switch", "lane_main"]);
+    change(root, "edit", &[("b.txt", Some("other\n"))]);
+    let both = json!([["b.txt", "modify_delete"], ["b.txt", "file_directory"]]);
+    assert_eq!(pairs(root)[0][1], both);
+}
+
+#[cfg(unix)]
+#[test]
+fn json_has_the_paths_as_they_are_and_people_see_them_quoted() {
+    let dir = repository();
+    let root = dir.path();
+    let name = "two\n\"lines\".txt";
+    lane(root, "x", &[(name, Some("1\n"))]);
+    lane(root, "y", &[(name, Some("2\n"))]);
+    let found = ok(root, &["lane", "conflicts"]);
+    assert_eq!(found["pairs"][0]["conflicts"][0]["path"], name);
+    let (code, tested) = test_lanes(root, &["test"]);
+    assert_eq!((code, &tested["conflicts"][0]["path"]), (1, &json!(name)));
+    let shown = String::from_utf8(run(root, &["lane", "conflicts"]).stdout).unwrap();
+    assert!(!shown.contains(name), "{shown}");
+}
+
+#[test]
+fn files_that_are_protected_by_now_are_not_copied() {
+    let dir = incompatible();
+    let root = dir.path();
+    let config = "secretRefs:\n  - id: token\n    provider: dotenv:b.txt\n";
+    fs::write(root.join("sorrel.secrets.yml"), config).unwrap();
+    let error = refused(root, &["lane", "test", "test"], None);
+    assert!(error.contains("b.txt"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn nobody_else_can_read_the_combined_files() {
+    let dir = repository();
+    let root = dir.path();
+    let workflow = "jobs:\n  private:\n    command: ls -ld . | grep ^drwx------\n";
+    lane(root, "x", &[("sorrel.workflow.yml", Some(workflow))]);
+    let (code, output) = test_lanes(root, &["private"]);
+    assert_eq!(code, 0, "{output}");
+}
+
 #[cfg(unix)]
 #[test]
 fn combined_files_never_lie_in_a_workspace() {

@@ -12,7 +12,9 @@ use crate::{
 };
 use clap::Args;
 use serde_json::{json, Value};
-use sorrel_core::{restore_snapshot_to_directory, FileObjectStore};
+use sorrel_core::{
+    restore_snapshot_to_directory, validate_copied_snapshot_secrets, FileObjectStore,
+};
 use std::{env, io};
 use tempfile::TempDir;
 
@@ -97,10 +99,19 @@ pub fn combine(args: &LaneTestArgs) -> io::Result<Combined> {
         parts.push(tip);
     }
     let head = head.expect("lane_main is always there");
+    // A file may have been recorded before it was protected.
+    let secrets = repo::registry_dir(repo::SECRETS_DIR);
+    validate_copied_snapshot_secrets(&preview, ".", &head, &secrets).map_err(io::Error::other)?;
     // Outside of the workspace, whose files and settings tools would find otherwise.
-    let directory = tempfile::Builder::new()
-        .prefix("sorrel-test-")
-        .tempdir_in(temporary)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("sorrel-test-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Other users can look into the directory for temporary files.
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let directory = builder.tempdir_in(temporary)?;
     restore_snapshot_to_directory(&preview, &head, directory.path()).map_err(io::Error::other)?;
     preview.close()?;
     stop_if_asked(&signals)?;
