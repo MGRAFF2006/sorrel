@@ -147,6 +147,10 @@ pub(crate) fn shared_manifest(common: &Path) -> io::Result<Value> {
 fn bindings(manifest: &Value) -> io::Result<BTreeMap<String, Binding>> {
     serde_json::from_value(manifest["workspaces"].clone()).map_err(io::Error::other)
 }
+/// Every directory of the repository with its id.
+pub(crate) fn registered(layout: &Layout) -> io::Result<BTreeMap<String, Binding>> {
+    bindings(&shared_manifest(&layout.common)?)
+}
 pub(crate) fn registered_layout(common: &Path, manifest: &Value, id: &str) -> io::Result<Layout> {
     let binding = bindings(manifest)?
         .remove(id)

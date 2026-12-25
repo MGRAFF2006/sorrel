@@ -27,6 +27,7 @@ build of `main`.
 | Recording selected paths and hunks (`change create --path`, `--hunk`) | — | ✓ |
 | Lane selection by unique name (`lane switch`, `merge`); `lane create` requires `--name` | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
+| Integrity check and storage accounting (`doctor`) | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |

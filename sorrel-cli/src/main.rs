@@ -72,6 +72,8 @@ enum Commands {
     Diff(DiffArgs),
     /// Show the change history reachable from HEAD.
     Log(LogArgs),
+    /// Check that all recorded data is intact and show what it takes up.
+    Doctor,
     /// Inspect durable local ref operation history.
     Operation {
         #[command(subcommand)]
@@ -718,6 +720,8 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
+    } else if output.json["command"] == "doctor" && output.json["status"] != "ok" {
+        1
     } else {
         0
     };
@@ -742,6 +746,7 @@ fn only_shows(command: &Commands) -> bool {
         Commands::Status
         | Commands::Diff(_)
         | Commands::Log(_)
+        | Commands::Doctor
         | Commands::Path { .. }
         | Commands::Operation { .. }
         | Commands::Run { .. } => true,
@@ -857,6 +862,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         } => path_explain_output(&path),
         Commands::Diff(args) => diff_output(args),
         Commands::Log(args) => log_output(args),
+        Commands::Doctor => sorrel_cli::doctor::check(),
         Commands::Operation {
             command: OperationCommand::Log,
         } => operation_log_output(),

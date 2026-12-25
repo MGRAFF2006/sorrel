@@ -1701,7 +1701,7 @@ pub fn load_operations() -> io::Result<Vec<(String, Operation)>> {
 
 // ponytail: scan local history under the workspace lock; add an index only if
 // measured history size makes publication slow.
-fn load_operations_at(root: &Path) -> io::Result<Vec<(String, Operation)>> {
+pub(crate) fn load_operations_at(root: &Path) -> io::Result<Vec<(String, Operation)>> {
     let dir = Path::new(OPERATIONS_DIR);
     validate_metadata_path(root, dir)?;
     let entries = match fs::read_dir(root.join(dir)) {
@@ -2034,8 +2034,12 @@ fn validate_checkpoint(checkpoint: &Checkpoint) -> io::Result<()> {
 }
 
 pub fn load_checkpoints() -> io::Result<Vec<Checkpoint>> {
-    validate_metadata_path(&sorrel_dir(), Path::new(CHECKPOINTS_DIR))?;
-    let entries = match fs::read_dir(registry_dir(CHECKPOINTS_DIR)) {
+    load_checkpoints_at(&sorrel_dir())
+}
+
+pub(crate) fn load_checkpoints_at(root: &Path) -> io::Result<Vec<Checkpoint>> {
+    validate_metadata_path(root, Path::new(CHECKPOINTS_DIR))?;
+    let entries = match fs::read_dir(root.join(CHECKPOINTS_DIR)) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -2053,8 +2057,8 @@ pub fn load_checkpoints() -> io::Result<Vec<Checkpoint>> {
     paths.sort();
     let mut checkpoints = Vec::new();
     for path in paths {
-        validate_metadata_path(&sorrel_dir(), &path)?;
-        let checkpoint: Checkpoint = serde_json::from_slice(&fs::read(sorrel_dir().join(&path))?)?;
+        validate_metadata_path(root, &path)?;
+        let checkpoint: Checkpoint = serde_json::from_slice(&fs::read(root.join(&path))?)?;
         validate_checkpoint(&checkpoint)?;
         if path.file_name().and_then(|s| s.to_str())
             != Some(format!("{}.json", checkpoint.name).as_str())
@@ -2168,7 +2172,11 @@ pub fn ensure_heads_migrated() -> io::Result<()> {
 
 /// Loads HEAD without triggering per-lane head migration (avoids recursion).
 fn load_head_raw() -> io::Result<Option<Head>> {
-    let path = head_path();
+    load_head_at(&sorrel_dir())
+}
+
+pub(crate) fn load_head_at(root: &Path) -> io::Result<Option<Head>> {
+    let path = root.join(HEAD_FILE);
     // An unfinished change is dropped if HEAD is another, so only certainty
     // counts as none.
     if !is_file_at(&path)? {

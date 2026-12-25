@@ -202,6 +202,25 @@ Directory-entry flushing is a Unix contract; Windows retains file flushes and
 atomic replacement without the same directory guarantee. Device-level power-loss
 behavior has not been verified.
 
+## Checking a repository
+
+```sh
+sorrel doctor
+```
+
+`doctor` reads everything the repository refers to: HEAD, lanes, stacks, the
+changes index, operations, checkpoints, a pending merge and imported Git commits,
+in every linked directory. It reports each object that is missing or whose
+content does not match its id, with what needs it, and metadata it cannot read.
+It exits with status 1 if there is a problem. An intact copy of an object from
+any other copy of the repository can be put back in `.sorrel/objects/`.
+
+It also shows how much space objects and other metadata take, and how much of it
+nothing recorded needs, such as contents only `diff` has looked at. It repairs
+and deletes nothing. JSON has `status` (`ok` or `problems`), `problems` with
+`kind`, `object`, `neededBy` and `message`, and `storage` with `count` and
+`bytes` for `objects`, `unreferencedObjects` and `otherMetadata`.
+
 ## Features
 
 - Persistent repositories: `init`, `status`, `diff`, `log`, and

@@ -33,8 +33,7 @@ path. The old alpha artifacts do not contain new source changes.
 
 Acceptance: two agents work separately, submit focused changes and recover from
 an abandoned or incorrect operation without losing each other's files. Add
-mutation previews, doctor/integrity checks and storage accounting using the same
-contracts. Retain recovery records through migrations and future garbage collection.
+mutation previews using the same contracts. Retain recovery records through migrations and future garbage collection.
 
 ## 3. Make reviews consequential
 
