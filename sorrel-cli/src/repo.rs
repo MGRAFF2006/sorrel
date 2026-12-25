@@ -2529,6 +2529,13 @@ pub fn list_registry_entries(dir: &str) -> io::Result<Vec<Value>> {
     names.sort();
     let mut entries = Vec::with_capacity(names.len());
     for file in names {
+        // Opening a FIFO would wait for a writer.
+        if !fs::metadata(&file)?.is_file() {
+            return Err(invalid_record(&format!(
+                "{} must be a regular file",
+                file.display()
+            )));
+        }
         let bytes = fs::read(&file)?;
         entries.push(serde_json::from_slice(&bytes)?);
     }

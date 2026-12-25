@@ -100,8 +100,11 @@ fn own_directory(name: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Holds each new file until it is complete.
+const SCRATCH_DIR: &str = "restore-tmp";
+
 fn scratch() -> io::Result<PathBuf> {
-    own_directory("tmp")
+    own_directory(SCRATCH_DIR)
 }
 
 /// Whether an earlier command stopped while it changed the working tree.
@@ -113,35 +116,20 @@ pub fn is_pending() -> bool {
 fn clear() -> io::Result<()> {
     match fs::remove_file(state_path()) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => remove_saved(),
+        _ => remove_copies(),
     }
 }
 
-/// Removes what a command left that stopped before it wrote its record or after
-/// it was done with it.
-fn remove_leftovers() -> io::Result<()> {
-    remove_saved()?;
-    let entries = match fs::read_dir(repo::sorrel_dir().join("tmp")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && entry.file_name().to_string_lossy().starts_with("restore-")
-        {
-            fs::remove_file(entry.path())?;
+/// Removes contents that no record refers to any more, or not yet.
+fn remove_copies() -> io::Result<()> {
+    for name in [SAVED_DIR, SCRATCH_DIR] {
+        // Removes a symlink itself, not what it leads to.
+        match fs::remove_dir_all(repo::sorrel_dir().join(name)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     Ok(())
-}
-
-/// Removes contents no record refers to.
-fn remove_saved() -> io::Result<()> {
-    match fs::remove_dir_all(repo::sorrel_dir().join(SAVED_DIR)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
 }
 
 /// Undoes an unfinished change. Call with the workspace lock held and pending
@@ -149,7 +137,7 @@ fn remove_saved() -> io::Result<()> {
 pub fn recover() -> io::Result<Option<Undone>> {
     if !is_pending() {
         // Not worth failing a command for.
-        let _ = remove_leftovers();
+        let _ = remove_copies();
         return Ok(None);
     }
     let explain = |error: io::Error| {
@@ -292,11 +280,17 @@ pub fn transition(
     for (path, content) in files {
         blobs.insert(path.clone(), engine(write_blob(store, content))?.id);
     }
-    remove_saved()?;
+    remove_copies()?;
+    let head = repo::load_head()?;
+    // `from` can be a picture of the working files that nothing refers to.
+    let recorded = match &head {
+        Some(head) => engine(parse_object_id_hex(&head.snapshot))?,
+        None => *from,
+    };
     let originals = engine(record_originals(
         store,
         Path::new("."),
-        from,
+        (from, &recorded),
         to,
         &blobs,
         &own_directory(SAVED_DIR)?,
@@ -305,7 +299,7 @@ pub fn transition(
         version: VERSION,
         command: command.to_owned(),
         to: to.to_hex(),
-        head: repo::load_head()?,
+        head,
         end,
         files: blobs
             .into_iter()
@@ -385,7 +379,8 @@ fn would_overwrite(path: &Path) -> io::Error {
     ))
 }
 
-/// Replacing a file would work, but someone meant it to stay as it is.
+/// Replacing the file would work, but someone meant to keep its content. Removing
+/// a recorded read-only file is allowed.
 fn refuse_read_only(path: &Path, content: &[u8]) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata)

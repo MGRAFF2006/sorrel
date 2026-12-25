@@ -325,6 +325,70 @@ pub fn secret_provider_paths(
     Ok(paths)
 }
 
+/// Records files or directories as `current` has them over `base`, and nothing
+/// else. `observed` holds `current` and is only read apart from trees, so it can
+/// be a preview; what the result needs is copied from there to `store`.
+pub fn record_selected_paths(
+    store: &impl ObjectStore,
+    observed: &impl ObjectStore,
+    base: &ObjectId,
+    current: &ObjectId,
+    selectors: &BTreeSet<PathBuf>,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    let entries = |snapshot| -> SnapshotResult<Vec<TreeEntry>> {
+        let root = read_snapshot(observed, snapshot)?.root_tree.id;
+        Ok(read_tree(observed, &root)?.entries)
+    };
+    let selected = select_entries(observed, entries(current)?, selectors)?;
+    let tree = overlay_selected_tree(observed, entries(base)?, selected, selectors)?;
+    copy_tree(observed, store, &tree.id)?;
+    write_snapshot(store, tree.id, options)
+}
+
+fn select_entries(
+    store: &impl ObjectStore,
+    entries: Vec<TreeEntry>,
+    selectors: &BTreeSet<PathBuf>,
+) -> SnapshotResult<Vec<TreeEntry>> {
+    let mut selected = Vec::new();
+    for mut entry in entries {
+        if selectors.iter().any(|path| entry.path.starts_with(path)) {
+            selected.push(entry);
+        } else if entry.entry_type == EntryType::Directory
+            && selectors.iter().any(|path| path.starts_with(&entry.path))
+        {
+            let children = read_tree(store, &entry.object.id)?.entries;
+            let children = select_entries(store, children, selectors)?;
+            if !children.is_empty() {
+                entry.object.id = write_tree(store, children)?.id;
+                selected.push(entry);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+/// Copies a tree and what it holds, contents before what refers to them.
+fn copy_tree(
+    from: &impl ObjectStore,
+    to: &impl ObjectStore,
+    tree: &ObjectId,
+) -> SnapshotResult<()> {
+    if to.has(tree)? {
+        return Ok(());
+    }
+    for entry in read_tree(from, tree)?.entries {
+        if entry.entry_type == EntryType::Directory {
+            copy_tree(from, to, &entry.object.id)?;
+        } else if !to.has(&entry.object.id)? {
+            to.write(&from.read(&entry.object.id)?)?;
+        }
+    }
+    to.write(&from.read(tree)?)?;
+    Ok(())
+}
+
 fn overlay_selected_tree(
     store: &impl ObjectStore,
     base: Vec<TreeEntry>,

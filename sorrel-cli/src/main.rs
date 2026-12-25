@@ -1311,24 +1311,28 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         options.created_at = repo::now_rfc3339();
         options.message = Some(args.message.clone());
         options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base_id)];
-        let mut paths = args.paths.clone();
-        let SelectedHunks { whole, mut partial } = if args.hunks.is_empty() {
-            SelectedHunks::default()
+        let paths = &args.paths;
+        let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
+        let mut hunks = if args.hunks.is_empty() {
+            None
         } else {
-            select_hunks(&store, &repo_id, &base_id, &args.hunks)?
+            Some(select_hunks(&preview, &repo_id, &base_id, &args.hunks)?)
         };
-        paths.extend(whole.keys().cloned());
         // A path selected as a whole includes its hunks. `./a` and `.` are such
         // paths too.
-        partial.retain(|file, _| {
-            !paths.iter().any(|path| {
+        let by_path = |file: &Path| {
+            paths.iter().any(|path| {
                 let path: PathBuf = path
                     .components()
                     .filter(|part| *part != std::path::Component::CurDir)
                     .collect();
                 file.starts_with(path)
             })
-        });
+        };
+        if let Some(hunks) = &mut hunks {
+            hunks.whole.retain(|file| !by_path(file));
+            hunks.partial.retain(|file, _| !by_path(file));
+        }
         let mut snapshot = base_id;
         if !paths.is_empty() {
             snapshot = to_io(
@@ -1336,7 +1340,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                     &store,
                     Path::new("."),
                     &base_id,
-                    &paths,
+                    paths,
                     Some(&mut stat_cache),
                     options.clone(),
                     Some(&repo::registry_dir(repo::SECRETS_DIR)),
@@ -1344,22 +1348,30 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
             )?
             .id;
         }
-        if !partial.is_empty() {
-            snapshot = to_io(replace_snapshot_files(&store, &snapshot, &partial, options))?.id;
-        }
-        if !whole.is_empty() {
-            // These were read again.
-            let recorded = to_io(read_snapshot_files(&store, &snapshot))?;
-            if let Some((path, _)) = whole
-                .iter()
-                .find(|(path, content)| recorded.get(*path) != content.as_ref())
-            {
-                return Err(io::Error::other(format!(
-                    "{} changed while it was recorded; run `sorrel diff` again",
-                    repo::display_path(path)
-                )));
+        if let Some(hunks) = hunks {
+            // Exactly what was compared: the files may have changed since.
+            if !hunks.whole.is_empty() {
+                snapshot = to_io(sorrel_core::record_selected_paths(
+                    &store,
+                    &preview,
+                    &snapshot,
+                    &hunks.current,
+                    &hunks.whole,
+                    options.clone(),
+                ))?
+                .id;
+            }
+            if !hunks.partial.is_empty() {
+                snapshot = to_io(replace_snapshot_files(
+                    &store,
+                    &snapshot,
+                    &hunks.partial,
+                    options,
+                ))?
+                .id;
             }
         }
+        preview.close()?;
         snapshot
     };
     let diff = to_io(snapshot_diff(&store, &base_id, &new_snapshot))?;
@@ -1480,30 +1492,35 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
 const DIFF_CONTEXT: usize = 3;
 
 /// What to record for selected hunks.
-#[derive(Default)]
 struct SelectedHunks {
-    /// Files with all their hunks selected, with the content that was compared,
-    /// or `None` for a deletion.
-    whole: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    /// The working files that were compared.
+    current: ObjectId,
+    /// Files with all their hunks selected.
+    whole: std::collections::BTreeSet<PathBuf>,
     /// The content to record for other files.
     partial: restore::Contents,
 }
 
 /// Finds the hunks with these ids in the current diff.
 fn select_hunks(
-    store: &FileObjectStore,
+    preview: &StatusPreview,
     repo_id: &str,
     base_id: &ObjectId,
     ids: &[String],
 ) -> io::Result<SelectedHunks> {
-    let preview = StatusPreview::new(store, &repo::sorrel_dir().join("tmp"))?;
-    let (current, _) = preview_worktree(&preview, repo_id, None, &[], None)?;
-    let base_files = to_io(read_snapshot_files(store, base_id))?;
-    let current_files = to_io(read_snapshot_files(&preview, &current))?;
-    let changes = to_io(snapshot_diff(&preview, base_id, &current))?.changes;
-    preview.close()?;
+    let (current, _) = preview_worktree(preview, repo_id, None, &[], None)?;
+    let base_files = to_io(read_snapshot_files(preview, base_id))?;
+    let current_files = to_io(read_snapshot_files(preview, &current))?;
+    let base_paths = to_io(validate_snapshot_restore(preview, base_id))?;
+    let current_paths = to_io(validate_snapshot_restore(preview, &current))?;
+    let changes = to_io(snapshot_diff(preview, base_id, &current))?.changes;
     let mut missing: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-    let mut found = SelectedHunks::default();
+    let is_file = |path: &Path| base_files.contains_key(path) || current_files.contains_key(path);
+    let mut found = SelectedHunks {
+        current,
+        whole: std::collections::BTreeSet::new(),
+        partial: BTreeMap::new(),
+    };
     for change in changes {
         let text = |files: &BTreeMap<PathBuf, Vec<u8>>| {
             String::from_utf8(files.get(&change.path).cloned().unwrap_or_default()).ok()
@@ -1526,18 +1543,20 @@ fn select_hunks(
             continue;
         }
         // Recording one would take along everything below the directory.
-        let replaces = base_files.keys().chain(current_files.keys()).any(|path| {
-            *path != change.path
-                && (path.starts_with(&change.path) || change.path.starts_with(path))
-        });
+        let is_directory = |paths: &std::collections::BTreeSet<PathBuf>,
+                            files: &restore::Contents| {
+            paths.contains(&change.path) && !files.contains_key(&change.path)
+        };
+        let replaces = is_directory(&base_paths, &base_files)
+            || is_directory(&current_paths, &current_files)
+            || change.path.ancestors().skip(1).any(is_file);
         if replaces {
             return Err(io::Error::other(format!(
                 "{name} is part of a file that became a directory or the other way round; select the replaced path with --path",
             )));
         }
         if selected.len() == hunks.len() {
-            let content = current_files.get(&change.path).cloned();
-            found.whole.insert(change.path, content);
+            found.whole.insert(change.path);
         } else {
             let content = linediff::apply(&old, &selected).into_bytes();
             found.partial.insert(change.path, content);

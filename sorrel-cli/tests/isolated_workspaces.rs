@@ -1352,6 +1352,9 @@ fn an_ambiguous_name_selects_no_directory() {
     );
     fail(&f.main, &["workspace", "remove", &id], "several");
     assert!(f.other.exists() && third.exists());
+    // Two lanes of that name are no less ambiguous than one.
+    ok(&f.main, &["lane", "create", "--name", &id]);
+    fail(&f.main, &["workspace", "remove", &id], "ambiguous");
     ok(&f.main, &["workspace", "remove", f.other.to_str().unwrap()]);
     assert!(!f.other.exists() && third.exists());
 }
@@ -1409,6 +1412,11 @@ fn a_move_that_would_expose_a_secret_is_refused() {
     fs::rename(&moved, &f.other).unwrap();
 
     fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    // An interrupted command may be about to put another configuration back.
+    let pending = f.other.join(".sorrel/RESTORE_STATE");
+    fs::write(&pending, "{}").unwrap();
+    fail(&f.main, &["workspace", "move", &f.lane, to], "interrupted");
+    fs::remove_file(&pending).unwrap();
     ok(&f.main, &["workspace", "move", &f.lane, to]);
     let explained = ok(&moved, &["path", "explain", "credentials.txt"]);
     assert_eq!(explained["protected"], true, "{explained}");
@@ -1427,4 +1435,5 @@ fn a_pipe_in_the_provider_registry_is_an_error() {
         .unwrap();
     assert!(made.success());
     fail(&f.main, &["status"], "regular file");
+    fail(&f.main, &["secret", "list"], "regular file");
 }

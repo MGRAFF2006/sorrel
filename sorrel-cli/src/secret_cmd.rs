@@ -101,8 +101,14 @@ pub enum SecretRunResult {
     Exit(i32),
 }
 
+/// The tracked files that say which secrets there are and where they come from.
+fn provider_configuration(directory: &std::path::Path) -> [Option<Vec<u8>>; 2] {
+    ["sorrel.secrets.yml", "secretspec.toml"].map(|name| std::fs::read(directory.join(name)).ok())
+}
+
 pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResult> {
     let cwd = env::current_dir()?;
+    let configuration = provider_configuration(&cwd);
     let handles = load_secret_handles(&cwd).map_err(bridge_io)?;
 
     let selected: Vec<String> = if args.secrets.is_empty() {
@@ -142,9 +148,9 @@ pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResul
 
     let provider = args.provider.as_deref();
     let resolved = resolve_handles(&cwd, &handles, &selected, provider).map_err(bridge_io)?;
-    // This runs without the workspace lock. Files change only while a restore
-    // is pending, so none did while the configuration was read, or it is whole.
-    if crate::restore::is_pending() {
+    // This runs without the workspace lock, so that a slow provider does not
+    // block other commands. Everything must come from the same files, though.
+    if crate::restore::is_pending() || provider_configuration(&cwd) != configuration {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "another command is changing the files; run this again when it is done",

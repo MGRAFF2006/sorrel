@@ -500,7 +500,12 @@ fn overlaps(workspaces: &BTreeMap<String, Binding>, root: &Path) -> bool {
 fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Result<Layout> {
     let workspaces = bindings(manifest)?;
     let path = new_root(Path::new(selector)).ok();
-    let lane = repo::resolve_lane(selector).ok();
+    let lane = match repo::resolve_lane(selector) {
+        Ok(lane) => Some(lane),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        // Such as a name of several lanes, which could mean one of theirs.
+        Err(error) => return Err(error),
+    };
     let found: Vec<_> = workspaces
         .iter()
         .filter(|(id, binding)| {
@@ -677,7 +682,24 @@ fn stamp_now(local: &Path) -> io::Result<Stamp> {
     )
 }
 
-/// Deletes everything below `root` that did not change since `started`.
+/// Whether `now` describes the file that `then` did, unchanged.
+fn unchanged(then: &fs::Metadata, now: &fs::Metadata) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (then.dev(), then.ino()) != (now.dev(), now.ino()) {
+            return Ok(false);
+        }
+        // Deleting another name of the file changes its stamp.
+        if then.nlink() == 1 && stamp(then)? != stamp(now)? {
+            return Ok(false);
+        }
+    }
+    Ok(then.modified()? == now.modified()? && then.len() == now.len())
+}
+
+/// Deletes everything below `root` that is older than `started`. A directory
+/// that is newer was moved here, or something was added to it; it stays whole.
 fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
     let mut directories = vec![root.to_owned()];
     let mut files = Vec::new();
@@ -688,20 +710,26 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
+            if stamp(&metadata)? >= started {
+                continue;
+            }
             if metadata.is_dir() {
                 directories.push(entry.path());
-            } else if stamp(&metadata)? < started {
-                files.push((entry.path(), metadata.modified()?));
+            } else {
+                files.push((entry.path(), metadata));
             }
         }
     }
-    for (path, modified) in files {
-        if fs::symlink_metadata(&path)?.modified()? == modified {
-            fs::remove_file(path)?;
+    for (path, metadata) in files {
+        match fs::symlink_metadata(&path) {
+            Ok(now) if unchanged(&metadata, &now)? => fs::remove_file(path)?,
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     for directory in directories.iter().skip(1).rev() {
-        if fs::read_dir(directory)?.next().is_none() {
+        // Something newer in it keeps it.
+        if fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none()) {
             fs::remove_dir(directory)?;
         }
     }
@@ -796,9 +824,20 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     .map_err(io::Error::other)?;
 
     let registry = layout.common.join(repo::SECRETS_DIR);
-    let files = if moved_by_hand { &root } else { old };
+    let from = if moved_by_hand { &root } else { old };
+    if from
+        .join(repo::SORREL_DIR)
+        .join(crate::restore::RESTORE_STATE_FILE)
+        .exists()
+    {
+        // The files, provider configuration included, are not the final ones.
+        return Err(io::Error::other(format!(
+            "a command was interrupted while it changed files there; run `sorrel status` in {} before you move it",
+            repo::display_path(old)
+        )));
+    }
     let protected =
-        sorrel_core::secret_provider_paths(files, old, &registry).map_err(io::Error::other)?;
+        sorrel_core::secret_provider_paths(from, old, &registry).map_err(io::Error::other)?;
     if !moved_by_hand {
         fs::rename(old, &root).map_err(|error| {
             if error.kind() == io::ErrorKind::CrossesDevices {
@@ -935,11 +974,19 @@ mod tests {
         fs::write(root.join("edited"), "old").unwrap();
         #[cfg(unix)]
         fs::hard_link(root.join("build/deep/old"), root.join("same")).unwrap();
+        // Older files that are moved in later, on their own or in a directory.
+        let moved = temp.path().join("moved");
+        fs::create_dir(&moved).unwrap();
+        fs::write(moved.join("file"), "old").unwrap();
         let started = stamp_now(temp.path()).unwrap();
         fs::write(root.join("edited"), "new").unwrap();
+        #[cfg(unix)]
+        fs::rename(&moved, root.join("build/moved")).unwrap();
+        #[cfg(not(unix))]
         fs::write(root.join("build/new"), "new").unwrap();
         remove_older(&root, started).unwrap();
-        assert!(!root.join("build/deep").exists());
+        #[cfg(unix)]
+        assert!(root.join("build/moved/file").exists() && !root.join("same").exists());
         assert_eq!(
             finish_removal(&root).unwrap(),
             ["build", "edited"].map(PathBuf::from)

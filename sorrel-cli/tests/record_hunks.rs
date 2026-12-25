@@ -189,6 +189,9 @@ fn a_file_that_became_a_directory_is_not_recorded_by_hunk() {
     let root = dir.path();
     fs::remove_file(root.join("b.txt")).unwrap();
     fs::create_dir(root.join("b.txt")).unwrap();
+    let deletion = id_of(root, "b.txt", "\"b\"");
+    let message = error(root, &["change", "create", "-m", "x", "--hunk", &deletion]);
+    assert!(message.contains("--path"), "{message}");
     for file in ["b.txt/one", "b.txt/two"] {
         fs::write(root.join(file), "inner\n").unwrap();
     }
@@ -213,4 +216,27 @@ fn a_path_spelled_differently_still_includes_its_hunks() {
         json(root, &args);
         assert!(hunks(root).iter().all(|hunk| hunk.0 != "a.txt"));
     }
+}
+
+#[test]
+fn whole_files_are_recorded_by_hunk_wherever_they_are() {
+    let dir = edited();
+    let root = dir.path();
+    fs::create_dir_all(root.join("new/deep")).unwrap();
+    fs::write(root.join("new/deep/one"), "one\n").unwrap();
+    fs::write(root.join("new/deep/two"), "two\n").unwrap();
+    fs::remove_file(root.join("b.txt")).unwrap();
+    let (one, deletion) = (
+        id_of(root, "new/deep/one", "one"),
+        id_of(root, "b.txt", "\"b\""),
+    );
+    let args = [
+        "change", "create", "-m", "x", "--hunk", &one, "--hunk", &deletion,
+    ];
+    // The two files and the two new directories.
+    assert_eq!(json(root, &args)["object"]["changedPaths"], 4);
+    let left: Vec<_> = hunks(root).into_iter().map(|hunk| hunk.0).collect();
+    assert_eq!(left, ["a.txt", "a.txt", "a.txt", "c.txt", "new/deep/two"]);
+    json(root, &["change", "create", "-m", "rest"]);
+    assert_eq!(json(root, &["status"])["worktree"]["dirty"], false);
 }

@@ -106,8 +106,15 @@ fn leave_record_of(root: &Path, before: &Value, after: &Value, operation: &str) 
     let saved = root.join(".sorrel/restore-saved");
     fs::create_dir_all(&saved).unwrap();
     let extra = BTreeMap::new();
-    let originals =
-        record_originals(&store, root, &id(before), &id(after), &extra, &saved).unwrap();
+    let originals = record_originals(
+        &store,
+        root,
+        (&id(before), &id(before)),
+        &id(after),
+        &extra,
+        &saved,
+    )
+    .unwrap();
     let record = json!({
         "version": 1, "command": "lane switch", "to": after["snapshot"],
         "head": before, "end": {"operation": operation}, "files": {}, "originals": originals,
@@ -173,10 +180,22 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
 
     // A command stopped before it wrote its record leaves nothing for long.
     put(root, ".sorrel/restore-saved/copy", "private\n");
-    put(root, ".sorrel/tmp/restore-1-1", "private\n");
+    put(root, ".sorrel/restore-tmp/restore-1-1", "private\n");
     ok(root, &["status"]);
     assert!(!root.join(".sorrel/restore-saved").exists());
-    assert!(!root.join(".sorrel/tmp/restore-1-1").exists());
+    assert!(!root.join(".sorrel/restore-tmp").exists());
+
+    // Clearing up does not follow links.
+    #[cfg(unix)]
+    {
+        let elsewhere = TempDir::new().unwrap();
+        put(elsewhere.path(), "restore-notes.txt", "mine\n");
+        for name in ["restore-saved", "restore-tmp"] {
+            std::os::unix::fs::symlink(elsewhere.path(), root.join(".sorrel").join(name)).unwrap();
+        }
+        ok(root, &["status"]);
+        assert_eq!(read(elsewhere.path(), "restore-notes.txt"), "mine\n");
+    }
 
     // Commands that run without the workspace lock stop as well.
     put(root, "changed.txt", "main\n");

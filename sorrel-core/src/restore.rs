@@ -105,17 +105,20 @@ pub type Originals = BTreeMap<PathBuf, Original>;
 /// Records what stands at every path that restoring `to` over `from` and then
 /// writing `extra` files (path → blob) would change.
 ///
-/// Unrecorded file contents are copied to `saved`, an existing private
+/// `from` is the snapshot whose files the restore replaces, and the one whose
+/// contents count as recorded: those can be read from the store again. Other
+/// contents are copied to `saved`, an existing private
 /// directory, rather than to the object store: they may be secret.
 pub fn record_originals(
     store: &impl ObjectStore,
     root: &Path,
-    from: &ObjectId,
+    (from, recorded): (&ObjectId, &ObjectId),
     to: &ObjectId,
     extra: &BTreeMap<PathBuf, ObjectId>,
     saved: &Path,
 ) -> SnapshotResult<Originals> {
     let old = read_entries(store, from)?;
+    let recorded = read_entries(store, recorded)?;
     let new = read_entries(store, to)?;
     let mut originals = Originals::new();
     for path in old
@@ -150,7 +153,7 @@ pub fn record_originals(
                 {
                     continue;
                 }
-                let recorded = old.files.get(path).is_some_and(|(old, _)| *old == id);
+                let recorded = recorded.files.get(path).is_some_and(|(old, _)| *old == id);
                 if !recorded {
                     save(&saved.join(id.to_hex()), &content)?;
                 }
@@ -384,6 +387,28 @@ mod tests {
         ("was-dir", "new"),
     ];
 
+    /// A snapshot taken only to compare with keeps nothing for the user.
+    #[test]
+    fn contents_that_are_not_recorded_are_saved_even_if_they_are_stored() {
+        let store = InMemoryObjectStore::new();
+        let tree = TempDir::new().unwrap();
+        let saved = TempDir::new().unwrap();
+        put(tree.path(), &[("file", "recorded")]);
+        let recorded = snapshot(&store, tree.path());
+        put(tree.path(), &[("file", "new")]);
+        let to = snapshot(&store, tree.path());
+        put(tree.path(), &[("file", "dirty")]);
+        let from = snapshot(&store, tree.path());
+        let extra = BTreeMap::new();
+        for (baseline, copies) in [(&recorded, 1), (&from, 0)] {
+            let _ = fs::remove_dir_all(saved.path());
+            fs::create_dir(saved.path()).unwrap();
+            let from = (&from, baseline);
+            record_originals(&store, tree.path(), from, &to, &extra, saved.path()).unwrap();
+            assert_eq!(fs::read_dir(saved.path()).unwrap().count(), copies);
+        }
+    }
+
     /// Every subset of the finished steps is undone completely.
     #[test]
     fn undoes_a_restore_stopped_after_any_step() {
@@ -410,7 +435,7 @@ mod tests {
             put(root, &[("changed", "dirty"), ("removed/file", "dirty")]);
             let before = listing(root);
             let originals =
-                record_originals(&store, root, &from, &to, &extra, saved.path()).unwrap();
+                record_originals(&store, root, (&from, &from), &to, &extra, saved.path()).unwrap();
             assert_eq!(fs::read_dir(saved.path()).unwrap().count(), 1);
             if done(0) {
                 put(root, &[("changed", "new")]);
@@ -460,7 +485,7 @@ mod tests {
         let root = old.path();
         let extra = BTreeMap::new();
         let saved = scratch.path();
-        let originals = record_originals(&store, root, &from, &to, &extra, saved).unwrap();
+        let originals = record_originals(&store, root, (&from, &from), &to, &extra, saved).unwrap();
         assert!(!originals.contains_key(Path::new("same")));
 
         put(root, &[("changed", "ne"), ("untracked", "mine")]);
@@ -511,7 +536,7 @@ mod tests {
         let (from, to) = (snapshot(&store, root), snapshot(&store, new.path()));
         let (extra, scratch) = (BTreeMap::new(), TempDir::new().unwrap());
         let saved = scratch.path();
-        let originals = record_originals(&store, root, &from, &to, &extra, saved).unwrap();
+        let originals = record_originals(&store, root, (&from, &from), &to, &extra, saved).unwrap();
 
         let outside = TempDir::new().unwrap();
         put(outside.path(), &[("file", "new")]);

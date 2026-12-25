@@ -107,8 +107,8 @@ sorrel change create -m "Record remaining work"
 Each selector names an exact file or a directory subtree at path-component
 boundaries (`src` does not select `src-old`). Paths are relative to the workspace
 root; `./` and trailing separators are normalized. Quote filenames containing
-shell metacharacters: selectors are literal, with no glob matching. `--path .` selects the visible workspace. Omitting `--path` retains
-full-workspace recording.
+shell metacharacters: selectors are literal, with no glob matching. `--path .` selects the visible workspace. Omitting both
+`--path` and `--hunk` records the full workspace.
 
 To record only some changes within a file, name them with repeatable `--hunk`
 selectors. `diff` shows the id of each hunk after its line numbers, and as `id`
