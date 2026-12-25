@@ -24,6 +24,7 @@ pub mod restore;
 pub mod run_log;
 pub mod secret_cmd;
 pub mod secretspec_bridge;
+mod signals;
 pub mod sync;
 pub mod workflow_cmd;
 pub mod workspace;

@@ -103,7 +103,9 @@ fn show(remote: &str, id: &str) -> io::Result<CommandOutput> {
         None
     };
     let submitted = text(&proposal, "sourceSnapshot");
-    let moved = head.as_ref().map(|head| head != submitted);
+    let moved = head
+        .filter(|_| !submitted.is_empty())
+        .map(|head| head != submitted);
     Ok(CommandOutput {
         human: describe(&proposal, &integration, moved),
         json: json!({

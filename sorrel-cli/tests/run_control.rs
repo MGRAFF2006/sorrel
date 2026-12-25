@@ -269,3 +269,60 @@ fn a_second_interrupt_kills_the_job() {
     assert_eq!(output.status.code(), Some(130));
     assert!(!is_alive(pid.trim()));
 }
+
+/// `setsid` is not everywhere, but Python is where these tests run.
+#[test]
+fn an_interrupted_run_is_written_down_though_something_escaped() {
+    let escape = "import os, time\nif os.fork() == 0:\n os.setsid()\n open('pid', 'w').write(f'{os.getpid()}\\n')\n time.sleep(60)\ntime.sleep(60)";
+    let command = format!("python3 -c {}", shell_quoted(escape));
+    let (dir, run, id) = start(&command);
+    let pid = wait_for("pid", || {
+        fs::read_to_string(dir.path().join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    for _ in 0..2 {
+        let signal = format!("kill -s INT {}", run.id());
+        let status = Command::new("sh").args(["-c", &signal]).status();
+        assert!(status.unwrap().success());
+        thread::sleep(Duration::from_millis(300));
+    }
+    let (_, json) = result(run);
+    let _ = Command::new("kill").arg(pid.trim()).status();
+    assert_eq!(json["status"], "cancelled");
+    let shown = ok(dir.path(), &["run", "show", &id]);
+    assert_eq!(shown["run"]["status"], "cancelled");
+}
+
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[test]
+fn a_hangup_cancels_except_under_nohup() {
+    for (wrapper, status) in [("", "cancelled"), ("trap '' HUP; ", "completed")] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let workflow = "jobs:\n  test:\n    command: touch started; sleep 2\n";
+        fs::write(root.join("sorrel.workflow.yml"), workflow).unwrap();
+        let command = format!(
+            "{wrapper}exec '{}' workflow run test --json",
+            env!("CARGO_BIN_EXE_sorrel")
+        );
+        let run = Command::new("sh")
+            .args(["-c", &command])
+            .current_dir(root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for("start", || root.join("started").exists().then_some(()));
+        let signal = format!("kill -s HUP {}", run.id());
+        assert!(Command::new("sh")
+            .args(["-c", &signal])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(result(run).1["status"], status);
+    }
+}

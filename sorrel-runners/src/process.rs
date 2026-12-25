@@ -100,7 +100,7 @@ pub(crate) fn run(
     let mut stderr = Stream::new(OutputStream::Stderr);
     let mut asked = Instant::now();
     let mut stopping: Option<Instant> = None;
-    let mut killed = false;
+    let mut killed: Option<Instant> = None;
     let mut ended = None;
     let status = loop {
         let closed = match pieces.recv_timeout(POLL) {
@@ -139,11 +139,14 @@ pub(crate) fn run(
                     stopping = Some(asked);
                 }
             }
-            Some(since) if !killed && (since.elapsed() >= GRACE || observer.is_impatient()) => {
+            Some(since)
+                if killed.is_none() && (since.elapsed() >= GRACE || observer.is_impatient()) =>
+            {
                 groups.kill(&mut child);
-                killed = true;
+                killed = Some(Instant::now());
             }
-            Some(since) if since.elapsed() >= GRACE + Duration::from_secs(1) => {
+            // Something out of reach may still hold the pipes.
+            Some(_) if killed.is_some_and(|at| at.elapsed() >= Duration::from_secs(1)) => {
                 break match ended {
                     Some(status) => status,
                     None => child.wait()?,

@@ -5,8 +5,6 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +15,7 @@ use sorrel_runners::{Observer, OutputStream};
 
 use crate::preview::{self, Contents};
 use crate::repo;
+use crate::signals::Signals;
 use crate::CommandOutput;
 
 pub const LOG_MEDIA_TYPE: &str = "application/vnd.sorrel.runner.log+jsonl;version=1";
@@ -182,8 +181,7 @@ pub struct Recorder<'a> {
     /// What went wrong first. The job goes on; its result says so in the end.
     error: Option<io::Error>,
     redact: &'a dyn Fn(&str) -> String,
-    /// How many signals have asked for the end.
-    signals: Arc<AtomicUsize>,
+    signals: Signals,
     stopped: bool,
 }
 
@@ -196,9 +194,11 @@ struct Recording {
 impl<'a> Recorder<'a> {
     /// `redact` removes what the runner does not know as secret.
     pub fn begin(manifest: RunManifest, redact: &'a dyn Fn(&str) -> String) -> Self {
-        let signals = Arc::new(AtomicUsize::new(0));
-        let mut error = count_signals(&signals).err();
-        let mut run = None;
+        let (mut run, mut error) = (None, None);
+        let signals = Signals::expect().unwrap_or_else(|failed| {
+            error = Some(failed);
+            Signals::none()
+        });
         if repo::is_initialized() {
             match begin_run(&manifest) {
                 Ok(recording) => run = Some(recording),
@@ -259,55 +259,13 @@ impl Observer for Recorder<'_> {
 
     fn is_cancelled(&mut self) -> bool {
         let asked = |run: &Recording| run.dir.join(CANCEL_FILE).exists();
-        self.stopped = self.stopped
-            || self.signals.load(Ordering::Relaxed) > 0
-            || self.run.as_ref().is_some_and(asked);
+        self.stopped =
+            self.stopped || self.signals.count() > 0 || self.run.as_ref().is_some_and(asked);
         self.stopped
     }
 
     fn is_impatient(&mut self) -> bool {
-        self.signals.load(Ordering::Relaxed) > 1
-    }
-}
-
-/// Counts requests to end, which the job does not get: it is in a process group
-/// of its own. After the second one this process ends soon in any case.
-#[cfg(unix)]
-fn count_signals(count: &Arc<AtomicUsize>) -> io::Result<()> {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-    let mut wanted = vec![SIGINT, SIGQUIT, SIGTERM];
-    if !hangup_is_ignored() {
-        wanted.push(SIGHUP);
-    }
-    let mut signals = signal_hook::iterator::Signals::new(wanted)?;
-    let count = Arc::clone(count);
-    thread::spawn(move || {
-        for _ in signals.forever() {
-            if count.fetch_add(1, Ordering::Relaxed) > 0 {
-                // Time for killing the job.
-                thread::sleep(Duration::from_secs(2));
-                std::process::exit(130);
-            }
-        }
-    });
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn count_signals(_: &Arc<AtomicUsize>) -> io::Result<()> {
-    Ok(())
-}
-
-/// Whether this runs under `nohup`, whose purpose a handler would defeat.
-#[cfg(unix)]
-fn hangup_is_ignored() -> bool {
-    use std::io::IsTerminal;
-    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
-    let ignored = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
-    match ignored.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok()) {
-        Some(mask) => mask & 1 != 0,
-        // Other systems do not tell, but it redirects both.
-        None => !io::stdout().is_terminal() && !io::stderr().is_terminal(),
+        self.signals.count() > 1
     }
 }
 
