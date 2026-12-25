@@ -713,7 +713,10 @@ pub fn restore_snapshot_to_directory(
 /// Like [`restore_snapshot_to_directory`], but replaces each file in one step,
 /// so a restore that stops early leaves no partial file. New contents are first
 /// written to `scratch`, an existing directory that should be on the same
-/// filesystem as `target`; files on another one are written in place.
+/// filesystem as `target`. Files on another one are written in place, as are all
+/// files outside Unix and those whose owner, group or extended attributes, such
+/// as an access list, a replacement would lose. Access lists on macOS are not
+/// noticed.
 pub fn restore_snapshot_replacing(
     store: &impl ObjectStore,
     snapshot_id: &ObjectId,

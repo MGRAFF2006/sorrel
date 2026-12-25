@@ -229,7 +229,11 @@ fn keep_saved(originals: &Originals, kept: &[PathBuf]) -> io::Result<Option<Path
             fs::create_dir_all(parent)?;
         }
         fs::copy(repo::sorrel_dir().join(SAVED_DIR).join(blob), &target)?;
-        fs::File::open(&target)?.sync_all()?;
+        // Windows flushes only what is open for writing.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)?
+            .sync_all()?;
     }
     if let Some(directory) = &directory {
         sorrel_core::durability::flush_root_ancestors(directory)?;

@@ -615,8 +615,10 @@ sorrel workspace move agent-b ../agent-b-review
 `remove` refuses while the directory has unrecorded changes or an unfinished
 merge. It deletes the recorded files and lists what it left in place, such as
 ignored build output and local secrets; `--delete-ignored` deletes that as well,
-except files that appear or change while it runs. Nothing is
-removed while something is mounted in the directory.
+except files that appear or change while it runs. On Linux, nothing is removed
+while something is mounted in the directory. Elsewhere unmount it yourself first:
+`--delete-ignored` leaves other filesystems alone, but recorded files are deleted
+wherever they are.
 Recorded work stays on the lane, and the directory's operation log and
 checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
 already gone, `remove` only unregisters it. To hand a lane to a new directory,
@@ -700,9 +702,9 @@ Each file is replaced in one step, so it has either its old or its new content.
 There are two exceptions, which are written in place: files on another
 filesystem than `.sorrel`, and files with an owner, group, access list or other
 extended attributes that a replacement would lose. On Windows, all files are
-written in place. If the process is killed
-while it writes one of these, the file is incomplete and treated like one that
-someone changed.
+written in place. If the process is killed while it writes one of these, the file
+is incomplete and treated like one that someone changed. Access lists on macOS are
+not noticed, so a replaced file loses its list there.
 
 A deleted file or directory that others could use through its group or an access
 list comes back for its owner only, and the message names it. On Windows it comes
