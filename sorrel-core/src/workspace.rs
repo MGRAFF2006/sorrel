@@ -229,9 +229,10 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
     let recorded = read_tree(store, &read_snapshot(store, recorded)?.root_tree.id)?;
     for name in PROVIDER_CONFIGS {
         if let Some(bytes) = read_optional(&root.join(name))? {
-            match selection.add_provider_config(Path::new(name), &bytes) {
-                Err(SnapshotError::WorkspaceConfiguration { .. }) => {}
-                result => result?,
+            // Conflict markers make it unparseable. Anything else that is wrong
+            // with it could hide a protected file.
+            if let Ok(config) = parse_provider_config(&root.join(name), &bytes) {
+                selection.protect_providers(Path::new(name), &config)?;
             }
         }
         let entry = recorded
@@ -670,14 +671,13 @@ impl WorkspaceSelection {
     }
 
     pub(crate) fn add_provider_config(&mut self, path: &Path, bytes: &[u8]) -> SnapshotResult<()> {
+        let config = parse_provider_config(&self.root.join(path), bytes)?;
+        self.protect_providers(path, &config)
+    }
+
+    fn protect_providers(&mut self, path: &Path, config: &Value) -> SnapshotResult<()> {
         let file = self.root.join(path);
-        let config: Value = if path == Path::new("secretspec.toml") {
-            let text = std::str::from_utf8(bytes).map_err(|error| config_error(&file, error))?;
-            toml::from_str(text).map_err(|error| config_error(&file, error))?
-        } else {
-            serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(&file, error))?
-        };
-        self.json_providers(&config)?;
+        self.json_providers(config)?;
         if let Some(imports) = config.pointer("/localDev/import/envFiles") {
             let imports = imports
                 .as_array()
@@ -815,7 +815,20 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
+fn parse_provider_config(file: &Path, bytes: &[u8]) -> SnapshotResult<Value> {
+    if file.file_name() == Some("secretspec.toml".as_ref()) {
+        let text = std::str::from_utf8(bytes).map_err(|error| config_error(file, error))?;
+        toml::from_str(text).map_err(|error| config_error(file, error))
+    } else {
+        serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(file, error))
+    }
+}
+
 fn read_optional(path: &Path) -> SnapshotResult<Option<Vec<u8>>> {
+    // Opening a FIFO would wait for a writer.
+    if fs::metadata(path).is_ok_and(|metadata| !metadata.is_file() && !metadata.is_dir()) {
+        return Err(config_error(path, "must be a regular file"));
+    }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

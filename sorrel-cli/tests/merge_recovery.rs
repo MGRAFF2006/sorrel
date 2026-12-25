@@ -101,6 +101,10 @@ fn abort_keeps_a_provider_file_that_only_the_recorded_configuration_names() {
     let conflicted = std::fs::read(root.join("sorrel.secrets.yml")).unwrap();
     assert!(String::from_utf8_lossy(&conflicted).contains("<<<<<<< ours"));
     std::fs::write(root.join("local-secrets"), "TOKEN=real\n").unwrap();
+    let invalid = "secretRefs:\n  - provider: \"dotenv:%FF\"\n  - provider: dotenv:x\n";
+    std::fs::write(root.join("sorrel.secrets.yml"), invalid).unwrap();
+    let error = sorrel_error(root, &["merge", "--abort"]);
+    assert!(error.contains("invalid workspace configuration"), "{error}");
     // Still conflicted, resolved without the declaration, and removed.
     for config in [Some(&conflicted[..]), Some(b"secretRefs: []\n"), None] {
         match config {

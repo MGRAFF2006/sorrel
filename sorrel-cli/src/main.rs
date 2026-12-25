@@ -673,6 +673,8 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     }
 
     let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
+    // `secret get --reveal` prints the value itself.
+    let is_secret = matches!(&cli.command, Commands::Secret { .. });
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
@@ -684,7 +686,11 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         write_json(io::stdout().lock(), &output.json)?;
     } else {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{}", neutralize_message(&output.human))?;
+        if is_secret {
+            writeln!(stdout, "{}", output.human)?;
+        } else {
+            writeln!(stdout, "{}", neutralize_message(&output.human))?;
+        }
     }
     Ok(ExitCode::from(code))
 }

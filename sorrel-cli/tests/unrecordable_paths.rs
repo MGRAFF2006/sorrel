@@ -136,3 +136,17 @@ fn terminal_output_escapes_text_that_reorders_a_file_name() {
     let (_, _, error) = sorrel(root, &["lane", "switch", "no\u{202e}lane"]);
     assert!(!error.contains('\u{202e}'), "{error}");
 }
+
+#[test]
+fn a_fifo_in_place_of_an_ignore_file_is_reported() {
+    let dir = workspace();
+    let root = dir.path();
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join(".sorrelignore"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (success, _, error) = sorrel(root, &["status"]);
+    assert!(!success);
+    assert!(error.contains("must be a regular file"), "{error}");
+}
