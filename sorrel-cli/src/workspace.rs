@@ -957,7 +957,8 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     {
         // The files, provider configuration included, are not the final ones.
         return Err(io::Error::other(format!(
-            "a command was interrupted while it changed files there; run `sorrel status` in {} before you move it",
+            "a command was interrupted while it changed files there; {}run `sorrel status` in {} before you move it",
+            if moved_by_hand { "move the directory back and " } else { "" },
             repo::display_path(old)
         )));
     }

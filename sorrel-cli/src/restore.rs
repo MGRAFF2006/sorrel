@@ -388,7 +388,7 @@ impl Undone {
         }
         if !self.restricted.is_empty() {
             text.push_str(&format!(
-                "; these had been deleted and are back for their owner only, because others had access through a group or an access list; give it to them again: {}",
+                "; these are back for their owner only, because they or their directory had been created again and would let in others than before; check who should have access: {}",
                 list(&self.restricted)
             ));
         }

@@ -250,8 +250,9 @@ fn create_private_dir(path: &Path) -> SnapshotResult<()> {
 pub struct UndoneRestore {
     /// Paths that have other content by now and were left alone.
     pub kept: Vec<PathBuf>,
-    /// Paths that had to be created again and are now only for their owner,
-    /// because others had access in a way that is not recorded.
+    /// Paths that are now only for their owner. They or a directory above them
+    /// had been created again, and the recorded permission bits would let in
+    /// others than before.
     pub restricted: Vec<PathBuf>,
 }
 
@@ -308,10 +309,19 @@ pub fn undo_restore(
     // it finds, so another mode is someone's wish or that of a new directory.
     let mut recreated = Vec::new();
     let mut restricted = Vec::new();
+    // Those that let in others than before, who could read what is put there.
+    let mut opened: Vec<&Path> = Vec::new();
     for (path, original) in originals {
         if let Original::Directory { mode, shared } = original {
             match look(root, path)? {
-                Found::Directory => {}
+                Found::Directory => {
+                    let target = safe_target_path(root, path)?;
+                    if permission_bits(&target)? & !mode & 0o077 != 0
+                        || *shared && !is_shared(&target)?
+                    {
+                        opened.push(path);
+                    }
+                }
                 Found::Missing => {
                     create_private_dir(&safe_target_path(root, path)?)?;
                     if *shared {
@@ -340,12 +350,20 @@ pub fn undo_restore(
         // A restore keeps who may read and write a file. If that is different
         // now, someone changed it since, or created another file with the same
         // content. Neither may open the original to more people.
-        let mode = match &found {
-            Found::File(_) => mode & (permission_bits(&safe_target_path(root, path)?)? | 0o111),
-            _ if *shared => mode & 0o700,
-            _ => *mode,
+        let (mut bits, lost_access) = match &found {
+            Found::File(_) => {
+                let target = safe_target_path(root, path)?;
+                (
+                    mode & (permission_bits(&target)? | 0o111),
+                    *shared && !is_shared(&target)?,
+                )
+            }
+            _ => (*mode, *shared),
         };
-        let missing = matches!(found, Found::Missing);
+        let private = lost_access || opened.iter().any(|directory| path.starts_with(directory));
+        if private {
+            bits &= 0o700;
+        }
         let restore = match found {
             // A restore never leaves a path missing that it writes over.
             Found::Missing => !new.files.contains_key(path),
@@ -367,8 +385,8 @@ pub fn undo_restore(
             read_blob(store, &id)?.content
         };
         let target = safe_target_path(root, path)?;
-        replace_file_with_mode(&target, &content, FileMode::Exact(mode), scratch)?;
-        if missing && *shared {
+        replace_file_with_mode(&target, &content, FileMode::Exact(bits), scratch)?;
+        if private {
             restricted.push(path.clone());
         }
     }
@@ -568,15 +586,16 @@ mod tests {
     /// The same permission bits would let in others than before.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_deleted_file_with_an_access_list_comes_back_for_its_owner_only() {
+    fn a_new_file_in_place_of_one_with_an_access_list_is_for_its_owner_only() {
         use rustix::fs::{lsetxattr, XattrFlags};
         use std::os::unix::fs::PermissionsExt;
         let store = InMemoryObjectStore::new();
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
+        put(root, &[("again", "new")]);
         let to = snapshot(&store, root);
-        put(root, &[("plain", "old"), ("team", "old")]);
-        for path in ["plain", "team"] {
+        put(root, &[("plain", "old"), ("team", "old"), ("again", "old")]);
+        for path in ["plain", "team", "again"] {
             fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o640)).unwrap();
         }
         let from = snapshot(&store, root);
@@ -596,20 +615,63 @@ mod tests {
         }
         let name = "system.posix_acl_access";
         // Not every filesystem has them.
-        if lsetxattr(root.join("team"), name, &list, XattrFlags::empty()).is_err() {
-            return;
+        for path in ["team", "again"] {
+            if lsetxattr(root.join(path), name, &list, XattrFlags::empty()).is_err() {
+                return;
+            }
         }
         let extra = BTreeMap::new();
         let from = (&from, &from);
         let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
-        for path in ["plain", "team"] {
+        for path in ["plain", "team", "again"] {
             fs::remove_file(root.join(path)).unwrap();
+        }
+        // Someone else's new file has no access list.
+        put(root, &[("again", "new")]);
+        let (saved, scratch) = (saved.path(), saved.path());
+        let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert_eq!(undone.restricted, ["again", "team"].map(PathBuf::from));
+        assert_eq!(fs::read(root.join("again")).unwrap(), b"old");
+        assert_eq!(permission_bits(&root.join("again")).unwrap(), 0o600);
+        assert_eq!(permission_bits(&root.join("plain")).unwrap(), 0o640);
+        assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_opened_since_does_not_expose_what_is_put_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = InMemoryObjectStore::new();
+        let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = tree.path();
+        let to = snapshot(&store, root);
+        put(root, &[("closed/deep/file", "old"), ("open/file", "old")]);
+        let set =
+            |path, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode));
+        for (path, mode) in [
+            ("closed", 0o700),
+            ("closed/deep", 0o755),
+            ("closed/deep/file", 0o644),
+            ("open", 0o755),
+            ("open/file", 0o644),
+        ] {
+            set(path, mode).unwrap();
+        }
+        let from = snapshot(&store, root);
+        let extra = BTreeMap::new();
+        let from = (&from, &from);
+        let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
+        for path in ["closed", "open"] {
+            fs::remove_dir_all(root.join(path)).unwrap();
+            fs::create_dir(root.join(path)).unwrap();
+            set(path, 0o755).unwrap();
         }
         let (saved, scratch) = (saved.path(), saved.path());
         let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
-        assert_eq!(undone.restricted, [PathBuf::from("team")]);
-        assert_eq!(permission_bits(&root.join("plain")).unwrap(), 0o640);
-        assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
+        assert_eq!(undone.restricted, [PathBuf::from("closed/deep/file")]);
+        let bits = |path| permission_bits(&root.join(path)).unwrap();
+        assert_eq!(bits("closed/deep/file"), 0o600);
+        assert_eq!(bits("open/file"), 0o644);
     }
 
     #[cfg(unix)]
