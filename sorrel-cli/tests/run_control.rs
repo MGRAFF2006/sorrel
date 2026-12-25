@@ -218,3 +218,33 @@ fn what_a_finished_job_left_behind_is_stopped_too() {
         (!is_alive(pid.trim())).then_some(())
     });
 }
+
+#[test]
+fn what_an_earlier_job_left_behind_is_stopped_too() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let setup = "sh -c 'echo $$ > pid; while :; do sleep 0.1; done' > out 2>&1 &";
+    let workflow = format!(
+        "jobs:\n  setup:\n    command: {}\n  test:\n    needs: [setup]\n    command: touch started; sleep 60\n",
+        serde_json::to_string(setup).unwrap()
+    );
+    fs::write(root.join("sorrel.workflow.yml"), workflow).unwrap();
+    let run = sorrel(root, &["workflow", "run", "test", "--json"])
+        .spawn()
+        .unwrap();
+    wait_for("start", || root.join("started").exists().then_some(()));
+    let pid = wait_for("pid", || {
+        fs::read_to_string(root.join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    assert!(is_alive(pid.trim()));
+    let runs = ok(root, &["run", "list"]);
+    let id = runs["runs"][0]["id"].as_str().unwrap();
+    assert_eq!(ok(root, &["run", "cancel", id])["status"], "cancelled");
+    result(run);
+    wait_for("end of the process", || {
+        (!is_alive(pid.trim())).then_some(())
+    });
+}

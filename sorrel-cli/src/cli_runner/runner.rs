@@ -223,7 +223,7 @@ mod tests {
             workflow_id: "workflow_validate_protocol".to_owned(),
             job_name: "test".to_owned(),
             runner_id: "runner_local_process".to_owned(),
-            command: "printf '%s' \"$SORREL_TEST_SECRET\"".to_owned(),
+            command: "printf '%s %s' \"${#SORREL_TEST_SECRET}\" \"$SORREL_TEST_SECRET\"".to_owned(),
             shell: "sh".to_owned(),
             secret_refs: vec![],
             environment: Some("dev".to_owned()),
@@ -243,7 +243,7 @@ mod tests {
         let outcome = LocalProcessRunner
             .run_with_env(&bundle, &evaluator, env)
             .expect("run succeeds");
-        assert_eq!(outcome.stdout, "injected-value");
+        assert_eq!(outcome.stdout, "14 <sorrel:redacted SORREL_TEST_SECRET>");
         assert_eq!(
             outcome.injected_secrets,
             vec!["SORREL_TEST_SECRET".to_owned()]

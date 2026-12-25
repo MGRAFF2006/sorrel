@@ -98,7 +98,7 @@ fn show(remote: &str, id: &str) -> io::Result<CommandOutput> {
     let submitted = text(&proposal, "sourceSnapshot");
     let moved = head.as_ref().map(|head| head != submitted);
     Ok(CommandOutput {
-        human: describe(&proposal, &integration, moved, &name),
+        human: describe(&proposal, &integration, moved),
         json: json!({
             "command": "proposal show",
             "mocked": false,
@@ -110,7 +110,7 @@ fn show(remote: &str, id: &str) -> io::Result<CommandOutput> {
     })
 }
 
-fn describe(proposal: &Value, integration: &Value, moved: Option<bool>, remote: &str) -> String {
+fn describe(proposal: &Value, integration: &Value, moved: Option<bool>) -> String {
     let mut lines = vec![
         format!("{}  {}", shown(proposal, "id"), shown(proposal, "title")),
         format!("Status: {}", shown(proposal, "status")),
@@ -132,10 +132,10 @@ fn describe(proposal: &Value, integration: &Value, moved: Option<bool>, remote: 
         ));
     }
     if moved == Some(true) {
+        let lane = repo::lane_display_name(text(proposal, "sourceLane"));
         lines.push(format!(
-            "The lane is not what was submitted here; to propose what it has now, switch to it and \
-             run `sorrel lane submit --remote {}`",
-            line(remote)
+            "Lane {} is not what was submitted here any more",
+            line(&lane)
         ));
     }
     let comments = list_of(proposal, "comments");

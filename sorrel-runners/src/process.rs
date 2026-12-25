@@ -53,7 +53,7 @@ pub fn run_observed(
     observer: &mut dyn Observer,
 ) -> io::Result<Finished> {
     let redactor = Redactor::inherited(metadata);
-    let (output, cancelled) = run(command, &redactor, observer)?;
+    let (output, cancelled) = run(command, &redactor, &mut Groups::default(), observer)?;
     Ok(Finished {
         status: output.status,
         stdout: redactor.redact(&String::from_utf8_lossy(&output.stdout)),
@@ -63,18 +63,20 @@ pub fn run_observed(
 }
 
 /// Like [`Command::output`]. Returns the raw output and whether the process was
-/// stopped for the observer.
+/// stopped for the observer, with all in `groups`, which it is added to.
 pub(crate) fn run(
     command: &mut Command,
     redactor: &Redactor,
+    groups: &mut Groups,
     observer: &mut dyn Observer,
 ) -> io::Result<(Output, bool)> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    Group::prepare(command);
+    Groups::prepare(command);
     if observer.is_cancelled() {
+        groups.end();
         let output = Output {
             status: stopped_status(),
             stdout: Vec::new(),
@@ -83,7 +85,7 @@ pub(crate) fn run(
         return Ok((output, true));
     }
     let mut child = command.spawn()?;
-    let group = Group::of(&child);
+    groups.add(&child);
     let (sender, pieces) = mpsc::channel();
     // Not joined: a process that left the group can keep a pipe open for ever.
     read_in_background(child.stdout.take(), OutputStream::Stdout, sender.clone());
@@ -114,25 +116,26 @@ pub(crate) fn run(
             }
             // A last time, for what it leaves running.
             if ended.is_some() && stopping.is_none() && observer.is_cancelled() {
-                group.stop(&mut child);
+                groups.stop(&mut child);
                 stopping = Some(Instant::now());
             }
             match ended {
                 // Others may still be cleaning up, or ignore the request.
-                Some(status) if stopping.is_none() || !group.is_alive() => break status,
+                Some(status) if stopping.is_none() || !groups.are_alive() => break status,
                 _ => thread::sleep(Duration::from_millis(5)),
             }
         }
         match stopping {
             None if asked.elapsed() >= POLL => {
                 asked = Instant::now();
+                groups.are_alive();
                 if observer.is_cancelled() {
-                    group.stop(&mut child);
+                    groups.stop(&mut child);
                     stopping = Some(asked);
                 }
             }
             Some(since) if !killed && since.elapsed() >= GRACE => {
-                group.kill(&mut child);
+                groups.kill(&mut child);
                 killed = true;
             }
             Some(since) if since.elapsed() >= GRACE + Duration::from_secs(1) => {
@@ -235,57 +238,79 @@ impl Stream {
     }
 }
 
-/// The processes of a job, which are a process group. So signals reach all of
-/// them and nobody else.
-#[cfg(unix)]
-struct Group(rustix::process::Pid);
+/// The processes of a run. Those of each job are a process group, so signals
+/// reach them and nobody else.
+#[derive(Default)]
+pub(crate) struct Groups {
+    #[cfg(unix)]
+    ids: Vec<rustix::process::Pid>,
+}
 
 #[cfg(unix)]
-impl Group {
+impl Groups {
     fn prepare(command: &mut Command) {
         std::os::unix::process::CommandExt::process_group(command, 0);
     }
 
-    fn of(child: &Child) -> Self {
-        Self(rustix::process::Pid::from_child(child))
+    fn add(&mut self, child: &Child) {
+        self.ids.push(rustix::process::Pid::from_child(child));
     }
 
-    fn stop(&self, _: &mut Child) {
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::TERM);
+    fn signal(&self, signal: rustix::process::Signal) {
+        for id in &self.ids {
+            let _ = rustix::process::kill_process_group(*id, signal);
+        }
     }
 
-    fn kill(&self, _: &mut Child) {
-        let _ = rustix::process::kill_process_group(self.0, rustix::process::Signal::KILL);
+    fn stop(&mut self, _: &mut Child) {
+        self.are_alive();
+        self.signal(rustix::process::Signal::TERM);
     }
 
-    /// Whether any of them is left. Its id is not used again before.
-    fn is_alive(&self) -> bool {
-        rustix::process::test_kill_process_group(self.0).is_ok()
+    fn kill(&mut self, _: &mut Child) {
+        self.are_alive();
+        self.signal(rustix::process::Signal::KILL);
+    }
+
+    /// Whether any process is left. Forgets the groups that are gone, because
+    /// their ids can be given to others: call it often.
+    fn are_alive(&mut self) -> bool {
+        self.ids
+            .retain(|id| rustix::process::test_kill_process_group(*id).is_ok());
+        !self.ids.is_empty()
+    }
+
+    /// Stops what earlier jobs left behind.
+    fn end(&mut self) {
+        let began = Instant::now();
+        self.are_alive();
+        self.signal(rustix::process::Signal::TERM);
+        while self.are_alive() && began.elapsed() < GRACE {
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.signal(rustix::process::Signal::KILL);
     }
 }
 
 #[cfg(not(unix))]
-struct Group;
-
-#[cfg(not(unix))]
-impl Group {
+impl Groups {
     fn prepare(_: &mut Command) {}
 
-    fn of(_: &Child) -> Self {
-        Self
-    }
+    fn add(&mut self, _: &Child) {}
 
     /// They are killed together.
-    fn is_alive(&self) -> bool {
+    fn are_alive(&mut self) -> bool {
         false
     }
 
+    fn end(&mut self) {}
+
     /// There is no way to ask that every program understands.
-    fn stop(&self, child: &mut Child) {
+    fn stop(&mut self, child: &mut Child) {
         self.kill(child);
     }
 
-    fn kill(&self, child: &mut Child) {
+    fn kill(&mut self, child: &mut Child) {
         // With everything it started.
         let ended = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
@@ -317,20 +342,26 @@ mod tests {
     fn a_hidden_text_is_found_whatever_else_is_hidden() {
         let context = RedactionContext {
             metadata: RedactionMetadata::default(),
-            terms: vec!["prefix-short-suffix".to_owned(), "secret_id".to_owned()],
+            terms: vec![
+                "prefix-short-suffix".to_owned(),
+                "secret_id".to_owned(),
+                "suffix-more".to_owned(),
+            ],
         };
         let marker = "<secret_id>".to_owned();
         let secrets = vec![
             ("short".to_owned(), marker.clone()),
-            ("line\n".to_owned(), marker),
+            ("line\n".to_owned(), marker.clone()),
+            ("API".to_owned(), marker),
         ];
         let redactor = Redactor::new(context, secrets);
-        let text = "prefix-short-suffix short secret_id\nline\nMY_TOKEN=abcdef\n";
+        let text = "prefix-short-suffix short secret_id\nline\nAPI_TOKEN=abcdef\n\
+                    prefix-short-suffix-more\n";
         let shown = redactor.redact(text);
         let mask = RedactionMetadata::default().mask;
         assert_eq!(
             shown,
-            format!("{mask} <secret_id> {mask}\n<secret_id>\nMY_TOKEN={mask}\n")
+            format!("{mask} <secret_id> {mask}\n<secret_id>\n<secret_id>_TOKEN={mask}\n{mask}\n")
         );
     }
 

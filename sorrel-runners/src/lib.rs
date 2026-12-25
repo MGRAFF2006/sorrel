@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
@@ -798,8 +799,10 @@ impl LocalProcessRunner {
             }
         }
         let mut jobs = Vec::with_capacity(bundle.jobs.len());
+        // A job can leave something running for those after it.
+        let mut groups = process::Groups::default();
         for job in &bundle.jobs {
-            let (result, cancelled) = run_process_job(bundle, job, env, observer)?;
+            let (result, cancelled) = run_process_job(bundle, job, env, &mut groups, observer)?;
             let failed = result.status != RunStatus::Succeeded;
             jobs.push(result);
             if cancelled || failed && bundle.workflow.is_some() {
@@ -1005,6 +1008,7 @@ fn run_process_job(
     bundle: &JobBundle,
     job: &Job,
     env: &BTreeMap<String, String>,
+    groups: &mut process::Groups,
     observer: &mut dyn Observer,
 ) -> Result<(JobRunResult, bool)> {
     let (program, args) = job.command.to_program_and_args()?;
@@ -1023,7 +1027,7 @@ fn run_process_job(
 
     let redactor = Redactor::for_job(bundle, job, env);
     let started_at = unix_millis();
-    let (output, cancelled) = process::run(&mut command, &redactor, observer)
+    let (output, cancelled) = process::run(&mut command, &redactor, groups, observer)
         .map_err(|source| RunnerError::Spawn { program, source })?;
     let finished_at = unix_millis();
 
@@ -1401,8 +1405,7 @@ fn build_redaction_context(bundle: &JobBundle, job: &Job) -> RedactionContext {
 /// Removes everything from output that must not be shown.
 struct Redactor {
     metadata: RedactionMetadata,
-    /// Texts with what replaces them, longest first, so that no part of one is
-    /// taken for another.
+    /// Texts with what replaces them.
     hidden: Vec<(String, String)>,
     /// Those of several lines, which must not be cut before they are replaced.
     whole: Vec<String>,
@@ -1411,24 +1414,17 @@ struct Redactor {
 impl Redactor {
     fn for_job(bundle: &JobBundle, job: &Job, env: &BTreeMap<String, String>) -> Self {
         let context = build_redaction_context(bundle, job);
-        let mut secrets: Vec<_> = bundle
-            .jobs
-            .iter()
-            .flat_map(|job| &job.env)
-            .filter_map(|(name, value)| match value {
-                EnvValue::SecretRef { secret } => Some((env.get(name)?, secret)),
-                EnvValue::Literal { .. } => None,
-            })
-            .filter(|(value, _)| !value.is_empty())
-            .map(|(value, secret)| (value.clone(), format!("<sorrel:redacted {}>", secret.id)))
+        let refs = bundle.jobs.iter().flat_map(|job| &job.env);
+        let refs = refs.filter_map(|(name, value)| match value {
+            EnvValue::SecretRef { secret } => Some((name, &secret.id)),
+            EnvValue::Literal { .. } => None,
+        });
+        // The host resolved all of them, whether or not the bundle says for what.
+        let secrets = refs
+            .chain(env.keys().map(|name| (name, name)))
+            .filter_map(|(name, id)| Some((env.get(name)?, id)))
+            .map(|(value, id)| (value.clone(), format!("<sorrel:redacted {id}>")))
             .collect();
-        // The host replaces the others itself, but could not find what is left of
-        // those with several lines.
-        for (name, value) in env.iter().filter(|(_, value)| value.contains('\n')) {
-            if secrets.iter().all(|(known, _)| known != value) {
-                secrets.push((value.clone(), format!("<sorrel:redacted {name}>")));
-            }
-        }
         Self::new(context, secrets)
     }
 
@@ -1455,7 +1451,6 @@ impl Redactor {
             *text = text.trim_matches(['\r', '\n']).to_owned();
         }
         hidden.retain(|(text, _)| !text.is_empty());
-        hidden.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
         let several_lines = hidden.iter().filter(|(text, _)| text.contains('\n'));
         Self {
             whole: several_lines.map(|(text, _)| text.clone()).collect(),
@@ -1465,22 +1460,34 @@ impl Redactor {
     }
 
     fn redact(&self, text: &str) -> String {
-        // First what is known: hiding the rest of a line, as after `TOKEN=`, would
-        // leave the other lines of a text that has several. Only the end result
-        // gets the replacements, because these can contain hidden texts.
-        let place = |index: usize| format!("\u{f0000}{index}\u{f0001}");
-        let mut text = text.to_owned();
-        for (index, (hidden, _)) in self.hidden.iter().enumerate() {
-            text = text.replace(hidden, &place(index));
-        }
-        let finish = |text: &str| {
-            let mut text = text.to_owned();
-            for (index, (_, shown)) in self.hidden.iter().enumerate() {
-                text = text.replace(&place(index), shown);
+        // Both kinds are looked for in the original text, because replacing one
+        // could make the other unrecognizable.
+        let mut found: Vec<_> = self
+            .hidden
+            .iter()
+            .flat_map(|(hidden, shown)| {
+                text.match_indices(hidden.as_str())
+                    .map(move |(start, _)| (start..start + hidden.len(), shown.as_str()))
+            })
+            .collect();
+        // Of those that begin together the longest, and the first among equals.
+        found.sort_by_key(|(place, _)| (place.start, std::cmp::Reverse(place.end)));
+
+        let mut redacted = String::with_capacity(text.len());
+        let mut done = 0;
+        for value in assigned_values(text, &self.metadata) {
+            let is_inside = |(place, _): &(Range<usize>, &str)| {
+                place.start < value.start && value.end <= place.end
+            };
+            if !found.iter().any(is_inside) {
+                redacted.push_str(&replace(text, done..value.start, &found));
+                let shown = replace(text, value.clone(), &found);
+                redacted.push_str(&redact_value(&shown, &self.metadata));
+                done = value.end;
             }
-            text
-        };
-        finish(&redact_env_assignments(&text, &self.metadata, &finish))
+        }
+        redacted.push_str(&replace(text, done..text.len(), &found));
+        redacted
     }
 
     fn redact_command(&self, command: &CommandSpec) -> CommandSpec {
@@ -1536,39 +1543,49 @@ fn inherited_env_terms(metadata: &RedactionMetadata) -> Vec<String> {
         .collect()
 }
 
-/// `finish` makes the text of a value that is shown in part.
-fn redact_env_assignments(
-    text: &str,
-    metadata: &RedactionMetadata,
-    finish: &dyn Fn(&str) -> String,
-) -> String {
-    text.split_inclusive('\n')
-        .map(|line| {
-            let (line, ending) = if let Some(content) = line.strip_suffix("\r\n") {
-                (content, "\r\n")
-            } else if let Some(content) = line.strip_suffix('\n') {
-                (content, "\n")
-            } else {
-                (line, "")
-            };
-            let Some((key, value)) = line.split_once('=') else {
-                return format!("{line}{ending}");
-            };
-            if key
+/// A part of `text` with what was found there replaced. What began before the
+/// part was replaced where it began.
+fn replace(text: &str, part: Range<usize>, found: &[(Range<usize>, &str)]) -> String {
+    let mut replaced = String::new();
+    let mut done = part.start;
+    for (place, shown) in found {
+        if place.end <= done || place.start >= part.end {
+            continue;
+        }
+        if place.start >= done {
+            replaced.push_str(&text[done..place.start]);
+            replaced.push_str(shown);
+        }
+        done = place.end;
+    }
+    if done < part.end {
+        replaced.push_str(&text[done..part.end]);
+    }
+    replaced
+}
+
+/// Where lines like `API_TOKEN=…` have a value that must not be shown.
+fn assigned_values(text: &str, metadata: &RedactionMetadata) -> Vec<Range<usize>> {
+    let mut values = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = match content.strip_suffix('\r') {
+            Some(content) if line.ends_with('\n') => content,
+            _ => content,
+        };
+        if let Some((key, _)) = content.split_once('=')
+            && key
                 .chars()
                 .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-                && key
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
-                && should_redact_env_key(key, metadata)
-            {
-                format!("{key}={}{ending}", redact_value(&finish(value), metadata))
-            } else {
-                format!("{line}{ending}")
-            }
-        })
-        .collect()
+            && key.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
+            && should_redact_env_key(key, metadata)
+        {
+            values.push(start + key.len() + 1..start + content.len());
+        }
+        start += line.len();
+    }
+    values
 }
 
 fn redact_value(value: &str, metadata: &RedactionMetadata) -> String {

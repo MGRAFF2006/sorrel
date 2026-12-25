@@ -423,8 +423,9 @@ sorrel run cancel <run-id>
 redacted before it is written and appears in whole lines. Text that may be the
 beginning of a secret with several lines waits until that is clear.
 
-`run cancel` asks the job and everything it started to stop and kills what is left
-after five seconds. On Windows it ends them at once, but misses what outlives the
+`run cancel` asks the job and everything started by it and the jobs before it to
+stop, and kills what is left after five seconds. Only what began a session of its
+own, like a daemon, goes on. On Windows it ends them at once, but misses what outlives the
 first process of the job. Ctrl-C and a termination
 signal do the same on Linux and macOS. The run then has the status `cancelled`,
 `workflow run` returns 130 and the result counts for no files. A run whose process

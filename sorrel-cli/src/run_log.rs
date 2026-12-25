@@ -358,16 +358,17 @@ fn append_stream(dir: &Path, stream: &str, chunk: &str) -> io::Result<()> {
 
 fn finish_run(dir: &Path, mut manifest: RunManifest) -> io::Result<()> {
     let finished_at = now_rfc3339();
+    manifest.finished_at = Some(finished_at.clone());
+    // First, because whoever follows the log stops at the event.
+    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(&manifest)?)?;
     append_event(
         dir,
         &LogEvent::Finished {
-            ts: finished_at.clone(),
+            ts: finished_at,
             status: manifest.status.clone(),
             exit_code: manifest.exit_code,
         },
-    )?;
-    manifest.finished_at = Some(finished_at);
-    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(&manifest)?)
+    )
 }
 
 fn append_event(dir: &Path, event: &LogEvent) -> io::Result<()> {
