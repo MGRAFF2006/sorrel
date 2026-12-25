@@ -105,6 +105,11 @@ jobs:
           # while real SDK mismatches still do. The weekly Expo SDK drift
           # workflow runs the online check.
           EXPO_OFFLINE: "1"
+          # The same workflow covers expo-doctor's two remaining lookups: React
+          # Native Directory metadata, and the config schema, which only warns
+          # here when it cannot be fetched.
+          EXPO_DOCTOR_ENABLE_DIRECTORY_CHECK: "0"
+          EXPO_DOCTOR_WARN_ON_NETWORK_ERRORS: "1"
         run: npm run test:modules
       - name: Root E2E
         id: e2e

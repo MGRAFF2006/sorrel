@@ -55,10 +55,13 @@ Online, `expo-doctor` compares installed Expo packages with the latest patch
 releases of the SDK, so a new upstream patch can fail `npm run check` without
 any local change. Required CI sets `EXPO_OFFLINE=1`, which checks versions
 against the map bundled with the locked `expo` package: SDK mismatches still
-fail, upstream patch releases do not. The weekly
+fail, upstream patch releases do not. It also sets
+`EXPO_DOCTOR_ENABLE_DIRECTORY_CHECK=0` and
+`EXPO_DOCTOR_WARN_ON_NETWORK_ERRORS=1`, so it passes when Expo's schema or the
+React Native Directory is unreachable. The weekly
 [Expo SDK drift](../.github/workflows/expo-drift.yml) workflow runs the online
 check. To catch up, run `npx expo install --fix` here and open a PR with the
-updated `package.json` and `package-lock.json`. Run `EXPO_OFFLINE=1 npm run check`
-to reproduce the CI gate locally.
+updated `package.json` and `package-lock.json`. Set the same
+three variables for `npm run check` to reproduce the CI gate locally.
 Store-signed binaries use `eas.json` and require maintainer-owned Expo, Apple,
 and Google credentials.

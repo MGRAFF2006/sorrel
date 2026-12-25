@@ -41,6 +41,12 @@ const RUNNERS_DIR = join(ROOT, 'sorrel-runners');
 
 const children = [];
 
+// Synchronous CLI steps block this process for seconds while a server closes
+// its idle connections, so a pooled one may be dead by the next request.
+function request(url, init = {}) {
+  return fetch(url, { ...init, headers: { ...init.headers, connection: 'close' } });
+}
+
 function log(step, detail = '') {
   console.log(`✓ ${step}${detail ? ` — ${detail}` : ''}`);
 }
@@ -175,7 +181,7 @@ async function main() {
   const hubUrl = hub.ready.url;
   log('sorrel-hub', `${hubUrl} (FS-backed)`);
 
-  const health = await fetch(`${hubUrl}/healthz`).then((r) => r.json());
+  const health = await request(`${hubUrl}/healthz`).then((r) => r.json());
   assert.equal(health.status, 'ok');
   assert.equal(health.service, 'sorrel-hub');
   log('hub /healthz');
@@ -187,7 +193,7 @@ async function main() {
   const uiUrl = hubWeb.ready.url;
   log('sorrel-hub-web', uiUrl);
 
-  const proxied = await fetch(`${uiUrl}/api/healthz`).then((r) => r.json());
+  const proxied = await request(`${uiUrl}/api/healthz`).then((r) => r.json());
   assert.equal(proxied.status, 'ok');
   log('hub-web proxies /api/healthz');
 
@@ -203,7 +209,7 @@ async function main() {
     server.listen(0, '127.0.0.1', async () => {
       const port = server.address().port;
       try {
-        const html = await fetch(`http://127.0.0.1:${port}/`).then((r) => r.text());
+        const html = await request(`http://127.0.0.1:${port}/`).then((r) => r.text());
         assert.match(html, /Sorrel/i);
         log('sorrel-web', `served on :${port}`);
         resolveServe();
@@ -382,14 +388,14 @@ jobs:
   const submit = sorrelJson(workA, ['lane', 'submit']);
   assert.ok(submit.status === 'submitted' || submit.status === 'reused');
   assert.ok(String(submit.proposal?.id || '').startsWith('prop_'));
-  const hubProposal = await fetch(
+  const hubProposal = await request(
     `${hubUrl}/admin/proposals/${submit.proposal.id}?include=comments`,
   ).then((r) => r.json());
   assert.equal(hubProposal.data.id, submit.proposal.id);
   log('cli lane submit → hub proposal');
 
   // Create a review comment via Hub API (same surface hub-web uses)
-  const comment = await fetch(`${hubUrl}/admin/review-comments`, {
+  const comment = await request(`${hubUrl}/admin/review-comments`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -399,15 +405,15 @@ jobs:
     }),
   }).then((r) => r.json());
   assert.ok(comment.data.id.startsWith('comment_'));
-  const viaUi = await fetch(`${uiUrl}/api/admin/proposals/${submit.proposal.id}?include=comments`).then(
+  const viaUi = await request(`${uiUrl}/api/admin/proposals/${submit.proposal.id}?include=comments`).then(
     (r) => r.json(),
   );
   assert.equal(viaUi.data.comments.length, 1);
   log('hub + hub-web proposal review');
 
-  const syncRepos = await fetch(`${hubUrl}/admin/sync-repos`).then((r) => r.json());
+  const syncRepos = await request(`${hubUrl}/admin/sync-repos`).then((r) => r.json());
   assert.ok(syncRepos.repos.some((r) => r.id === repoId));
-  const uiSync = await fetch(`${uiUrl}/api/admin/sync-repos`).then((r) => r.json());
+  const uiSync = await request(`${uiUrl}/api/admin/sync-repos`).then((r) => r.json());
   assert.ok(uiSync.repos.some((r) => r.id === repoId));
   log('hub + hub-web sync admin');
 
