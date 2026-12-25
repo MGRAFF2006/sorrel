@@ -100,6 +100,11 @@ enum Commands {
         #[command(subcommand)]
         command: LaneCommand,
     },
+    /// See what became of work that was submitted to the Hub.
+    Proposal {
+        #[command(subcommand)]
+        command: sorrel_cli::proposal::ProposalCommand,
+    },
     /// Work with Sorrel Stack objects.
     Stack {
         #[command(subcommand)]
@@ -780,6 +785,7 @@ fn only_shows(command: &Commands) -> bool {
         | Commands::Log(_)
         | Commands::Path { .. }
         | Commands::Operation { .. }
+        | Commands::Proposal { .. }
         | Commands::Run { .. } => true,
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
         Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
@@ -949,6 +955,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             LaneCommand::Switch(args) => lane_switch_output(args),
             LaneCommand::Submit(args) => lane_submit_output(args),
         },
+        Commands::Proposal { command } => sorrel_cli::proposal::execute(command),
         Commands::Stack { command } => match command {
             StackCommand::Create(args) => stack_create_output(args),
             StackCommand::List => stack_list_output(),

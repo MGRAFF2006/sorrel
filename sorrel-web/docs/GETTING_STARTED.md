@@ -542,6 +542,10 @@ that project under **Projects**:
 - **Published `v0.1.0-alpha.2`:** open the project's **Reviews** tab. The alpha
   CLI records only the lane's snapshot, so there is no before/after comparison.
 
+The source CLI shows the same from the terminal. `sorrel proposal list` lists what
+is still open; `sorrel proposal show <id>` adds review comments, required checks,
+what blocks integration and whether the lane has changes since it was submitted.
+
 After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.
 Hub's “Mark as merged” only records the decision.

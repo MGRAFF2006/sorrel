@@ -349,6 +349,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
 | `handoff_create`, `handoff_list`, `handoff_show` | `handoff …` |
+| `proposal_list`, `proposal_show` | `proposal …` |
 | `workflow_run`, `run_list`, `run_logs` | `workflow run`, `run …` |
 
 Each call runs the command itself, so it refuses the same things, reports the same

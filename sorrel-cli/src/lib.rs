@@ -18,6 +18,7 @@ pub mod hub;
 pub mod linediff;
 pub mod mcp;
 pub mod preview;
+pub mod proposal;
 pub mod repo;
 pub mod restore;
 pub mod run_log;

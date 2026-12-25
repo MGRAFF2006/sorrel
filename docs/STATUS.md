@@ -31,6 +31,7 @@ build of `main`.
 | Previews (`--dry-run`) of `lane switch`, `merge`, `undo` and `checkpoint restore` | — | ✓ |
 | MCP tools for agents (`sorrel mcp`) | — | ✓ |
 | Workflow runs name the snapshot they tested; secret denials name the missing approval | — | ✓ |
+| Proposals with comments, checks and blockers in the CLI (`proposal list`, `proposal show`) | — | ✓ |
 | Handoffs pinned to recorded and tested work (`handoff`) | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |

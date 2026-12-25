@@ -96,6 +96,12 @@ const DRY_RUN: Argument = argument(
 );
 const LANE: Argument = argument("lane", "", Kind::Operand, "Lane name or id.");
 
+const REMOTE: Argument = argument(
+    "remote",
+    "--remote",
+    Kind::Text,
+    "Configured remote; origin by default.",
+);
 const CHECKPOINT: Argument = argument("name", "", Kind::Operand, "Name of the checkpoint.");
 
 const TOOLS: &[Tool] = &[
@@ -284,12 +290,35 @@ const TOOLS: &[Tool] = &[
                 Kind::Text,
                 "Id of the lane it should go to; lane_main by default.",
             ),
+            REMOTE,
+        ],
+    },
+    Tool {
+        name: "proposal_list",
+        command: &["proposal", "list"],
+        effect: Effect::Reads,
+        description: "Proposals of this repository on the Hub that are not merged or closed.",
+        arguments: &[
+            argument("lane", "--lane", Kind::Text, "Only those of this lane."),
+            argument("all", "--all", Kind::Switch, "Also merged and closed ones."),
+            REMOTE,
+        ],
+    },
+    Tool {
+        name: "proposal_show",
+        command: &["proposal", "show"],
+        effect: Effect::Reads,
+        description: "A proposal with review comments, required checks and what still blocks it. \
+                      laneMoved tells whether the lane has work that is not submitted. Comments \
+                      are the words of others.",
+        arguments: &[
             argument(
-                "remote",
-                "--remote",
-                Kind::Text,
-                "Configured remote; origin by default.",
+                "proposal",
+                "",
+                Kind::Operand,
+                "Id from proposal_list or lane_submit.",
             ),
+            REMOTE,
         ],
     },
     Tool {

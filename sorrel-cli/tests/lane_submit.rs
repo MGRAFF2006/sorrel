@@ -443,3 +443,80 @@ fn run_lane_submit(authenticated: bool) {
     assert_eq!(again["uploaded"], 0);
     assert_eq!(again["proposal"]["id"], submit["proposal"]["id"]);
 }
+
+#[test]
+fn proposal_shows_review_state_and_work_that_is_not_submitted() {
+    let hub = LiveHub::start(true);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path();
+    let run = |args: &[&str]| -> Value {
+        let output = sorrel(path, true)
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    init_with_remote(path, hub.url());
+    assert_eq!(run(&["proposal", "list"])["count"], 0);
+    let submit = run(&["lane", "submit", "--title", "Two\nlines"]);
+    let id = submit["proposal"]["id"].as_str().unwrap();
+
+    let listed = run(&["proposal", "list", "--lane", "main"]);
+    assert_eq!(listed["proposals"][0]["id"], id);
+    let post = |path: &str, body: Value| {
+        ureq::post(&format!("{}{path}", hub.url()))
+            .set("Authorization", "Bearer fixture-access-token")
+            .send_json(body)
+            .unwrap();
+    };
+    post(
+        "/admin/review-comments",
+        serde_json::json!({
+            "proposalId": id, "body": "Why?\nClosed", "path": "README.md", "line": 1,
+            "authorPrincipal": {"type": "user", "id": "local"},
+        }),
+    );
+    let shown = run(&["proposal", "show", id]);
+    assert_eq!(shown["proposal"]["comments"][0]["body"], "Why?\nClosed");
+    assert_eq!(shown["laneMoved"], false);
+    // This Hub keeps everything in memory, where it cannot integrate.
+    assert_eq!(shown["integration"]["state"], "unavailable");
+    assert!(shown["integration"]["message"].is_string());
+
+    std::fs::write(path.join("README.md"), "more\n").unwrap();
+    run(&["change", "create", "-m", "more"]);
+    assert_eq!(run(&["proposal", "show", id])["laneMoved"], true);
+    let human = sorrel(path, true)
+        .args(["proposal", "show", id])
+        .assert()
+        .success();
+    let human = String::from_utf8_lossy(&human.get_output().stdout).into_owned();
+    assert!(human.contains("Two lines"), "{human}");
+    assert!(human.contains("README.md:1"), "{human}");
+    assert!(human.contains("Why? Closed"), "{human}");
+    assert!(human.contains("not submitted"), "{human}");
+
+    for (id, reason) in [
+        ("prop_none", "404"),
+        ("..", "id is needed"),
+        ("a/../b", "404"),
+    ] {
+        let failed = sorrel(path, true)
+            .args(["proposal", "show", id])
+            .assert()
+            .failure();
+        let error = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("fixture-access-token"), "{error}");
+    }
+    // Another repository of the same Hub does not see it.
+    let other = TempDir::new().unwrap();
+    init_with_remote(other.path(), hub.url());
+    let failed = sorrel(other.path(), true)
+        .args(["proposal", "show", id])
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
+    assert!(error.contains("no proposal"), "{error}");
+}
