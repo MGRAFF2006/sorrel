@@ -89,6 +89,10 @@ in that browser session and stores a revocable, Hub-specific token;
 `sorrel auth status` and `sorrel logout` manage it. Signing in grants nothing by
 itself; Core grants decide access.
 
+**Parallel work.** Also after `v0.1.0-alpha.4`, `sorrel lane conflicts` shows which
+lanes with open work will not merge cleanly, and in which files, without changing
+anything. See [the CLI guide](../sorrel-cli/README.md#lanes-that-will-conflict).
+
 ### Hosted pilot
 
 An invite-only staging Hub runs on the operator's homelab behind a Cloudflare

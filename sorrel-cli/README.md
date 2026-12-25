@@ -361,6 +361,28 @@ side and does not integrate them in order: integrate the lowest first.
 `stack create`, `stack list` and `stack show` work on named points in history and
 have nothing to do with stacked lanes.
 
+## Lanes that will conflict
+
+```sh
+sorrel lane conflicts
+```
+
+```text
+These lanes will conflict
+parser and renderer:
+  src/format.rs  (content)
+```
+
+When several agents work at once, this shows early which lanes will not merge
+cleanly, and in which files. It merges every pair of lanes with work that is not in
+`lane_main`, and each of them with `lane_main`, and throws the results away: no
+lane, file or pending merge changes. With `--json`, `clean` tells whether there are
+none and `pairs` lists them.
+
+It compares what is recorded, so edits that an agent has not recorded yet do not
+show up. Three lanes that merge in pairs can still conflict together, and lanes that
+merge cleanly can still break each other's code. Test the result as usual.
+
 ## A slice as context
 
 An agent that works on one part of a TypeScript or JavaScript project may need no
@@ -410,7 +432,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | --- | --- |
 | `status`, `diff`, `log` | the same |
 | `change_create` | `change create`, also for selected paths and hunks |
-| `lane_list`, `lane_create`, `lane_switch` | `lane …` |
+| `lane_list`, `lane_conflicts`, `lane_create`, `lane_switch` | `lane …` |
 | `merge`, `merge_continue`, `merge_abort` | `merge` |
 | `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
