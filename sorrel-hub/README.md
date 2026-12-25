@@ -677,7 +677,8 @@ without publishing a ref. A ref that appears later invalidates the binding. For
 the target lane `lane_main`, a `targetBranch` other than `main` names the ref.
 Otherwise it is `HEAD`, where `sorrel push` publishes by default, `main` or
 `lane_main`. If the repository has more than one of them, preparation is refused until
-`targetLane` and `targetBranch` of the proposal both name one. Every other target lane must be a published ref.
+`targetLane` and `targetBranch` of the proposal both name one. Without any `targetBranch`,
+which only other clients than the CLI leave out, a published `lane_main` is used directly. Every other target lane must be a published ref.
 
 The binding covers project/repository/proposal identities, canonical source and
 target refs, exact tips and ref generations, merge base/result/candidate, the
