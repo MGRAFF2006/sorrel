@@ -1356,31 +1356,44 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
         ))
 }
 
-/// Names whom the permissions of the file or directory at `path` are for, unless
-/// a new one there would let in the same.
+/// Names whom the permissions of the file or directory at `path` are for: its
+/// owner, group and access lists.
 #[cfg(unix)]
-pub(crate) fn special_access(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn access(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)?;
-    let belongs_to = (metadata.uid(), metadata.gid());
+    let mut access = format!("{}:{}", metadata.uid(), metadata.gid());
     let lists: Vec<_> = extended_attributes(path)?
         .into_iter()
         .filter(|(name, _)| name.starts_with(b"system.posix_acl_"))
         .collect();
-    if belongs_to == (rustix::process::geteuid().as_raw(), group_from(path)?)
-        && lists.is_empty()
-        && !extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..])
-    {
+    if !lists.is_empty() {
+        let id = ObjectId::for_bytes(format!("{lists:?}").as_bytes());
+        access.push_str(&format!(" {}", id.to_hex()));
+    }
+    Ok(access)
+}
+
+/// The [`access`] of what is created at `path`, unless it gets a list there.
+#[cfg(unix)]
+pub(crate) fn new_access(path: &Path) -> io::Result<Option<String>> {
+    if extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..]) {
         return Ok(None);
     }
-    let access = format!("{belongs_to:?} {lists:?}");
-    Ok(Some(ObjectId::for_bytes(access.as_bytes()).to_hex()))
+    let owner = rustix::process::geteuid().as_raw();
+    Ok(Some(format!("{owner}:{}", group_from(path)?)))
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn special_access(_: &Path) -> io::Result<Option<String>> {
-    Ok(None)
+pub(crate) fn access(_: &Path) -> io::Result<String> {
+    Ok(String::new())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn new_access(_: &Path) -> io::Result<Option<String>> {
+    Ok(Some(String::new()))
 }
 
 /// The group of what is created at `path`.
