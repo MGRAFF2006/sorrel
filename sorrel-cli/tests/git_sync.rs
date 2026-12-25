@@ -1,7 +1,7 @@
 //! Integration tests for `sorrel git sync` (colocated Git mirror).
 
 use assert_cmd::Command;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -724,6 +724,18 @@ fn parking_a_diverged_tip_keeps_a_lane_that_holds_other_work() {
         assert!(name.starts_with("git/main-"), "{name}");
         assert_eq!(std::fs::read(&head).unwrap(), mine);
     }
+
+    // A stray copy of the parked lane's id under another name is not used.
+    let synced = sorrel_json(root, &["git", "sync", "--json"]);
+    let parked = synced["lane"]["id"].as_str().unwrap();
+    let stray = json!({"kind": "Lane", "id": parked, "name": "stray"});
+    let stray_path = root.join(".sorrel/lanes/00.json");
+    std::fs::write(&stray_path, stray.to_string()).unwrap();
+    sorrel_json(root, &["git", "sync", "--json"]);
+    let parked_path = root.join(format!(".sorrel/lanes/{parked}.json"));
+    let kept: Value = serde_json::from_slice(&std::fs::read(parked_path).unwrap()).unwrap();
+    assert_eq!(kept["name"], synced["lane"]["name"]);
+    std::fs::remove_file(stray_path).unwrap();
 
     // A damaged record that names another lane must not redirect the tip there.
     let record_path = root.join(format!(".sorrel/lanes/{lane}.json"));
