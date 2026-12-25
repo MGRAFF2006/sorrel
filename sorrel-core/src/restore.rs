@@ -417,6 +417,10 @@ pub fn undo_restore(
             // another file with the same content.
             bits &= now | if same_people { 0o111 } else { 0o100 };
             if in_place && bits == now {
+                if bits & 0o077 == 0 && mode & 0o077 != 0 {
+                    // Perhaps by an attempt to undo that stopped.
+                    restricted.push(path.clone());
+                }
                 continue;
             }
         }
@@ -805,6 +809,9 @@ mod tests {
         assert_eq!(undone.restricted, [PathBuf::from("team")]);
         assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
         assert_eq!(permission_bits(&root.join("tool")).unwrap(), 0o700);
+        // As after an attempt that stopped before it could say so.
+        let again = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert!(again.restricted.contains(&PathBuf::from("team")));
     }
 
     #[cfg(unix)]
