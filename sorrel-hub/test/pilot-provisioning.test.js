@@ -27,6 +27,33 @@ test('pilot provisioning uses exact Core scopes, persists and safely repeats', t
   assert.throws(() => pilotGrants({ ...options, repository: '*' }), /concrete identifier/);
 });
 
+test('pilot roles add exactly what they are for', async () => {
+  const options = { subject: 'user_alice', organization: 'org_team', project: 'proj_team', repository: 'repo_team' };
+  const principal = { kind: 'user', id: 'workos:user_alice' };
+  const project = { kind: 'project', id: 'proj_team' };
+  const repo = { kind: 'repo', id: 'repo_team' };
+  const expected = {
+    member: ['org.read', 'project.write', 'proposal.review', 'repo.read', 'repo.ref.write'],
+    reviewer: ['proposal.review', 'repo.read'],
+    reporter: ['repo.read', 'proposal.check.report'],
+    integrator: ['proposal.integrate'],
+  };
+  const actions = [['org.read', { kind: 'org', id: 'org_team' }], ['project.write', project], ['proposal.review', project], ['repo.read', repo],
+    ['repo.object.write', repo], ['repo.ref.write', repo], ['proposal.check.report', repo], ['proposal.integrate', repo],
+    ['proposal.integrate', { kind: 'repo', id: 'repo_other' }], ['policy.grant', project]];
+  const ids = new Set();
+  for (const [role, allowed] of Object.entries(expected)) {
+    const grants = Object.values(pilotGrants({ ...options, role }));
+    for (const { id } of grants) assert.ok(!ids.has(id) && ids.add(id));
+    for (const [action, resource] of actions) {
+      const isExpected = resource.id !== 'repo_other' && (allowed.includes(action) || role === 'member' && action === 'repo.object.write');
+      assert.equal((await evaluate({ principal, action, resource, grants })).allowed, isExpected, `${role} ${action} ${resource.id}`);
+    }
+  }
+  assert.throws(() => pilotGrants({ ...options, role: 'admin' }), /role must be one of/);
+  assert.throws(() => pilotGrants({ ...options, role: 'constructor' }), /role must be one of/);
+});
+
 test('pilot grants authorize the invited workspace through native Core and exclude policy administration', async () => {
   const options = { subject: 'user_alice', organization: 'org_team', project: 'proj_team', repository: 'repo_team' };
   const grants = Object.values(pilotGrants(options));

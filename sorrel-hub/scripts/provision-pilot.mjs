@@ -6,19 +6,38 @@ import { parseArgs } from 'node:util';
 import { createFsMetadataStore } from '../src/fs-metadata-store.js';
 import { atomicWrite } from '../src/fs-sync-store.js';
 
+/** What each role may do, by scope. A subject can have several. */
+const ROLES = {
+  member: {
+    org: ['org.read'],
+    project: ['project.read', 'project.write', 'proposal.read', 'proposal.write', 'proposal.review', 'review.comment.read', 'review.comment.write', 'workflow.run.read'],
+    repo: ['repo.read', 'repo.object.write', 'repo.ref.write'],
+  },
+  // Approves the work of others, without write access to the repository.
+  reviewer: {
+    project: ['project.read', 'proposal.read', 'proposal.review', 'review.comment.read', 'review.comment.write'],
+    repo: ['repo.read'],
+  },
+  // Reports test results. SORREL_HUB_REQUIRED_CHECKS_JSON decides which count.
+  reporter: { project: ['proposal.read'], repo: ['repo.read', 'proposal.check.report'] },
+  // For a member who also integrates proposals.
+  integrator: { repo: ['proposal.integrate'] },
+};
+
 /** Operator-owned Core records, scoped to one invited subject and workspace. */
-export function pilotGrants({ subject, organization, project, repository }) {
+export function pilotGrants({ subject, organization, project, repository, role = 'member' }) {
+  if (!Object.hasOwn(ROLES, role)) throw new Error(`role must be one of ${Object.keys(ROLES).join(', ')}`);
   for (const [name, value] of Object.entries({ subject, organization, project, repository })) {
     if (typeof value !== 'string' || !/^[a-zA-Z0-9_:-]+$/.test(value) || value.includes('*')) throw new Error(`${name} must be a concrete identifier`);
   }
   if (!subject.startsWith('user_')) throw new Error('subject must be the WorkOS user id (user_…), not an email address');
   const principal = { kind: 'user', id: `workos:${subject}` };
-  return Object.fromEntries([
-    ['org', organization, ['org.read']],
-    ['project', project, ['project.read', 'project.write', 'proposal.read', 'proposal.write', 'proposal.review', 'review.comment.read', 'review.comment.write', 'workflow.run.read']],
-    ['repo', repository, ['repo.read', 'repo.object.write', 'repo.ref.write']],
-  ].map(([kind, id, capabilities]) => {
-    const grantId = `grant_pilot_${createHash('sha256').update(`${subject}:${kind}:${id}`).digest('hex').slice(0, 20)}`;
+  const ids = { org: organization, project, repo: repository };
+  return Object.fromEntries(Object.entries(ROLES[role]).map(([kind, capabilities]) => {
+    const id = ids[kind];
+    // Members have the ids from before there were roles.
+    const seed = `${subject}:${kind}:${id}${role === 'member' ? '' : `:${role}`}`;
+    const grantId = `grant_pilot_${createHash('sha256').update(seed).digest('hex').slice(0, 20)}`;
     return [grantId, { schemaVersion: 'sorrel.protocol.v0', kind: 'Grant', id: grantId, principal,
       resource: { kind, id }, capabilities, effect: 'allow' }];
   }));
@@ -60,7 +79,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const { values } = parseArgs({ options: {
       subject: { type: 'string' }, organization: { type: 'string' }, project: { type: 'string' },
-      repository: { type: 'string' }, name: { type: 'string' }, 'metadata-dir': { type: 'string' },
+      repository: { type: 'string' }, role: { type: 'string' }, name: { type: 'string' }, 'metadata-dir': { type: 'string' },
       'grants-file': { type: 'string' }, write: { type: 'boolean', default: false },
     } });
     if (!values['metadata-dir'] || !values['grants-file']) throw new Error('provide --metadata-dir and --grants-file; stop Hub before using --write, then restart it');

@@ -334,7 +334,8 @@ dc up -d
 ```
 
 Provisioning is an operator action. It writes ordinary Core grants for exact
-scopes and supplies no policy-administration privilege. WorkOS organization
+scopes and supplies no policy-administration privilege. `--role` gives less than
+the default `member`, see [the steps for a second team](#add-a-second-team-and-a-test-reporter). WorkOS organization
 membership does not grant Sorrel access automatically. Hub mounts operator
 configuration read-only; restart it after later provisioning changes.
 
@@ -386,6 +387,74 @@ Restore a tagged snapshot into a separate private directory with Restic's
 isolated instance against the restored data before trusting recovery. Do not
 restore over a live workspace. Off-host backups remain a separate launch check.
 Do not run `down --volumes` on data you intend to retain.
+
+#### Add a second team and a test reporter
+
+This is how an operator prepares two-team isolation and the review → checks →
+integration path of a pilot. Run it on the Docker host in the deployment checkout,
+with the `dc` function from above. `user_A` works in the existing project and `user_B`
+is the second identity; both ids are in the WorkOS dashboard. Keep them out of issues
+and screenshots. The roles need a Hub built from source that has `--role`; after updating
+the checkout, run the backup of step 1 before `dc build` and `dc up -d --wait hub hub-web`.
+
+1. Back up. This pauses the Hub and starts it again:
+
+   ```sh
+   deploy/backup-pilot.sh
+   restic snapshots --tag sorrel-pilot --latest 1
+   ```
+
+2. Stop the Hub and keep the grants as they were:
+
+   ```sh
+   dc stop hub-web hub
+   cp -p deploy/config/grants.json deploy/config/grants.json.before
+   cp -p deploy/.env deploy/.env.before
+   ```
+
+3. Preview the second team, which shares nothing with the first. `pilot` prints the
+   records and writes only with `--write`:
+
+   ```sh
+   pilot() {
+     dc run --rm --no-deps --user root -v "$PWD/deploy/config:/operator-config" hub sh -c '
+       node scripts/provision-pilot.mjs --metadata-dir /app/data/metadata \
+         --grants-file /operator-config/grants.json "$@"; result=$?
+       chown -R node:node /app/data /operator-config; exit $result' sh "$@"
+   }
+   pilot --subject user_B --organization org_second --project proj_second --repository repo_second
+   ```
+
+   Check that every resource is one of the three new ids and the principal is `user_B`.
+   Then run the last line again with `--write`.
+
+4. Start the Hub with `dc up -d --wait hub hub-web` and test the isolation of the teams
+   before `user_B` gets anything in the first project.
+
+5. For reviews and checks, stop the Hub again and add three roles, each first without
+   and then with `--write`. Use the ids of the existing workspace:
+
+   ```sh
+   pilot --role integrator --subject user_A --organization org_pilot --project proj_pilot --repository repo_pilot
+   pilot --role reviewer --subject user_B --organization org_pilot --project proj_pilot --repository repo_pilot
+   pilot --role reporter --subject user_B --organization org_pilot --project proj_pilot --repository repo_pilot
+   ```
+
+   A reviewer approves but cannot push. A reporter sends test results and an integrator
+   integrates; neither can approve because of that role. Name the reporter in `deploy/.env`,
+   next to the entries of other repositories if there are any:
+
+   ```sh
+   SORREL_HUB_REQUIRED_CHECKS_JSON='{"repo_pilot":{"version":1,"checks":[{"id":"tests","reporter":{"type":"user","id":"workos:user_B"}}]}}'
+   ```
+
+   Start the Hub again. Reports need a browser session: CLI tokens cannot send them, approve
+   or integrate.
+
+To undo it, stop the Hub, move `grants.json.before` and `.env.before` back and start it.
+Access ends with the grants. The empty second project stays in the metadata, where nobody
+can see it. Restore the backup only if data was damaged. Two logins of one person test the
+rules, but they are no independent review.
 
 ### One-command local dashboard (recommended for testing)
 

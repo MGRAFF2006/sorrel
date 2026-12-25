@@ -162,6 +162,8 @@ with `node scripts/provision-pilot.mjs --subject user_ID --organization org_ID
 --grants-file <grants-file>`. Stop Hub, repeat with `--write`, configure
 `SORREL_HUB_TRUSTED_GRANTS_FILE` and `SORREL_HUB_METADATA_DIR` to those paths,
 then restart. These grants do not include project creation or policy administration.
+`--role reviewer`, `reporter` or `integrator` adds only that ability instead of the
+access of a member.
 Pending browser logins are bounded to 1,000 transactions for ten minutes in one
 API instance; a restart requires starting login again. Multiple API instances
 require a shared transaction store before hosting this flow.
