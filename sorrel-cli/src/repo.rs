@@ -2478,18 +2478,29 @@ pub fn resolve_lane(selector: &str) -> io::Result<String> {
 /// non-empty.
 #[must_use]
 pub fn lane_display_name(lane_id: &str) -> String {
+    lane_field(lane_id, "name")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| lane_id.to_owned())
+}
+
+/// Whether the lane was made to build on another one, as far as its record can
+/// be read.
+#[must_use]
+pub fn is_stacked(lane_id: &str) -> bool {
+    lane_field(lane_id, "parent").is_some()
+}
+
+fn lane_field(lane_id: &str, field: &str) -> Option<String> {
     if !is_lane_id_syntax(lane_id) {
-        return lane_id.to_owned();
+        return None;
     }
     let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
     let Ok(LaneRecord::Present(entry)) = read_lane_record(&path) else {
-        return lane_id.to_owned();
+        return None;
     };
     Some(entry)
         .filter(|entry| entry.get("id").and_then(Value::as_str) == Some(lane_id))
-        .and_then(|entry| entry.get("name").and_then(Value::as_str).map(str::to_owned))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| lane_id.to_owned())
+        .and_then(|entry| entry.get(field).and_then(Value::as_str).map(str::to_owned))
 }
 
 /// Returns true when a lane registry entry exists for `lane_id`.

@@ -167,7 +167,15 @@ const TOOLS: &[Tool] = &[
         command: &["lane", "create"],
         effect: Effect::Changes,
         description: "Create a lane from the last recorded change, without switching to it.",
-        arguments: &[argument("name", "--name", Kind::Text, "Name of the new lane.").required()],
+        arguments: &[
+            argument("name", "--name", Kind::Text, "Name of the new lane.").required(),
+            argument(
+                "stacked",
+                "--stacked",
+                Kind::Switch,
+                "Build on the active lane, for work that needs it: reviews show only what is new.",
+            ),
+        ],
     },
     Tool {
         name: "lane_switch",
@@ -290,10 +298,38 @@ const TOOLS: &[Tool] = &[
                 "targetLane",
                 "--target-lane",
                 Kind::Text,
-                "Id of the lane it should go to; lane_main by default.",
+                "Id of the lane it should go to. By default the one it is stacked on, or lane_main.",
             ),
             REMOTE,
         ],
+    },
+    Tool {
+        name: "stack_status",
+        command: &["stack", "status"],
+        effect: Effect::ReadsHub,
+        description: "The lanes that build on each other around the active one, and which of them \
+                      need stack_restack.",
+        arguments: &[argument(
+            "remote",
+            "--remote",
+            Kind::Text,
+            "Also show their open proposals on this remote.",
+        )],
+    },
+    Tool {
+        name: "stack_restack",
+        command: &["stack", "restack"],
+        effect: Effect::Changes,
+        description: "Merge the latest work of the lane below into the active one. Conflicts are \
+                      as with merge.",
+        arguments: &[DRY_RUN],
+    },
+    Tool {
+        name: "stack_submit",
+        command: &["stack", "submit"],
+        effect: Effect::Outside,
+        description: "Open a proposal for every lane of the stack, each against the one below.",
+        arguments: &[REMOTE],
     },
     Tool {
         name: "proposal_list",

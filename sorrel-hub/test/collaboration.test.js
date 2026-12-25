@@ -241,12 +241,19 @@ test('lane-submit creates open proposal and reuses same tip', async () => {
     assert.equal(second.status, 200);
     assert.equal(secondBody.reused, true);
     assert.equal(secondBody.data.id, firstBody.data.id);
+    assert.equal(secondBody.data.targetBranch, 'main');
+
+    // The same work compared with another lane is another review.
+    const stacked = await postJson(`${baseUrl}/collaboration/lane-submit`, { ...payload, targetLane: 'lane_below' });
+    const stackedBody = await stacked.json();
+    assert.equal(stacked.status, 201);
+    assert.equal(stackedBody.data.targetBranch, 'lane_below');
 
     const summary = await fetch(
       `${baseUrl}/collaboration/proposal-summary?projectId=${project.id}`,
     ).then((r) => r.json());
-    assert.equal(summary.data.total, 1);
-    assert.equal(summary.data.byStatus.open, 1);
+    assert.equal(summary.data.total, 2);
+    assert.equal(summary.data.byStatus.open, 2);
   });
 });
 

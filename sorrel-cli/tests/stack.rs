@@ -1,0 +1,148 @@
+//! Lanes that build on other lanes.
+
+use std::{fs, path::Path, process::Command};
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn sorrel(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap()
+}
+
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let output = sorrel(root, args);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {error}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn fail(root: &Path, args: &[&str]) -> String {
+    let output = sorrel(root, args);
+    assert!(!output.status.success(), "{args:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn record(root: &Path, path: &str, text: &str) {
+    fs::write(root.join(path), text).unwrap();
+    ok(root, &["change", "create", "-m", path]);
+}
+
+/// `lane_main` with `one`, which `two` builds on; `two` is active.
+fn stack() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    record(root, "main.txt", "main\n");
+    for name in ["one", "two"] {
+        ok(root, &["lane", "create", "--stacked", "--name", name]);
+        ok(root, &["lane", "switch", name]);
+        record(root, &format!("{name}.txt"), "1\n");
+    }
+    dir
+}
+
+/// Names, targets and what needs a restack.
+fn status(root: &Path) -> Value {
+    let status = ok(root, &["stack", "status"]);
+    let lanes = status["lanes"].as_array().unwrap();
+    let name = |id: &Value| {
+        let lane = lanes.iter().find(|lane| lane["id"] == *id);
+        lane.map_or(id.clone(), |lane| lane["name"].clone())
+    };
+    lanes
+        .iter()
+        .map(|lane| json!([lane["name"], name(&lane["target"]), lane["needsRestack"]]))
+        .collect()
+}
+
+#[test]
+fn a_change_below_is_brought_up_lane_by_lane() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "create", "--stacked", "--name", "three"]);
+    assert_eq!(
+        status(root),
+        json!([
+            ["one", "lane_main", false],
+            ["two", "one", false],
+            ["three", "two", false]
+        ])
+    );
+    assert_eq!(ok(root, &["stack", "restack"])["status"], "current");
+
+    ok(root, &["lane", "switch", "one"]);
+    record(root, "one.txt", "2\n");
+    assert_eq!(ok(root, &["stack", "restack"])["next"], json!(["two"]));
+    assert_eq!(
+        status(root),
+        json!([
+            ["one", "lane_main", false],
+            ["two", "one", true],
+            ["three", "two", false]
+        ])
+    );
+
+    ok(root, &["lane", "switch", "two"]);
+    // It would show the new work of `one` as removed.
+    let error = fail(root, &["stack", "submit"]);
+    assert!(error.contains("sorrel stack restack"), "{error}");
+    let preview = ok(root, &["stack", "restack", "--dry-run"]);
+    assert_eq!(preview["status"], "preview");
+    assert_eq!(preview["diff"]["modified"], json!(["one.txt"]));
+    assert_eq!(fs::read_to_string(root.join("one.txt")).unwrap(), "1\n");
+    let restacked = ok(root, &["stack", "restack"]);
+    assert_eq!(restacked["status"], "merged");
+    assert_eq!(restacked["next"], json!(["three"]));
+    assert_eq!(fs::read_to_string(root.join("one.txt")).unwrap(), "2\n");
+    assert_eq!(fs::read_to_string(root.join("two.txt")).unwrap(), "1\n");
+}
+
+#[test]
+fn a_lane_goes_to_main_once_the_one_below_is_there() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "switch", "lane_main"]);
+    ok(root, &["merge", "one"]);
+    record(root, "main.txt", "more\n");
+    ok(root, &["lane", "switch", "two"]);
+    assert_eq!(
+        status(root),
+        json!([["one", "lane_main", false], ["two", "lane_main", true]])
+    );
+    ok(root, &["stack", "restack"]);
+    assert_eq!(fs::read_to_string(root.join("main.txt")).unwrap(), "more\n");
+    // Work that is added below afterwards counts again.
+    ok(root, &["lane", "switch", "one"]);
+    record(root, "one.txt", "2\n");
+    assert_eq!(
+        status(root),
+        json!([["one", "lane_main", true], ["two", "one", true]])
+    );
+}
+
+#[test]
+fn lanes_are_only_stacked_on_request_and_never_in_a_circle() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "create", "--name", "alone"]);
+    ok(root, &["lane", "switch", "alone"]);
+    assert_eq!(status(root), json!([["alone", "lane_main", false]]));
+
+    let lanes = ok(root, &["lane", "list"]);
+    let id = |name: &str| {
+        let lanes = lanes["objects"].as_array().unwrap();
+        let lane = lanes.iter().find(|lane| lane["name"] == name).unwrap();
+        lane["id"].as_str().unwrap().to_owned()
+    };
+    let path = root.join(format!(".sorrel/lanes/{}.json", id("one")));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["parent"] = json!(id("two"));
+    fs::write(&path, record.to_string()).unwrap();
+    ok(root, &["lane", "switch", "two"]);
+    assert_eq!(status(root).as_array().unwrap().len(), 2);
+}

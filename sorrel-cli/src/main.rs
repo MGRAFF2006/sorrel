@@ -27,7 +27,7 @@ use sorrel_core::{
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
 use sorrel_cli::{
-    cli_policy, hub, linediff, preview::StatusPreview, repo, restore, sync, workspace,
+    cli_policy, hub, linediff, preview::StatusPreview, repo, restore, stack, sync, workspace,
     CommandOutput,
 };
 
@@ -308,6 +308,35 @@ enum StackCommand {
     List,
     /// Show a stack by id.
     Show(StackShowArgs),
+    /// Show the lanes that build on each other around the active one.
+    Status {
+        /// Also show their open proposals on this remote.
+        #[arg(long)]
+        remote: Option<String>,
+    },
+    /// Merge the latest work of the lane below into the active one.
+    Restack {
+        /// Check everything and show what would change, but change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Submit every lane of the stack for review, each against the one below.
+    Submit(StackSubmitArgs),
+}
+
+#[derive(Debug, Args)]
+struct StackSubmitArgs {
+    /// Remote name configured via `sorrel remote add` (Hub base URL).
+    #[arg(long, default_value = "origin")]
+    remote: String,
+
+    /// Hub project id. When omitted, a project named after the sync repo id is ensured.
+    #[arg(long)]
+    project_id: Option<String>,
+
+    /// Organization id used when auto-creating a Hub project.
+    #[arg(long, default_value = "org_local")]
+    organization_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -410,6 +439,11 @@ struct LaneCreateArgs {
     /// Name for the new Lane (for example `feature/login` or `agent/docs`).
     #[arg(long)]
     name: String,
+
+    /// Build on the active lane: review only what comes on top of it, and keep
+    /// up with it by `sorrel stack restack`.
+    #[arg(long)]
+    stacked: bool,
 }
 
 #[derive(Debug, Args)]
@@ -440,9 +474,10 @@ struct LaneSubmitArgs {
     #[arg(long)]
     title: Option<String>,
 
-    /// Target lane id recorded on the proposal.
-    #[arg(long, default_value = "lane_main")]
-    target_lane: String,
+    /// Target lane id recorded on the proposal. Defaults to the lane that a
+    /// stacked lane builds on until that is in `lane_main`, otherwise `lane_main`.
+    #[arg(long)]
+    target_lane: Option<String>,
 
     /// Upload the recorded snapshots for review without publishing remote refs.
     #[arg(long, default_value_t = true)]
@@ -813,7 +848,10 @@ fn only_shows(command: &Commands) -> bool {
         Commands::Change { command } => matches!(command, ChangeCommand::List),
         Commands::Lane { command } => matches!(command, LaneCommand::List),
         Commands::Stack { command } => {
-            matches!(command, StackCommand::List | StackCommand::Show(_))
+            matches!(
+                command,
+                StackCommand::List | StackCommand::Show(_) | StackCommand::Status { .. }
+            )
         }
         Commands::Grant { command } => matches!(command, GrantCommand::List),
         Commands::Remote { command } => matches!(command, RemoteCommand::List),
@@ -831,6 +869,9 @@ fn only_checks(command: &Commands) -> bool {
         }
         Commands::Lane { command } => {
             matches!(command, LaneCommand::Switch(args) if args.dry_run)
+        }
+        Commands::Stack { command } => {
+            matches!(command, StackCommand::Restack { dry_run: true })
         }
         _ => false,
     }
@@ -988,6 +1029,9 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             StackCommand::Create(args) => stack_create_output(args),
             StackCommand::List => stack_list_output(),
             StackCommand::Show(args) => stack_show_output(args),
+            StackCommand::Status { remote } => stack::status(remote.as_deref()),
+            StackCommand::Restack { dry_run } => stack_restack_output(dry_run),
+            StackCommand::Submit(args) => stack_submit_output(args),
         },
         Commands::Slice { command } => match command {
             SliceCommand::Create(args) => slice_create_output(args),
@@ -2179,7 +2223,7 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
     let head_snapshot = base_id.to_hex();
 
     // Persist a lane registry entry: name -> lane object id + per-lane HEAD.
-    let entry = json!({
+    let mut entry = json!({
         "kind": "Lane",
         "id": lane_id,
         "name": lane.name,
@@ -2187,6 +2231,10 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
         "headSnapshot": { "kind": "Snapshot", "id": head_snapshot },
         "createdAt": lane.created_at,
     });
+    // Every lane goes to `lane_main` in the end.
+    if args.stacked && head.lane != repo::DEFAULT_LANE_ID {
+        entry["parent"] = json!(head.lane);
+    }
     repo::write_registry_entry(repo::LANES_DIR, &lane_id, &entry)?;
     // Seed the new lane's independent head pointer at the current HEAD snapshot.
     repo::ensure_heads_migrated()?;
@@ -2478,32 +2526,128 @@ fn lane_label(selector: &str, lane_id: &str) -> String {
     }
 }
 
+fn stack_restack_output(dry_run: bool) -> io::Result<CommandOutput> {
+    let RepoContext { repo_id, head, .. } = open_repo()?;
+    refuse_during_pending_merge("restacking")?;
+    let lanes = stack::Lanes::load()?;
+    let target = lanes.target(&head.lane)?;
+    let mut output = if head.lane == repo::DEFAULT_LANE_ID || !lanes.needs_restack(&head.lane)? {
+        CommandOutput {
+            json: json!({
+                "mocked": false,
+                "status": "current",
+                "repoId": repo_id,
+                "lane": { "kind": "Lane", "id": target },
+            }),
+            human: format!(
+                "Nothing to do: {} has all work of {}",
+                repo::lane_display_name(&head.lane),
+                repo::lane_display_name(target)
+            ),
+        }
+    } else {
+        merge_lane_output(target, dry_run)?
+    };
+    output.json["command"] = json!("stack restack");
+    if !dry_run {
+        let lanes = stack::Lanes::load()?;
+        let behind = lanes.left_behind(&head.lane)?;
+        if !behind.is_empty() {
+            output
+                .human
+                .push_str(&format!("\nRestack next: {}", behind.join(", ")));
+        }
+        output.json["next"] = json!(behind);
+    }
+    Ok(output)
+}
+
+fn stack_submit_output(args: StackSubmitArgs) -> io::Result<CommandOutput> {
+    let RepoContext { repo_id, head, .. } = open_repo()?;
+    let lanes = stack::Lanes::load()?;
+    let to_submit = lanes.to_submit(&head.lane)?;
+    // All or none, as far as that can be known before.
+    for (lane, _) in &to_submit {
+        lanes.check_submittable(lane)?;
+    }
+    let mut submissions = Vec::new();
+    let mut human = Vec::new();
+    for (lane, snapshot) in to_submit {
+        let submit = LaneSubmitArgs {
+            remote: args.remote.clone(),
+            project_id: args.project_id.clone(),
+            organization_id: args.organization_id.clone(),
+            title: None,
+            target_lane: None,
+            push: true,
+            no_push: false,
+        };
+        let output = submit_lane(submit, lane, &snapshot).map_err(|error| {
+            io::Error::other(format!(
+                "{error} (submitting {}, after {} other lane(s); run this again to go on)",
+                lanes.name(lane),
+                submissions.len()
+            ))
+        })?;
+        human.push(format!("{}: {}", lanes.name(lane), output.human));
+        submissions.push(output.json);
+    }
+    if human.is_empty() {
+        human.push("Nothing to submit: no lane of the stack has work of its own".to_owned());
+    }
+    Ok(CommandOutput {
+        json: json!({
+            "command": "stack submit",
+            "mocked": false,
+            "status": if submissions.is_empty() { "current" } else { "submitted" },
+            "repoId": repo_id,
+            "count": submissions.len(),
+            "submissions": submissions,
+        }),
+        human: human.join("\n"),
+    })
+}
+
 fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
-    let RepoContext {
-        repo_id,
-        head,
-        store,
-    } = open_repo()?;
+    let head = open_repo()?.head;
     let snapshot_id = head_snapshot_id(&head)?
         .ok_or_else(|| io::Error::other("HEAD has no snapshot to submit"))?;
-    let source_lane = head.lane;
+    submit_lane(args, &head.lane, &snapshot_id)
+}
+
+fn submit_lane(
+    args: LaneSubmitArgs,
+    source_lane: &str,
+    snapshot_id: &ObjectId,
+) -> io::Result<CommandOutput> {
+    let RepoContext { repo_id, store, .. } = open_repo()?;
     let snapshot_hex = snapshot_id.to_hex();
+    let target_lane = match args.target_lane {
+        Some(target) => target,
+        // Needs none of the other records.
+        None if !repo::is_stacked(source_lane) => repo::DEFAULT_LANE_ID.to_owned(),
+        None => {
+            let lanes = stack::Lanes::load()?;
+            lanes.check_submittable(source_lane)?;
+            lanes.target(source_lane)?.to_owned()
+        }
+    };
 
     let remotes = repo::load_remotes()?;
     let (remote_name, remote) = remotes.resolve(Some(&args.remote))?;
 
-    let target_snapshot = repo::load_lane_head(&args.target_lane)?;
+    let target_snapshot = repo::load_lane_head(&target_lane)?;
     let do_push = args.push && !args.no_push;
     let mut uploaded = 0usize;
     if do_push {
         // HEAD is only a baseline for transfer. Review must never publish a ref.
         let client = sync::SyncClient::new(&remote)?;
-        uploaded = sync::upload_snapshot_delta(&client, &store, "HEAD", &snapshot_id)?;
+        uploaded = sync::upload_snapshot_delta(&client, &store, "HEAD", snapshot_id)?;
         if let Some(target_hex) = target_snapshot.as_deref() {
             let target_id = target_hex.parse::<ObjectId>().map_err(|error| {
                 io::Error::other(format!("invalid target lane snapshot id: {error}"))
             })?;
-            if target_id != snapshot_id {
+            if target_id != *snapshot_id {
                 // A diverged target is not reachable from the pushed source snapshot.
                 uploaded += sync::upload_snapshot_closure(&store, &remote, &target_id)?;
             }
@@ -2517,14 +2661,14 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
 
     let title = args
         .title
-        .unwrap_or_else(|| format!("Submit {}", repo::lane_display_name(&source_lane)));
+        .unwrap_or_else(|| format!("Submit {}", repo::lane_display_name(source_lane)));
     let result = hub::lane_submit_with_target_snapshot(
         &remote,
         &project_id,
         &title,
-        &source_lane,
+        source_lane,
         &snapshot_hex,
-        &args.target_lane,
+        &target_lane,
         target_snapshot.as_deref(),
     )?;
 

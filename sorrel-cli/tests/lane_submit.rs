@@ -543,3 +543,74 @@ fn proposal_shows_review_state_and_work_that_is_not_submitted() {
     let error = String::from_utf8_lossy(&failed.get_output().stderr).into_owned();
     assert!(error.contains("no proposal"), "{error}");
 }
+
+#[test]
+fn every_lane_of_a_stack_is_reviewed_against_the_one_below() {
+    let hub = LiveHub::start(false);
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    init_with_remote(root, hub.url());
+    let run = |args: &[&str]| -> Value {
+        let output = sorrel(root, false)
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let work = |path: &str| {
+        std::fs::write(root.join(path), path).unwrap();
+        run(&["change", "create", "-m", path]);
+    };
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let lane = run(&["lane", "create", "--stacked", "--name", name]);
+        ids.push(lane["object"]["id"].clone());
+        run(&["lane", "switch", name]);
+        work(name);
+    }
+    let submitted = run(&["stack", "submit"]);
+    assert_eq!(submitted["count"], 2);
+    let proposals: Vec<_> = submitted["submissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|submission| submission["proposal"].clone())
+        .collect();
+    assert_eq!(proposals[0]["targetLane"], "lane_main");
+    assert_eq!(proposals[1]["targetLane"], ids[0]);
+    assert_eq!(proposals[1]["title"], "Submit two");
+    let changes: Value = ureq::get(&format!(
+        "{}/admin/proposals/{}/changes",
+        hub.url(),
+        proposals[1]["id"].as_str().unwrap()
+    ))
+    .call()
+    .unwrap()
+    .into_json()
+    .unwrap();
+    let changes = changes["data"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["path"], "two");
+
+    let outdated = || {
+        let status = run(&["stack", "status", "--remote", "origin"]);
+        let lanes = status["lanes"].as_array().unwrap();
+        lanes
+            .iter()
+            .map(|lane| lane["proposal"]["outdated"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(outdated(), [false, false]);
+    assert_eq!(run(&["lane", "submit"])["reused"], true);
+    run(&["lane", "switch", "one"]);
+    work("more");
+    assert_eq!(outdated(), [true, true]);
+    run(&["lane", "switch", "lane_main"]);
+    run(&["merge", "one"]);
+    run(&["lane", "switch", "two"]);
+    // Nothing of its own changed, but it goes elsewhere now.
+    let again = run(&["lane", "submit"]);
+    assert_eq!(again["reused"], false);
+    assert_eq!(again["proposal"]["targetLane"], "lane_main");
+}

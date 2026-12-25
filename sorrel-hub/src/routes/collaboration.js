@@ -75,7 +75,8 @@ async function laneSubmit(request, response, context) {
   await assertCollectionWrite(context, 'proposals', normalized);
   await assertCoreAccess(context, 'proposal.read', projectScope(context, normalized.projectId));
 
-  // Prefer reusing an open/draft proposal for the same lane tip.
+  const targetLane = body.targetLane ?? 'lane_main';
+  // Prefer reusing an open/draft proposal for the same lane tip and target.
   const existing = store
     .listProposals({
       projectId: projectId.trim(),
@@ -86,6 +87,7 @@ async function laneSubmit(request, response, context) {
       (proposal) =>
         proposal.syncRepoId === syncRepoId &&
         proposal.sourceSnapshot === sourceSnapshot.trim() &&
+        proposal.targetLane === targetLane &&
         (proposal.status === 'open' || proposal.status === 'draft'),
     );
 
@@ -110,11 +112,11 @@ async function laneSubmit(request, response, context) {
       authorPrincipal:
         session?.principal ?? body.authorPrincipal ?? { type: 'user', id: 'local' },
       sourceLane: sourceLane.trim(),
-      targetLane: body.targetLane ?? 'lane_main',
+      targetLane,
       sourceSnapshot: sourceSnapshot.trim(),
       targetSnapshot: body.targetSnapshot,
       sourceBranch: body.sourceBranch ?? sourceLane.trim(),
-      targetBranch: body.targetBranch ?? 'main',
+      targetBranch: body.targetBranch ?? (targetLane === 'lane_main' ? 'main' : targetLane),
       status: open ? 'open' : 'draft',
       policyRefs: body.policyRefs,
       grantRefs: body.grantRefs,

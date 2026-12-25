@@ -1,0 +1,249 @@
+//! Lanes that build on other lanes. A lane created with `--stacked` records its
+//! parent. Everything else follows from the heads of the lanes, so that a stack
+//! cannot disagree with them.
+
+use crate::{hub, repo, CommandOutput};
+use serde_json::{json, Value};
+use sorrel_core::{merge_base, FileObjectStore, ObjectId};
+use std::{collections::BTreeMap, io};
+
+pub struct Lanes {
+    store: FileObjectStore,
+    lanes: BTreeMap<String, Lane>,
+}
+
+struct Lane {
+    name: String,
+    created_at: String,
+    parent: Option<String>,
+    head: ObjectId,
+}
+
+impl Lanes {
+    pub fn load() -> io::Result<Self> {
+        let store =
+            FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
+        let mut lanes = BTreeMap::new();
+        for record in repo::list_registry_entries(repo::LANES_DIR)? {
+            let text = |field: &str| record[field].as_str().unwrap_or_default().to_owned();
+            let id = text("id");
+            // `doctor` reports lanes without a head.
+            let Some(head) = repo::shown_lane_head(&id)? else {
+                continue;
+            };
+            let lane = Lane {
+                name: text("name"),
+                created_at: text("createdAt"),
+                parent: record["parent"].as_str().map(str::to_owned),
+                head: head.parse().map_err(io::Error::other)?,
+            };
+            lanes.insert(id, lane);
+        }
+        Ok(Self { store, lanes })
+    }
+
+    pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.lanes.get(id).map_or(id, |lane| &lane.name)
+    }
+
+    fn get(&self, id: &str) -> io::Result<&Lane> {
+        self.lanes.get(id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("lane `{id}` has no record or no head"),
+            )
+        })
+    }
+
+    /// The lane that `id` goes to: the closest one below it whose work is not in
+    /// `lane_main` yet, otherwise `lane_main`.
+    pub fn target<'a>(&'a self, id: &str) -> io::Result<&'a str> {
+        for parent in self.below(id) {
+            if !self.is_in(parent, repo::DEFAULT_LANE_ID)? {
+                return Ok(parent);
+            }
+        }
+        Ok(repo::DEFAULT_LANE_ID)
+    }
+
+    /// The lanes that `id` builds on, closest first.
+    fn below<'a>(&'a self, id: &str) -> Vec<&'a str> {
+        let mut found: Vec<&str> = Vec::new();
+        let mut next = self.lanes.get(id).and_then(|lane| lane.parent.as_deref());
+        while let Some(parent) = next {
+            // Records are files that anybody can edit.
+            if parent == id || found.contains(&parent) || !self.lanes.contains_key(parent) {
+                break;
+            }
+            found.push(parent);
+            next = self.lanes[parent].parent.as_deref();
+        }
+        found
+    }
+
+    /// Whether `other` has all recorded work of the lane.
+    fn is_in(&self, id: &str, other: &str) -> io::Result<bool> {
+        let (lane, other) = (self.get(id)?.head, self.get(other)?.head);
+        let base = merge_base(&self.store, lane, other).map_err(io::Error::other)?;
+        Ok(base == Some(lane))
+    }
+
+    /// Whether the lane it goes to has work that `id` does not have.
+    pub fn needs_restack(&self, id: &str) -> io::Result<bool> {
+        Ok(!self.is_in(self.target(id)?, id)?)
+    }
+
+    /// Refuses a review against a lane that has moved on: it would show the new
+    /// work there as removed.
+    pub fn check_submittable(&self, id: &str) -> io::Result<()> {
+        let target = self.target(id)?;
+        if target == repo::DEFAULT_LANE_ID || self.is_in(target, id)? {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "lane {} does not have the latest work of {}, on which it builds; run `sorrel stack restack` on it first",
+            self.name(id),
+            self.name(target)
+        )))
+    }
+
+    /// The whole stack of a lane, every lane after the one it builds on, with
+    /// its distance from the bottom.
+    fn stack<'a>(&'a self, id: &'a str) -> Vec<(&'a str, usize)> {
+        let bottom = self.below(id).last().copied().unwrap_or(id);
+        let mut found: Vec<(&str, usize)> = Vec::new();
+        let mut open = vec![(bottom, 0)];
+        while let Some((id, depth)) = open.pop() {
+            if found.iter().any(|(known, _)| *known == id) {
+                continue;
+            }
+            found.push((id, depth));
+            let mut above: Vec<_> = self
+                .lanes
+                .iter()
+                .filter(|(_, lane)| lane.parent.as_deref() == Some(id))
+                .map(|(child, lane)| (&lane.created_at, child.as_str()))
+                .collect();
+            above.sort_unstable();
+            open.extend(above.iter().rev().map(|(_, child)| (*child, depth + 1)));
+        }
+        found
+    }
+
+    /// The lanes of a stack that have something to review, lowest first.
+    pub fn to_submit<'a>(&'a self, id: &'a str) -> io::Result<Vec<(&'a str, ObjectId)>> {
+        let mut lanes = Vec::new();
+        for (id, _) in self.stack(id) {
+            if id != repo::DEFAULT_LANE_ID && !self.is_in(id, self.target(id)?)? {
+                lanes.push((id, self.get(id)?.head));
+            }
+        }
+        Ok(lanes)
+    }
+
+    /// Those that build directly on `id` and lack some of its work.
+    pub fn left_behind(&self, id: &str) -> io::Result<Vec<&str>> {
+        let mut behind = Vec::new();
+        for lane in self.lanes.keys() {
+            if self.target(lane)? == id
+                && id != repo::DEFAULT_LANE_ID
+                && self.needs_restack(lane)?
+            {
+                behind.push(self.name(lane));
+            }
+        }
+        Ok(behind)
+    }
+}
+
+/// `sorrel stack status`: the stack of the active lane, with its proposals if a
+/// remote is given.
+pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
+    let Some(head) = repo::load_head()? else {
+        return Err(io::Error::other(
+            "workspace is not initialized; run `sorrel init`",
+        ));
+    };
+    let lanes = Lanes::load()?;
+    let proposals = match remote {
+        Some(remote) => {
+            let (_, remote) = repo::load_remotes()?.resolve(Some(remote))?;
+            hub::proposals(&remote, None)?
+        }
+        None => Vec::new(),
+    };
+    let mut objects = Vec::new();
+    let mut lines = Vec::new();
+    for (id, depth) in lanes.stack(&head.lane) {
+        let lane = lanes.get(id)?;
+        let target = lanes.target(id)?;
+        let is_main = id == repo::DEFAULT_LANE_ID;
+        let integrated = !is_main && lanes.is_in(id, repo::DEFAULT_LANE_ID)?;
+        let needs_restack = !is_main && !integrated && lanes.needs_restack(id)?;
+        let active = id == head.lane;
+        let mut line = format!(
+            "{} {}{}  {}",
+            if active { "*" } else { " " },
+            "  ".repeat(depth),
+            lane.name,
+            &lane.head.to_hex()[..12],
+        );
+        if integrated {
+            line.push_str("  in lane_main");
+        }
+        if needs_restack {
+            line.push_str(&format!(
+                "  needs restack ({} has moved)",
+                lanes.name(target)
+            ));
+        }
+        let mut object = json!({
+            "kind": "Lane",
+            "id": id,
+            "name": lane.name,
+            "active": active,
+            "parent": lane.parent,
+            "target": (!is_main).then_some(target),
+            "headSnapshot": { "kind": "Snapshot", "id": lane.head.to_hex() },
+            "integrated": integrated,
+            "needsRestack": needs_restack,
+        });
+        if remote.is_some() {
+            let proposal = latest_open(&proposals, id);
+            object["proposal"] = json!(proposal.map(|proposal| {
+                let outdated = proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
+                    || proposal["targetLane"] != target
+                    || needs_restack && target != repo::DEFAULT_LANE_ID;
+                line.push_str(&format!(
+                    "  {}{}",
+                    proposal["id"].as_str().unwrap_or("?"),
+                    if outdated { " (outdated)" } else { "" }
+                ));
+                json!({
+                    "id": proposal["id"],
+                    "status": proposal["status"],
+                    "outdated": outdated,
+                })
+            }));
+        }
+        objects.push(object);
+        lines.push(line);
+    }
+    Ok(CommandOutput {
+        json: json!({
+            "command": "stack status",
+            "mocked": false,
+            "count": objects.len(),
+            "lanes": objects,
+        }),
+        human: lines.join("\n"),
+    })
+}
+
+fn latest_open<'a>(proposals: &'a [Value], lane: &str) -> Option<&'a Value> {
+    proposals
+        .iter()
+        .filter(|proposal| proposal["sourceLane"] == lane)
+        .filter(|proposal| matches!(proposal["status"].as_str(), Some("open" | "draft")))
+        .max_by_key(|proposal| proposal["createdAt"].as_str())
+}
