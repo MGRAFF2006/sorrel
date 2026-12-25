@@ -206,6 +206,22 @@ pub struct Change {
     pub description: Option<String>,
 }
 
+/// Whether two snapshots have the same files with the same contents, so that at
+/// most executable modes differ.
+pub fn differ_only_in_modes(
+    store: &impl ObjectStore,
+    one: &ObjectId,
+    other: &ObjectId,
+) -> ChangeResult<bool> {
+    let files = crate::read_snapshot_files(store, one)?;
+    let others = crate::read_snapshot_files(store, other)?;
+    let changes = snapshot_diff(store, one, other)?.changes;
+    Ok(files == others
+        && changes
+            .iter()
+            .all(|change| files.contains_key(&change.path)))
+}
+
 /// Creates and stores a deterministic change object from two snapshots.
 pub fn create_change(
     store: &impl ObjectStore,

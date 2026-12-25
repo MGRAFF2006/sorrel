@@ -1594,12 +1594,11 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                 &snapshot,
                 &repo::registry_dir(repo::SECRETS_DIR),
             )
-            .map_err(|error| match error {
-                SnapshotError::TrackedSecret { path } => io::Error::other(format!(
-                    "{} is a secret according to the secret configuration this would record; to record it, select the whole change of that configuration too, with --path",
-                    repo::display_path(&path)
-                )),
-                error => io::Error::other(error),
+            .map_err(|error| {
+                recorded_secret(
+                    error,
+                    "to record it, select the whole change of that configuration too, with --path",
+                )
             })?;
             to_io(sorrel_core::copy_snapshot(&preview, &store, &snapshot))?;
             preview.close()?;
@@ -1653,6 +1652,40 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         }),
         human: format!("Created change {change_id} ({total} path(s))"),
     })
+}
+
+/// Explains that a recorded configuration names a file as a secret, which the
+/// one in the working directory does not.
+fn recorded_secret(error: SnapshotError, advice: &str) -> io::Error {
+    match error {
+        SnapshotError::TrackedSecret { path } => io::Error::other(format!(
+            "{} is a secret according to the recorded secret configuration; {advice}",
+            repo::display_path(&path)
+        )),
+        error => io::Error::other(error),
+    }
+}
+
+/// Stores files that a restore of `target` is about to replace, unless `target`
+/// names them as secrets. Those stay out of the store and must not be deleted.
+fn store_replaced_files(
+    preview: &StatusPreview,
+    store: &FileObjectStore,
+    current: &ObjectId,
+    target: &ObjectId,
+) -> io::Result<()> {
+    let files = to_io(read_snapshot_files(preview, current))?
+        .into_keys()
+        .collect();
+    sorrel_core::validate_copied_paths_secrets(
+        preview,
+        ".",
+        target,
+        &files,
+        &repo::registry_dir(repo::SECRETS_DIR),
+    )
+    .map_err(|error| recorded_secret(error, "move it away or restore that configuration first"))?;
+    to_io(sorrel_core::copy_snapshot(preview, store, current))
 }
 
 fn record_paths(
@@ -2829,7 +2862,7 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         {
             return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
-        to_io(sorrel_core::copy_snapshot(&preview, &store, &current.id))?;
+        store_replaced_files(&preview, &store, &current.id, &imported.head_snapshot)?;
         preview.close()?;
         current.id
     } else {
@@ -3275,22 +3308,12 @@ fn git_sync_finish_pull(
     )?;
     let preview = StatusPreview::new(store, &repo::sorrel_dir().join("tmp"))?;
     let current = materialize_worktree(&preview, repo_id, None, &[], None)?;
-    let is_target = |current| -> io::Result<bool> {
-        Ok(to_io(snapshot_diff(&preview, &target, current))?.is_empty())
-    };
-    let mut matches_target = is_target(&current)?;
-    if !matches_target {
-        // What is tracked, and modes where the filesystem has none, depend on
-        // the snapshot the files are compared with.
-        let at_target = to_io(materialize_workspace_snapshot_with_registry(
-            &preview,
-            ".",
-            Some(&target),
-            None,
-            SnapshotOptions::new(repo_id),
-            Some(&repo::registry_dir(repo::SECRETS_DIR)),
+    let mut matches_target = to_io(snapshot_diff(&preview, &target, &current))?.is_empty();
+    if cfg!(not(unix)) && !matches_target {
+        // The files do not say whether they are executable. That comes from HEAD.
+        matches_target = to_io(sorrel_core::differ_only_in_modes(
+            &preview, &target, &current,
         ))?;
-        matches_target = is_target(&at_target.id)?;
     }
     if !matches_target {
         let clean = match baseline {
@@ -3302,7 +3325,7 @@ fn git_sync_finish_pull(
                 "working tree has uncommitted changes; commit or discard them, or pass --force",
             ));
         }
-        to_io(sorrel_core::copy_snapshot(&preview, store, &current))?;
+        store_replaced_files(&preview, store, &current, &target)?;
         preview.close()?;
         return restore::switch(store, "git sync", &current, &target, prepared);
     }

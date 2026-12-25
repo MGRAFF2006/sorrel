@@ -542,15 +542,13 @@ pub fn copy_snapshot(
     Ok(())
 }
 
-/// Copies a tree and what it holds, contents before what refers to them.
+/// Copies a tree and what it holds, contents before what refers to them. An
+/// interrupted download can leave a tree in `to` without its contents.
 fn copy_tree(
     from: &impl ObjectStore,
     to: &impl ObjectStore,
     tree: &ObjectId,
 ) -> SnapshotResult<()> {
-    if to.has(tree)? {
-        return Ok(());
-    }
     for entry in read_tree(from, tree)?.entries {
         if entry.entry_type == EntryType::Directory {
             copy_tree(from, to, &entry.object.id)?;
@@ -558,7 +556,9 @@ fn copy_tree(
             to.write(&from.read(&entry.object.id)?)?;
         }
     }
-    to.write(&from.read(tree)?)?;
+    if !to.has(tree)? {
+        to.write(&from.read(tree)?)?;
+    }
     Ok(())
 }
 
@@ -1396,8 +1396,21 @@ mod mode_tests {
             .unwrap()
             .is_empty());
 
+        // Without a baseline nothing says that `run.sh` is executable.
+        let normal = materialize_workspace_snapshot(
+            &store,
+            directory.path(),
+            None,
+            None,
+            SnapshotOptions::new("repo"),
+        );
+        let normal = normal.unwrap().id;
+        assert!(!snapshot_diff(&store, &base, &normal).unwrap().is_empty());
+        assert!(crate::differ_only_in_modes(&store, &base, &normal).unwrap());
+
         fs::write(directory.path().join("bin/run.sh"), "changed").unwrap();
         fs::write(directory.path().join("bin/new.sh"), "new").unwrap();
+        assert!(!crate::differ_only_in_modes(&store, &base, &record(&[])).unwrap());
         let everything = record(&[]);
         let all = expected(&["new.sh", "notes.txt", "run.sh"]);
         assert_eq!(modes(&store, &everything), all);
@@ -1439,6 +1452,16 @@ mod mode_tests {
             modes(&store, &recorded.id),
             expected(&["new.sh", "notes.txt", "run.sh"])
         );
+    }
+
+    #[test]
+    fn copying_completes_a_tree_without_its_contents() {
+        let (store, base, _directory, _bits) = without_executable_bits();
+        let to = InMemoryObjectStore::new();
+        let root = read_snapshot(&store, &base).unwrap().root_tree.id;
+        to.write(&store.read(&root).unwrap()).unwrap();
+        copy_snapshot(&store, &to, &base).unwrap();
+        assert_eq!(crate::read_snapshot_files(&to, &base).unwrap().len(), 2);
     }
 
     #[test]

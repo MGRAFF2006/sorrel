@@ -29,8 +29,9 @@ pub use authority::{
     CAP_POLICY_DELEGATE, CAP_POLICY_GRANT,
 };
 pub use change::{
-    apply_change, apply_loaded_change, create_change, read_change, snapshot_diff, Change,
-    ChangeError, ChangeOptions, ChangeResult, PathChange, PathChangeKind, SnapshotDiff,
+    apply_change, apply_loaded_change, create_change, differ_only_in_modes, read_change,
+    snapshot_diff, Change, ChangeError, ChangeOptions, ChangeResult, PathChange, PathChangeKind,
+    SnapshotDiff,
 };
 pub use conflict::{
     conflict_from_hunks, conflict_with_type, read_conflict, read_merge_result, write_conflict,

@@ -78,22 +78,55 @@ fn sync_pulls_new_git_commits_and_fast_forwards() {
     assert_eq!(again["status"], "up-to-date");
 }
 
-/// What counts as the same depends on the snapshot the files are compared with:
-/// an ignored file belongs to it only where it is tracked.
 #[test]
-fn sync_recognizes_a_checkout_that_already_has_the_new_commit() {
+fn sync_deletes_an_ignored_file_that_git_no_longer_has() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path().join("workspace");
+    let mirror = temp.path().join("mirror");
+    std::fs::create_dir(&root).unwrap();
+    sorrel_json(&root, &["init", "--json"]);
+    std::fs::write(root.join("kept.log"), b"kept\n").unwrap();
+    sorrel_json(&root, &["change", "create", "-m", "log", "--json"]);
+    std::fs::write(root.join(".gitignore"), b"*.log\n").unwrap();
+    sorrel_json(&root, &["change", "create", "-m", "ignore", "--json"]);
+    let mirror_path = mirror.to_str().unwrap();
+    sorrel_json(
+        &root,
+        &["git", "export", mirror_path, "--branch", "main", "--json"],
+    );
+    git(&mirror, &["rm", "-q", "-f", "--ignore-unmatch", "kept.log"]);
+    git(&mirror, &["commit", "-m", "remove it"]);
+
+    let synced = sorrel_json(&root, &["git", "sync", mirror_path, "--json"]);
+    assert_eq!(synced["status"], "pulled");
+    assert!(!root.join("kept.log").exists());
+}
+
+/// `--force` gives up edits, but a secret would not come back.
+#[test]
+fn force_does_not_delete_a_secret_that_git_names() {
     let temp = TempDir::new().expect("temp");
     let root = temp.path();
-    colocated_workspace(root);
-    std::fs::write(root.join(".gitignore"), b"*.log\n").unwrap();
-    std::fs::write(root.join("kept.log"), b"kept\n").unwrap();
-    git(root, &["add", "-f", ".gitignore", "kept.log"]);
-    git(root, &["commit", "-m", "git side"]);
-
-    let synced = sorrel_json(root, &["git", "sync", "--json"]);
-    assert_eq!(synced["status"], "pulled");
-    let status = sorrel_json(root, &["status", "--json"]);
-    assert_eq!(status["worktree"]["dirty"], false);
+    git(root, &["init", "-b", "main"]);
+    std::fs::write(
+        root.join("secretspec.toml"),
+        "provider = 'dotenv:.env.dev.example'\n",
+    )
+    .unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "names a secret"]);
+    std::fs::write(root.join(".env.dev.example"), "TOKEN=REAL_SECRET\n").unwrap();
+    std::fs::remove_file(root.join("secretspec.toml")).unwrap();
+    let id = sorrel_core::ObjectId::for_bytes(b"sorrel.blob.v0\nTOKEN=REAL_SECRET\n");
+    let kept = |command: &[&str]| {
+        let error = sorrel_error(root, command);
+        assert!(error.contains(".env.dev.example is a secret"), "{error}");
+        assert!(root.join(".env.dev.example").is_file());
+        let store = sorrel_core::FileObjectStore::new(root.join(".sorrel")).unwrap();
+        assert!(!sorrel_core::ObjectStore::has(&store, &id).unwrap());
+    };
+    kept(&["git", "import", ".", "--force"]);
+    kept(&["git", "sync", ".", "--force"]);
 }
 
 #[test]
