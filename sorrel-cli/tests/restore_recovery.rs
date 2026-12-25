@@ -274,7 +274,7 @@ fn an_import_that_cannot_save_its_map_puts_the_files_back() {
 
     // Associations with another mirror survive the import.
     let (sha, snapshot) = ("1".repeat(40), head_before["snapshot"].clone());
-    let map = json!({"gitToSnapshot": {sha.as_str(): snapshot.clone()}});
+    let map = json!({"gitToSnapshot": {sha.as_str(): snapshot}});
     fs::write(root.join(".sorrel/git-map.json"), map.to_string()).unwrap();
     ok(
         root,
