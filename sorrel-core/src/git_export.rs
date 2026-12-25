@@ -2276,6 +2276,21 @@ mod tests {
         assert_eq!(git_out(dest.path(), &["rev-parse", "testing"]), before);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_branch_checked_out_through_a_linked_head_is_refused() {
+        let (store, dest, options) = exported_once();
+        let before = git_out(dest.path(), &["rev-parse", "main"]);
+        let head = dest.path().join(".git/HEAD");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        assert!(matches!(
+            git_export(&store, options),
+            Err(GitExportError::BranchInUse { .. })
+        ));
+        assert_eq!(git_out(dest.path(), &["rev-parse", "main"]), before);
+    }
+
     #[test]
     fn a_first_export_waits_for_a_patch_being_applied() {
         let store = InMemoryObjectStore::new();
