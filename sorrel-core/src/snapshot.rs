@@ -1215,6 +1215,7 @@ fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotR
 /// Gives `path` this content in one step, through a temporary file in
 /// `scratch`. If that file would have another owner, group or access list than
 /// one written in place, it is written in place instead, which is not one step.
+/// Except on Unix that is always so.
 /// A file that already has the content is not written. An existing file keeps
 /// its read and write permissions; `mode` decides about execution, `None` keeps
 /// that too.
@@ -1261,6 +1262,10 @@ pub(crate) fn replace_file_with_mode(
         }
     }
 
+    if !cfg!(unix) {
+        // A replacement would lose an access list, which cannot be compared here.
+        return write_restored_file(path, content, mode);
+    }
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (temporary, file) = loop {
         let temporary = scratch.join(format!(
@@ -1334,6 +1339,11 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
     };
     Ok(group_from(path)? == new.gid()
         && !has(&attributes, "system.posix_acl_access")
+        // Such a list also decides about the permissions instead of the umask.
+        && !has(
+            &extended_attributes(parent_of(temporary))?,
+            "system.posix_acl_default",
+        )
         && !has(
             &extended_attributes(parent_of(path))?,
             "system.posix_acl_default",

@@ -699,12 +699,14 @@ given for other files. Look at `sorrel status` and run them again.
 Each file is replaced in one step, so it has either its old or its new content.
 There are two exceptions, which are written in place: files on another
 filesystem than `.sorrel`, and files with an owner, group, access list or other
-extended attributes that a replacement would lose. If the process is killed
+extended attributes that a replacement would lose. On Windows, all files are
+written in place. If the process is killed
 while it writes one of these, the file is incomplete and treated like one that
 someone changed.
 
 A deleted file or directory that others could use through its group or an access
-list comes back for its owner only, and the message names it.
+list comes back for its owner only, and the message names it. On Windows it comes
+back with the access list a new file gets there.
 
 A path with any other content was changed by someone else since: it is left alone
 and named in the message. If it had unrecorded contents before, these are copied
