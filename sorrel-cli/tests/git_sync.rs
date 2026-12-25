@@ -724,4 +724,22 @@ fn parking_a_diverged_tip_keeps_a_lane_that_holds_other_work() {
         assert!(name.starts_with("git/main-"), "{name}");
         assert_eq!(std::fs::read(&head).unwrap(), mine);
     }
+
+    // A damaged record that names another lane must not redirect the tip there.
+    let record_path = root.join(format!(".sorrel/lanes/{lane}.json"));
+    let mut entry: Value = serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    entry["id"] = "lane_main".into();
+    std::fs::write(&record_path, entry.to_string()).unwrap();
+    let main = std::fs::read(root.join(".sorrel/heads/lane_main")).unwrap();
+    let output = Command::cargo_bin("sorrel")
+        .unwrap()
+        .current_dir(root)
+        .args(["git", "sync"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("does not match its filename"), "{error}");
+    let unchanged = std::fs::read(root.join(".sorrel/heads/lane_main")).unwrap();
+    assert_eq!(unchanged, main);
 }

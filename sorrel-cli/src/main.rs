@@ -2739,16 +2739,16 @@ fn park_git_lane(
     repo::ensure_heads_migrated()?;
 
     let lanes = repo::list_registry_entries(repo::LANES_DIR)?;
-    let named = |name: &str| {
-        lanes
+    let field =
+        |lane: &Value, key: &str, value: &str| lane.get(key).and_then(Value::as_str) == Some(value);
+    while lanes.iter().any(|lane| field(lane, "name", &name)) {
+        // Refuses a damaged or ambiguous record, which could name another lane.
+        let id = repo::resolve_lane(&name)?;
+        let id = id.as_str();
+        let entry = lanes
             .iter()
-            .find(|lane| lane.get("name").and_then(Value::as_str) == Some(name))
-    };
-    while let Some(entry) = named(&name) {
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| io::Error::other(format!("the record of lane {name:?} has no id")))?;
+            .find(|lane| field(lane, "id", id))
+            .ok_or_else(|| io::Error::other(format!("lane {name:?} has no record")))?;
         let head = repo::load_lane_head(id)?
             .map(|hex| to_io(parse_object_id_hex(&hex)))
             .transpose()?;

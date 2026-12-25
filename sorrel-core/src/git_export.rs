@@ -626,11 +626,14 @@ fn update_branch(
         Some(workdir) => Some((LockedIndex::acquire(repo)?, workdir)),
         None => None,
     };
-    let head_target = || -> GitExportResult<Option<String>> {
+    // Both what HEAD names and, through symbolic branches, where that leads.
+    let head_target = || -> GitExportResult<(Option<String>, String)> {
         let head = repo.find_reference("HEAD")?;
-        Ok(head.symbolic_target()?.map(str::to_owned))
+        let named = head.symbolic_target()?.map(str::to_owned);
+        Ok((named, resolve_ref_name(repo, "HEAD")?))
     };
-    let previous_head = head_target()?;
+    let previous = head_target()?;
+    let previous_head = &previous.0;
     refuse_branch_in_use(repo, &refname)?;
     let current = branch_commit(repo, &refname)?;
     // The first commit on the branch HEAD names, or in the whole repository.
@@ -683,10 +686,19 @@ fn update_branch(
             Some((index, true))
         }
         Some((mut index, workdir)) if resolve_ref_name(repo, "HEAD")? == refname => {
-            let state = repo.state();
-            if state != git2::RepositoryState::Clean {
+            let operation = match repo.state() {
+                // Dropping the current pick with `git reset` clears the state
+                // libgit2 knows, but not the picks that are still to come.
+                git2::RepositoryState::Clean => repo
+                    .path()
+                    .join("sequencer")
+                    .exists()
+                    .then(|| "cherry-pick or revert sequence".to_owned()),
+                state => Some(format!("{state:?}").to_lowercase()),
+            };
+            if let Some(operation) = operation {
                 return Err(GitExportError::OperationInProgress {
-                    operation: format!("{state:?}").to_lowercase(),
+                    operation,
                     checkout: workdir.to_owned(),
                 });
             }
@@ -705,7 +717,7 @@ fn update_branch(
 
     record()?;
     // `git switch` waits for the index lock; `git symbolic-ref` does not.
-    if index.is_some() && head_target()? != previous_head {
+    if index.is_some() && head_target()? != previous {
         return Err(git2::Error::from_str(
             "the checkout switched branches during the export; run it again",
         )
@@ -746,7 +758,7 @@ fn update_branch(
                 }
             }
         }
-        if let (true, Some(previous)) = (restore_head, &previous_head) {
+        if let (true, Some(previous)) = (restore_head, previous_head) {
             repo.set_head(previous)?;
         }
         GitExportResult::Ok(())
@@ -1996,6 +2008,23 @@ mod tests {
             assert_eq!(git_out(dest.path(), &["rev-parse", "main"]), before);
             assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
         }
+        // Also when only a symbolic branch between HEAD and the branch moves.
+        let point_alias = |branch: &str| {
+            let target = format!("refs/heads/{branch}");
+            git(dest.path(), &["symbolic-ref", "refs/heads/alias", &target]);
+        };
+        point_alias("main");
+        git(dest.path(), &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+        let before = git_out(dest.path(), &["rev-parse", "main"]);
+        let error = git_export_recorded(&store, options.clone(), false, |_| {
+            point_alias("other");
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("switched branches"), "{error}");
+        assert_eq!(git_out(dest.path(), &["rev-parse", "main"]), before);
+        assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
+        point_alias("main");
         git_export(&store, options).unwrap();
         assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
 
@@ -2261,6 +2290,11 @@ mod tests {
             Err(GitExportError::OperationInProgress { .. })
         ));
         std::fs::remove_file(dest.path().join(".git/MERGE_HEAD")).unwrap();
+        // What `git reset --merge` leaves of a cherry-pick of several commits.
+        std::fs::create_dir(dest.path().join(".git/sequencer")).unwrap();
+        let error = git_export(&store, options.clone()).unwrap_err();
+        assert!(error.to_string().contains("sequence"), "{error}");
+        std::fs::remove_dir(dest.path().join(".git/sequencer")).unwrap();
 
         git(dest.path(), &["update-index", "--skip-worktree", "a.txt"]);
         git_export(&store, options).unwrap();
