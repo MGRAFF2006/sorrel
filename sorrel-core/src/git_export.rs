@@ -651,6 +651,12 @@ fn update_branch(
         }
     }
 
+    if let Some((_, workdir)) = &locked {
+        if first_commit || resolve_ref_name(repo, "HEAD")? == refname {
+            refuse_operation_in_progress(repo, workdir)?;
+        }
+    }
+
     let mut index = match locked {
         // The first checkout of a non-bare repository. It is planned before
         // anything is written, so a refused export leaves it unchanged. The
@@ -685,23 +691,7 @@ fn update_branch(
             index.stage(repo, &refname, oid, None)?;
             Some((index, true))
         }
-        Some((mut index, workdir)) if resolve_ref_name(repo, "HEAD")? == refname => {
-            let operation = match repo.state() {
-                // Dropping the current pick with `git reset` clears the state
-                // libgit2 knows, but not the picks that are still to come.
-                git2::RepositoryState::Clean => repo
-                    .path()
-                    .join("sequencer")
-                    .exists()
-                    .then(|| "cherry-pick or revert sequence".to_owned()),
-                state => Some(format!("{state:?}").to_lowercase()),
-            };
-            if let Some(operation) = operation {
-                return Err(GitExportError::OperationInProgress {
-                    operation,
-                    checkout: workdir.to_owned(),
-                });
-            }
+        Some((mut index, _)) if resolve_ref_name(repo, "HEAD")? == refname => {
             let old = match current {
                 Some(current) => Some(repo.find_commit(current)?.tree()?),
                 None => None,
@@ -774,6 +764,24 @@ fn update_branch(
             "{error}. Git branch '{branch}' may already be at {oid}, and restoring it failed; run the export again to finish"
         ),
         source: io::Error::other(undo_error.to_string()),
+    })
+}
+
+/// Refuses while a Git operation in this checkout would go on from the commit
+/// and index it has now.
+fn refuse_operation_in_progress(repo: &git2::Repository, workdir: &Path) -> GitExportResult<()> {
+    let operation = match repo.state() {
+        // Dropping the current pick with `git reset` clears the state libgit2
+        // knows, but not the picks that are still to come.
+        git2::RepositoryState::Clean if repo.path().join("sequencer").exists() => {
+            "cherry-pick or revert sequence".to_owned()
+        }
+        git2::RepositoryState::Clean => return Ok(()),
+        state => format!("{state:?}").to_lowercase(),
+    };
+    Err(GitExportError::OperationInProgress {
+        operation,
+        checkout: workdir.to_owned(),
     })
 }
 
@@ -2266,6 +2274,26 @@ mod tests {
         options.branch = "another".to_owned();
         git_export(&store, options).unwrap_err();
         assert_eq!(git_out(dest.path(), &["rev-parse", "testing"]), before);
+    }
+
+    #[test]
+    fn a_first_export_waits_for_a_patch_being_applied() {
+        let store = InMemoryObjectStore::new();
+        let tip = make_sorrel_history(&store);
+        let dest = TempDir::new().unwrap();
+        git(dest.path(), &["init", "--quiet", "-b", "main"]);
+        // What a failed `git am` leaves in an empty repository.
+        let applying = dest.path().join(".git/rebase-apply");
+        std::fs::create_dir(&applying).unwrap();
+        std::fs::write(applying.join("applying"), "").unwrap();
+        let options = GitExportOptions::new(dest.path(), tip);
+        assert!(matches!(
+            git_export(&store, options.clone()),
+            Err(GitExportError::OperationInProgress { .. })
+        ));
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 1);
+        std::fs::remove_dir_all(applying).unwrap();
+        git_export(&store, options).unwrap();
     }
 
     #[test]

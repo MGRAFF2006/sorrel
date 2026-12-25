@@ -2747,7 +2747,7 @@ fn park_git_lane(
         let id = id.as_str();
         let entry = lanes
             .iter()
-            .find(|lane| field(lane, "id", id))
+            .find(|lane| field(lane, "id", id) && field(lane, "name", &name))
             .ok_or_else(|| io::Error::other(format!("lane {name:?} has no record")))?;
         let head = repo::load_lane_head(id)?
             .map(|hex| to_io(parse_object_id_hex(&hex)))
