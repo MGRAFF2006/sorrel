@@ -215,6 +215,19 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     assert_eq!(read(root, "changed.txt"), "other\n");
     assert_eq!(saved(root), count + 1);
     ok(root, &["undo"]);
+    // The same, when it completed a merge that was about to be aborted.
+    let count = saved(root);
+    put(root, "changed.txt", "a resolution\n");
+    leave_record(root, &main, &other);
+    let mut state: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    state["end"] = json!("mergeEnded");
+    state["head"] = other.clone();
+    fs::write(&record, state.to_string()).unwrap();
+    put(root, "changed.txt", "main\n");
+    let output = sorrel(root, &["status"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not recorded"));
+    assert_eq!(saved(root), count + 1);
 
     // Clearing up does not follow links.
     #[cfg(unix)]

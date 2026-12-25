@@ -496,6 +496,17 @@ fn overlaps(workspaces: &BTreeMap<String, Binding>, root: &Path) -> bool {
         .any(|binding| root.starts_with(&binding.root) || binding.root.starts_with(root))
 }
 
+/// The outer repository would record the files, secrets included, as its own.
+fn refuse_nested(root: &Path) -> io::Result<()> {
+    match repo::workspace_above(root)? {
+        None => Ok(()),
+        Some(outer) => Err(io::Error::other(format!(
+            "destination is inside another Sorrel workspace, {}, which would record it as ordinary files",
+            repo::display_path(&outer)
+        ))),
+    }
+}
+
 /// Finds the linked directory a user means, which must not be the current one.
 fn select_linked(layout: &Layout, manifest: &Value, selector: &str) -> io::Result<Layout> {
     let workspaces = bindings(manifest)?;
@@ -606,13 +617,22 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     let mut archive = None;
     let mut started = None;
     if !missing {
+        let directory = fs::symlink_metadata(root)?;
         validate_link(&target)?;
-        started = Some(stamp_now(&root.join(repo::SORREL_DIR))?);
+        started = Some((stamp_now(&root.join(repo::SORREL_DIR))?, directory));
         check_recorded(&target, &store)?;
         if delete_ignored && root.join(".git").exists() {
             return Err(invalid(
                 "the directory contains a Git repository; remove `.git` yourself or leave out --delete-ignored",
             ));
+        }
+        if delete_ignored {
+            if let Some(mount) = mount_below(root)? {
+                return Err(io::Error::other(format!(
+                    "another filesystem or directory is mounted at {}; unmount it first or leave out --delete-ignored",
+                    repo::display_path(&mount)
+                )));
+            }
         }
         archive = Some(archive_metadata(
             &layout.common,
@@ -626,9 +646,9 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
     // there. An interruption leaves plain files.
     write_bindings(&layout.common, &mut manifest, &workspaces)?;
     let mut left = Vec::new();
-    if let Some(started) = started {
+    if let Some((started, directory)) = started {
         if delete_ignored {
-            remove_older(root, started)
+            remove_older(root, &directory, started)
         } else {
             remove_recorded_files(&target, &store)
         }
@@ -682,14 +702,25 @@ fn stamp_now(local: &Path) -> io::Result<Stamp> {
     )
 }
 
+/// Whether both describe the same file or directory, as far as can be told.
+#[cfg(unix)]
+fn same(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    (one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+#[cfg(not(unix))]
+fn same(one: &fs::Metadata, other: &fs::Metadata) -> bool {
+    one.created().ok() == other.created().ok()
+}
+
 /// Whether `now` describes the file that `then` did, unchanged.
 fn unchanged(then: &fs::Metadata, now: &fs::Metadata) -> io::Result<bool> {
+    if !same(then, now) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (then.dev(), then.ino()) != (now.dev(), now.ino()) {
-            return Ok(false);
-        }
         // Deleting another name of the file changes its stamp.
         if (then.is_dir() || then.nlink() == 1) && stamp(then)? != stamp(now)? {
             return Ok(false);
@@ -698,10 +729,58 @@ fn unchanged(then: &fs::Metadata, now: &fs::Metadata) -> io::Result<bool> {
     Ok(then.modified()? == now.modified()? && then.len() == now.len())
 }
 
+/// Something mounted at or below `root`, which is not part of the workspace.
+#[cfg(target_os = "linux")]
+fn mount_below(root: &Path) -> io::Result<Option<PathBuf>> {
+    // Also names directories of the same filesystem, unlike device numbers.
+    Ok(mounts(&fs::read("/proc/self/mountinfo")?).find(|mount| mount.starts_with(root)))
+}
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn mount_below(_: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
+/// The mount points in a `mountinfo` file, see proc(5).
+#[cfg(target_os = "linux")]
+fn mounts(info: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
+    use std::os::unix::ffi::OsStringExt;
+    info.split(|&byte| byte == b'\n').filter_map(|line| {
+        let mut escaped = line.split(|&byte| byte == b' ').nth(4)?;
+        let mut path = Vec::new();
+        while let [first, rest @ ..] = escaped {
+            // Spaces and the like are written as `\040`.
+            let code = (*first == b'\\')
+                .then(|| std::str::from_utf8(rest.get(..3)?).ok())
+                .flatten()
+                .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+            path.push(code.unwrap_or(*first));
+            escaped = &rest[if code.is_some() { 3 } else { 0 }..];
+        }
+        Some(std::ffi::OsString::from_vec(path).into())
+    })
+}
+
+/// Whether the directory is on the filesystem of `root`.
+#[cfg(unix)]
+fn on_same_filesystem(root: &fs::Metadata, directory: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    root.dev() == directory.dev()
+}
+#[cfg(not(unix))]
+fn on_same_filesystem(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
+}
+
 /// Deletes everything below `root` that is older than `started`. A directory
 /// that is newer was moved here, or something was added to it; it stays whole.
-fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
-    let mut directories = vec![(root.to_owned(), fs::symlink_metadata(root)?)];
+/// So does another filesystem. `expected` describes the directory checked before.
+fn remove_older(root: &Path, expected: &fs::Metadata, started: Stamp) -> io::Result<()> {
+    let found = fs::symlink_metadata(root)?;
+    if !same(expected, &found) {
+        return Err(invalid("another directory took its place meanwhile"));
+    }
+    let mut directories = vec![(root.to_owned(), found)];
     let mut files = Vec::new();
     let mut next = 0;
     // Look first: deleting one name of a file changes the stamp of the others.
@@ -719,7 +798,9 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
                 continue;
             }
             if metadata.is_dir() {
-                directories.push((entry.path(), metadata));
+                if on_same_filesystem(expected, &metadata) {
+                    directories.push((entry.path(), metadata));
+                }
             } else {
                 files.push((entry.path(), metadata));
             }
@@ -807,6 +888,7 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     if overlaps(&workspaces, &root) {
         return Err(invalid("destination overlaps a registered workspace"));
     }
+    refuse_nested(&root)?;
     let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
     let moved_by_hand = !exists(old) && exists(&root);
     if moved_by_hand {
@@ -921,6 +1003,7 @@ pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
             "destination exists or overlaps a registered workspace",
         ));
     }
+    refuse_nested(&root)?;
     let snapshot =
         repo::load_lane_head(lane)?.ok_or_else(|| invalid("lane has no recorded head"))?;
     let id = sorrel_core::parse_object_id_hex(&snapshot).map_err(io::Error::other)?;
@@ -984,6 +1067,16 @@ pub fn add(lane: &str, destination: &Path) -> io::Result<Value> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_points_are_read_with_their_escapes() {
+        let info =
+            b"36 35 98:0 /mnt1 /w/my\\040data rw - ext3 /dev/root rw\n\n37 35 98:0 / /x\\1 rw\n";
+        let found: Vec<_> = mounts(info).collect();
+        assert_eq!(found, [Path::new("/w/my data"), Path::new("/x\\1")]);
+        assert!(mount_below(Path::new("/")).unwrap().is_some());
+    }
+
     #[test]
     fn removal_keeps_what_appears_after_it_started() {
         let temp = tempfile::tempdir().unwrap();
@@ -1003,14 +1096,27 @@ mod tests {
         fs::rename(&moved, root.join("build/moved")).unwrap();
         #[cfg(not(unix))]
         fs::write(root.join("build/new"), "new").unwrap();
-        remove_older(&root, started).unwrap();
+        let directory = fs::symlink_metadata(&root).unwrap();
+        remove_older(&root, &directory, started).unwrap();
         #[cfg(unix)]
         assert!(root.join("build/moved/file").exists() && !root.join("same").exists());
         assert!(root.join("edited").exists());
 
         fs::remove_dir_all(root.join("build")).unwrap();
-        remove_older(&root, stamp_now(temp.path()).unwrap()).unwrap();
+        let started = stamp_now(temp.path()).unwrap();
+        remove_older(&root, &directory, started).unwrap();
         assert!(fs::read_dir(&root).unwrap().next().is_none());
+
+        // Another directory in its place keeps its files.
+        #[cfg(unix)]
+        {
+            let other = temp.path().join("other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("file"), "old").unwrap();
+            let started = stamp_now(temp.path()).unwrap();
+            remove_older(&other, &directory, started).unwrap_err();
+            assert!(other.join("file").exists());
+        }
 
         // Another repository in its place keeps its metadata.
         let target = Layout {

@@ -614,7 +614,8 @@ sorrel workspace move agent-b ../agent-b-review
 `remove` refuses while the directory has unrecorded changes or an unfinished
 merge. It deletes the recorded files and lists what it left in place, such as
 ignored build output and local secrets; `--delete-ignored` deletes that as well,
-except files that appear or change while it runs.
+except files that appear or change while it runs. It refuses while something is
+mounted in the directory.
 Recorded work stays on the lane, and the directory's operation log and
 checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
 already gone, `remove` only unregisters it. To hand a lane to a new directory,
@@ -622,7 +623,8 @@ remove the old one and `workspace add` the lane again.
 
 `move` keeps unrecorded work. If you already moved the directory yourself, for
 example to another disk, the same command registers its new place. It refuses a
-place where a secrets provider's absolute path would no longer protect the file
+place inside another Sorrel workspace, which would record the files as its own,
+and one where a secrets provider's absolute path would no longer protect the file
 it names. The default directory cannot be moved or removed.
 
 One common command lock serializes metadata operations. A typed common journal

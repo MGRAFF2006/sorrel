@@ -157,7 +157,7 @@ pub fn recover() -> io::Result<Option<Undone>> {
         return Err(explain(io::Error::other("unsupported record version")));
     }
     let head = repo::load_head()?;
-    let committed = match &state.end {
+    let ended = match &state.end {
         End::Operation(id) => repo::load_operations()
             .map_err(explain)?
             .iter()
@@ -165,7 +165,9 @@ pub fn recover() -> io::Result<Option<Undone>> {
         End::MergeStarted => repo::merge_in_progress(),
         End::MergeEnded => !repo::merge_in_progress(),
     };
-    if committed {
+    // Starting or aborting a merge leaves HEAD alone, so if it is another one,
+    // the merge may have begun or ended by an older Sorrel instead (see below).
+    if ended && (head == state.head || matches!(state.end, End::Operation(_))) {
         clear().map_err(explain)?;
         return Ok(None);
     }

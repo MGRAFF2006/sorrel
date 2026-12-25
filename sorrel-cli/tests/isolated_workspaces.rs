@@ -1437,6 +1437,26 @@ fn a_move_that_would_expose_a_secret_is_refused() {
         fs::remove_file(f.other.join("link")).unwrap();
         fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
     }
+    // Another repository does not know these providers.
+    let outer = tempfile::tempdir().unwrap();
+    ok(outer.path(), &["init"]);
+    let inside = fs::canonicalize(outer.path()).unwrap().join("inside");
+    let args = ["workspace", "move", &f.lane, inside.to_str().unwrap()];
+    fail(&f.main, &args, "inside another Sorrel workspace");
+    assert!(!inside.exists());
+    #[cfg(target_os = "linux")]
+    if fs::rename(&f.other, &inside).is_ok() {
+        fail(&f.main, &args, "inside another Sorrel workspace");
+        fs::rename(&inside, &f.other).unwrap();
+    }
+    let free = ok(&f.main, &["lane", "create", "--name", "free"]);
+    let args = [
+        "workspace",
+        "add",
+        free["object"]["id"].as_str().unwrap(),
+        args[3],
+    ];
+    fail(&f.main, &args, "inside another Sorrel workspace");
     // An interrupted command may be about to put another configuration back.
     let pending = f.other.join(".sorrel/RESTORE_STATE");
     fs::write(&pending, "{}").unwrap();

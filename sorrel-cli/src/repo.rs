@@ -1233,7 +1233,12 @@ pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
             ),
         )
     })?;
-    for dir in cwd.ancestors().skip(1) {
+    workspace_above(&cwd)
+}
+
+/// Returns the nearest workspace root above `path`, which must be resolved.
+pub(crate) fn workspace_above(path: &Path) -> io::Result<Option<PathBuf>> {
+    for dir in path.ancestors().skip(1) {
         if has_workspace_manifest(dir)? {
             return Ok(Some(dir.to_path_buf()));
         }
