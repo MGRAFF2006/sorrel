@@ -389,10 +389,12 @@ sorrel merge app-context --dry-run
 
 The new lane starts at the snapshot of the slice and differs from it only in what
 was changed, added or removed in the directory. It can be merged or submitted like
-any other, and the files of the workspace stay as they are until then. What the
-workspace ignores or protects is left out. A new file is refused if the snapshot has
-one with that name which the slice did not have. Recording again makes another lane
-with all changes since the directory was made.
+any other, and the files of the workspace stay as they are until then. New files
+that the workspace ignores, and secrets that it or the directory protects, are left
+out; a file of the slice that has become a secret is refused. So is a new file if
+the snapshot has one with that name which the slice did not have, and a directory
+whose `sorrel-slice.json` was edited. Recording again needs another `--name` and
+makes a lane with all changes since the directory was made.
 
 ## Tools for agents (MCP)
 

@@ -2192,13 +2192,23 @@ pub fn write_lane_head(lane_id: &str, snapshot: &str) -> io::Result<()> {
 
 /// Publish a lane pointer and an immutable operation in the same journal.
 pub fn write_lane_head_action(lane_id: &str, snapshot: &str, action: &str) -> io::Result<()> {
+    write_lane_head_and_change_action(lane_id, snapshot, None, action)
+}
+
+/// Like [`write_lane_head_action`], with the change that led to the snapshot.
+pub fn write_lane_head_and_change_action(
+    lane_id: &str,
+    snapshot: &str,
+    change: Option<&ChangesIndexEntry>,
+    action: &str,
+) -> io::Result<()> {
     crate::workspace::check_lane_writer(lane_id)?;
     let before = read_state(std::iter::once(lane_id.to_owned()))?;
     let mut after = before.clone();
     after
         .lane_heads
         .insert(lane_id.to_owned(), Some(snapshot.to_owned()));
-    publish_prepared(prepare_transition(before, after, None, action, None)?)
+    publish_prepared(prepare_transition(before, after, change, action, None)?)
 }
 
 /// Ensures `.sorrel/heads/` exists, creating it from `HEAD` when missing.

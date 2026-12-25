@@ -227,15 +227,73 @@ fn a_slice_does_not_replace_what_it_did_not_have() {
     fail(root, &RECORD, "app/src/other.ts");
     fs::remove_file(context.join("app/src/other.ts")).unwrap();
 
-    // A damaged report.
+    // It would say that this file was removed.
     let path = context.join("sorrel-slice.json");
-    let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    report["files"] = json!(["src/index.ts", "../../x"]);
+    let original = fs::read(&path).unwrap();
+    let mut report: Value = serde_json::from_slice(&original).unwrap();
+    let files = report["files"].as_array_mut().unwrap();
+    files.push(json!("src/other.ts"));
     fs::write(&path, report.to_string()).unwrap();
-    fail(root, &RECORD, "not a path inside");
-    report["files"] = json!(["src/index.ts", "src/gone.ts"]);
+    fail(root, &RECORD, "was changed");
+    // Another layout says the same.
+    let report: Value = serde_json::from_slice(&original).unwrap();
     fs::write(&path, report.to_string()).unwrap();
-    fail(root, &RECORD, "gone.ts");
+    fail(root, &RECORD, "no changes");
     let lanes = ok(root, &["lane", "list"]);
     assert_eq!(lanes["objects"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn secrets_that_a_slice_names_itself_are_not_recorded() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::create_dir(context.join("private")).unwrap();
+    fs::write(context.join("private/one"), "ONE=first-secret\n").unwrap();
+    fs::write(context.join("private/two"), "TWO=second-secret\n").unwrap();
+    let two = context.canonicalize().unwrap().join("private/two");
+    fs::write(
+        context.join("sorrel.secrets.yml"),
+        format!(
+            "secretRefs:\n  - id: one\n    provider: dotenv:private/one\n  - id: two\n    provider: dotenv:{}\n",
+            two.display()
+        ),
+    )
+    .unwrap();
+    let recorded = ok(root, &RECORD);
+    assert_eq!(
+        recorded["change"]["diff"]["added"],
+        json!(["sorrel.secrets.yml"])
+    );
+    let mut open = vec![root.join(".sorrel")];
+    while let Some(path) = open.pop() {
+        if path.is_dir() {
+            open.extend(
+                fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("-secret"), "{}", path.display());
+        }
+    }
+}
+
+#[test]
+fn a_file_of_a_slice_can_become_a_directory() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    let dep = context.join("app/src/dep.ts");
+    fs::remove_file(&dep).unwrap();
+    fs::create_dir(&dep).unwrap();
+    fs::write(dep.join("index.ts"), "export {};\n").unwrap();
+    let mut record = RECORD.to_vec();
+    record.extend(["--name", "lane_main"]);
+    fail(root, &record, "a lane named lane_main already");
+    ok(root, &RECORD);
+    ok(root, &["merge", "context"]);
+    assert!(root.join("app/src/dep.ts/index.ts").is_file());
 }

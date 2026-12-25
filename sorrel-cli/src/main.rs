@@ -2217,7 +2217,7 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
 
     // Also on `lane_main`, for the lane at the bottom of a stack.
     let parent = args.stacked.then_some(head.lane.as_str());
-    let entry = stack::create_lane(&store, &args.name, base_id, base_id, parent)?;
+    let entry = stack::create_lane(&store, &args.name, base_id, base_id, parent, None)?;
     let lane_id = entry["id"].as_str().unwrap_or_default();
 
     Ok(CommandOutput {

@@ -20,6 +20,9 @@ use std::{
 
 const REPORT_VERSION: &str = "sorrel.slices.materialized.v0";
 const MANIFEST_VERSION: &str = "sorrel.slices.manifest.v0";
+/// Reports of the slices this repository made, by digest. What comes back is only
+/// understood with the report that was given out.
+const REPORTS_DIR: &str = "materialized-slices";
 /// Says in the new directory what it is.
 const REPORT_FILE: &str = "sorrel-slice.json";
 /// How many omissions are listed for people.
@@ -143,6 +146,8 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         "excludedFiles": manifest.excluded_files,
         "unresolvedImports": manifest.unresolved_imports,
     });
+    fs::create_dir_all(repo::registry_dir(REPORTS_DIR))?;
+    repo::write_registry_entry(REPORTS_DIR, &report_digest(&report)?, &report)?;
     // Nobody else writes to a directory with this name, so that all of it can be
     // removed again. The destination appears when it is complete.
     let mut name = std::ffi::OsString::from(".");
@@ -244,8 +249,11 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     };
     let directory = fs::canonicalize(&args.directory)?;
     let shown = repo::display_path(&args.directory);
-    let report: Report = fs::read(directory.join(REPORT_FILE))
-        .and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::from))
+    let (found, report): (Value, Report) = fs::read(directory.join(REPORT_FILE))
+        .and_then(|bytes| {
+            let found: Value = serde_json::from_slice(&bytes)?;
+            Ok((found.clone(), serde_json::from_value(found)?))
+        })
         .map_err(|error| {
             invalid(format!(
                 "{shown} is no directory made by `sorrel slice materialize`: {REPORT_FILE}: {error}"
@@ -257,6 +265,14 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
             report.schema_version
         )));
     }
+    // With another list of files, what the slice never had would count as removed.
+    let given_out =
+        repo::registry_dir(REPORTS_DIR).join(format!("{}.json", report_digest(&found)?));
+    if !given_out.is_file() {
+        return Err(invalid(format!(
+            "{REPORT_FILE} in {shown} was changed, or another repository made the directory; put back the original file"
+        )));
+    }
     let name = match &args.name {
         Some(name) => name.clone(),
         None => directory
@@ -264,10 +280,12 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default(),
     };
-    if repo::list_registry_entries(repo::LANES_DIR)?
-        .iter()
-        .any(|lane| lane["name"] == name.as_str())
-    {
+    for lane in repo::list_registry_entries(repo::LANES_DIR)? {
+        let id = lane["id"].as_str().unwrap_or_default();
+        // An interrupted command can leave a lane without a head.
+        if (lane["name"] != name.as_str() && id != name) || repo::load_lane_head(id)?.is_none() {
+            continue;
+        }
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("there is a lane named {name} already; choose another with --name"),
@@ -312,11 +330,12 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
         )));
     }
     let change_id = change.id.to_hex();
-    repo::append_changes_index(&repo::ChangesIndexEntry {
+    let entry = repo::ChangesIndexEntry {
         snapshot: result.to_hex(),
         change: change_id.clone(),
-    })?;
-    let lane = stack::create_lane(&store, &name, base, result, None)?;
+    };
+    let lane = stack::create_lane(&store, &name, base, result, None, Some(&entry))?;
+    let lane_id = lane["id"].as_str().unwrap_or_default().to_owned();
     let (diff, total) = repo::diff_json(&change.diff);
     Ok(CommandOutput {
         json: json!({
@@ -335,9 +354,14 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
             },
         }),
         human: format!(
-            "Recorded {total} path(s) on the new lane {name}; `sorrel merge {name} --dry-run` shows what they change here"
+            "Recorded {total} path(s) on the new lane {name}; `sorrel merge {lane_id} --dry-run` shows what they change here"
         ),
     })
+}
+
+/// The same for any layout of the JSON.
+fn report_digest(report: &Value) -> io::Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(report)?)))
 }
 
 /// The files in a directory, relative to it.

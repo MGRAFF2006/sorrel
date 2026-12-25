@@ -19,13 +19,15 @@ struct Lane {
     head: ObjectId,
 }
 
-/// Creates a lane and returns its record. It is not switched to.
+/// Creates a lane and returns its record. It is not switched to. `change` is the
+/// one that led to `head`, if that is new.
 pub fn create_lane(
     store: &FileObjectStore,
     name: &str,
     base: ObjectId,
     head: ObjectId,
     parent: Option<&str>,
+    change: Option<&repo::ChangesIndexEntry>,
 ) -> io::Result<Value> {
     let mut options = LaneOptions::new(name, base, head, Principal::system(), Visibility::Private);
     options.created_at = repo::now_rfc3339();
@@ -51,7 +53,7 @@ pub fn create_lane(
     }
     repo::write_registry_entry(repo::LANES_DIR, &id, &entry)?;
     repo::ensure_heads_migrated()?;
-    repo::write_lane_head_action(&id, &head.to_hex(), "lane create")?;
+    repo::write_lane_head_and_change_action(&id, &head.to_hex(), change, "lane create")?;
     Ok(entry)
 }
 

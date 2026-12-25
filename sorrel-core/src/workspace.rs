@@ -399,6 +399,15 @@ pub fn record_copied_files(
         return Err(SnapshotError::InvalidPath { path: path.clone() });
     }
     let mut selection = copied_paths_selection(store, root, base, files, secret_registry)?;
+    // The copy may name secrets of its own, relative to itself or by their full
+    // path.
+    let canonical = fs::canonicalize(directory).map_err(|error| config_io(directory, error))?;
+    selection.protected.extend(secret_provider_paths(
+        directory,
+        &canonical,
+        secret_registry,
+    )?);
+    selection.validate_tracked_paths()?;
     let excluded = [".sorrel", ".git"]
         .iter()
         .chain(excluded)
@@ -1064,7 +1073,15 @@ fn read_optional(path: &Path) -> SnapshotResult<Option<Vec<u8>>> {
     }
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        // Nor is there anything in what is a file.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(config_io(path, error)),
     }
 }
