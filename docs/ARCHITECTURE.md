@@ -128,9 +128,9 @@ must be backed up before upgrading.
 `workspace enable` previews compatibility; `workspace enable --apply` performs
 full metadata/reference preflight and a durable, digested backup of original
 mutable metadata before atomically opting into `sorrel.workspace.shared.v1`.
-Standalone repositories retain v0 without startup conversion. Older CLIs reject
-the shared version and `sorrel.workspace.link.v1` descriptors before recovery or
-mutation. Protocol schemas and immutable object formats remain v0.
+Standalone repositories retain v0 without startup conversion. CLIs from `v0.1.0-alpha.3`
+on reject workspace versions they do not know before recovery or mutation;
+`v0.1.0-alpha.2` does not check and must not be used on such a repository. Protocol schemas and immutable object formats remain v0.
 
 `workspace add <inactive-lane-id> <new-path>` materializes independent native files
 before registering the fixed-lane binding in the common manifest. Roots must not

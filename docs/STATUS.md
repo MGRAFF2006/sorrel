@@ -58,8 +58,8 @@ a file; unrelated edits stay dirty. See [selective recording](../sorrel-cli/READ
 **Isolated lane directories.** `workspace enable --apply` opts a repository in
 after a preflight and a durable metadata backup; `workspace add` then gives a
 fixed lane its own directory. Directories share objects, lane heads and policy
-and keep their own HEAD, merges, operations and checkpoints. Older CLIs refuse
-enabled repositories. `workspace remove` frees a lane once its work is recorded
+and keep their own HEAD, merges, operations and checkpoints. Update every
+client first: `v0.1.0-alpha.2` does not notice the new format. `workspace remove` frees a lane once its work is recorded
 and `workspace move` relocates a directory. Linked Git commands, changing the
 lane of an existing directory and SDK linkage are unsupported. This separates
 files for cooperative clients; it is not a security sandbox. See

@@ -307,7 +307,7 @@ pub fn enable(apply: bool) -> io::Result<Value> {
             "HEAD and lane head disagree; explicit repair is required before enabling",
         ));
     }
-    let preview = json!({"olderClients": "refused by workspace schema version", "pinnedLane": head.lane,
+    let preview = json!({"olderClients": "v0.1.0-alpha.2 and older do not check the workspace version; update every client first", "pinnedLane": head.lane,
         "shared": ["objects", "lane heads", "changes index", "grants", "secret references", "remotes"],
         "local": ["HEAD", "MERGE_STATE", "stat cache", "operations", "checkpoints"],
         "git": "default directory only", "backup": "original mutable metadata, excluding objects, tmp and write.lock",

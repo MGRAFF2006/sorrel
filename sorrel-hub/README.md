@@ -377,7 +377,7 @@ five-second timeout and one-MiB request/response limit; at most 16 run concurren
 An unavailable, invalid, overloaded, or timed-out adapter fails closed with
 `503 policy_evaluation_failed`. Denials carry a native Core `PolicyDecision`.
 
-The CLI sends matching `grantRefs` on `POST /objects` and `POST /refs/*`.
+The CLI sends no grant references: the Hub decides from its configured grants.
 Because the bootstrap grants match every repository id, never enable them for
 an internet-facing or multi-user Hub. They are a development convenience, not
 production authentication or authorization provisioning.
@@ -400,20 +400,25 @@ To build the API image from the current checkout instead:
 
 ```sh
 docker build -t sorrel-hub --file Dockerfile ..
-docker run --rm -p 3000:3000 \
+docker run --rm -p 127.0.0.1:3000:3000 \
   -e HOST=0.0.0.0 \
+  -e SORREL_HUB_LOCAL_DEMO=1 \
+  -e SORREL_HUB_BOOTSTRAP_GRANTS=1 \
+  -e SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
   -v hub-data:/app/data \
   sorrel-hub
 ```
+
+This is a demo for this machine only: anyone who reaches the port can act as
+anyone. Without the last three variables, the Hub refuses to start on `0.0.0.0`
+with development sign-in.
 
 The release image runs as an unprivileged user, persists only `/app/data`, and
 has a built-in `/healthz` container health check.
 
 Binding `0.0.0.0` is required for a published Docker port, but it does not
-enable bootstrap grants or add authentication. Local Docker E2E that pushes
-must additionally pass `-e SORREL_HUB_LOCAL_DEMO=1` and
-`-e SORREL_HUB_BOOTSTRAP_GRANTS=1`. Likewise, root-repo
-E2E must opt in explicitly:
+enable bootstrap grants or add authentication. Root-repo
+E2E must opt in explicitly too:
 
 ```sh
 SORREL_HUB_LOCAL_DEMO=1 SORREL_HUB_BOOTSTRAP_GRANTS=1 npm test

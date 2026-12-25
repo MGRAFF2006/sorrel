@@ -54,13 +54,10 @@ The release contains unsigned desktop installers for Windows, macOS, and Linux
 on x64 and ARM64. None of them was run before the release.
 
 The current desktop app is a native companion for a Hub running on
-`http://127.0.0.1:3000`; it does not replace the local `sorrel` CLI. Start the
-Hub before launching the app:
-
-```sh
-cd /path/to/sorrel/sorrel-hub
-SORREL_HUB_LOCAL_DEMO=1 SORREL_HUB_BOOTSTRAP_GRANTS=1 npm start
-```
+`http://127.0.0.1:3000`; it does not replace the local `sorrel` CLI. Start a Hub
+[with Docker](#host-a-release-server) or
+[from source](#build-from-source-or-run-the-development-hub) before launching the
+app.
 
 Installer signing/notarization is not yet configured for this developer
 preview, so operating systems may show their standard unverified-publisher
@@ -528,7 +525,7 @@ is still open; `sorrel proposal show <id>` adds review comments, required checks
 what blocks integration and whether the lane has changed since.
 
 Work that needs a lane still in review can build on it: `sorrel lane create
---stacked` and `sorrel stack submit` review each lane against the one below. See
+--stacked --name <name>` and `sorrel stack submit` review each lane against the one below. See
 [the CLI guide](../sorrel-cli/README.md#work-that-builds-on-other-work).
 
 After review, run `sorrel merge agent/tests && sorrel push origin` on `lane_main`

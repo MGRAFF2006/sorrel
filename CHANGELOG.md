@@ -33,11 +33,24 @@ Hub that integrates a reviewed proposal only after an approval and trusted tests
 - Back up `.sorrel/` and Hub data. Formats are still `v0`, without a general
   migration path.
 - `sorrel lane create` needs `--name`.
-- Turning on separate lane directories (`sorrel workspace enable --apply`) is
-  permanent for a repository, and older CLIs then refuse it.
-- A local demo Hub also needs `SORREL_HUB_LOCAL_DEMO=1`, and the Hub web server
-  listens on loopback unless `HOST` is set.
-- Hub bearer tokens must carry an expiry and the Hub's audience.
+- Update every client of a repository before turning on separate lane
+  directories (`sorrel workspace enable --apply`). `v0.1.0-alpha.2` does not
+  check the new format and can damage such a repository.
+- Update the Hub before the CLI, together with the release Compose file. The new
+  CLI cannot push to an `v0.1.0-alpha.2` Hub.
+- A local demo Hub also needs `SORREL_HUB_LOCAL_DEMO=1`, which the old Compose
+  file does not pass on. The Hub web server listens on loopback unless `HOST` is
+  set.
+- Hub grants need an explicit `effect` and `resource`, and reading projects,
+  proposals and comments now needs
+  [grants too](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-hub/README.md#private-route-capabilities).
+- Secret grants recorded by `v0.1.0-alpha.2` no longer count; create them again
+  with a [signed approval](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-cli/README.md).
+- OIDC bearer tokens must carry an expiry and the configured audience, and WorkOS
+  tokens an expiry and this application's client id.
+- With a Convex mirror, deploy its functions again. Until then the old public
+  functions stay reachable, and the Hub needs a server key to keep mirroring; see
+  [the instructions](https://github.com/MGRAFF2006/sorrel/blob/v0.1.0-alpha.3/sorrel-hub/convex/README.md).
 
 ### Known limitations
 
