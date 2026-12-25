@@ -19,9 +19,6 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
-# Build everything once in this pull request; reverted before it is merged
-pr-run-mode = "upload"
-allow-dirty = ["ci"]
 
 # dist 0.32.0 still asks for macos-14, which GitHub no longer offers
 [dist.github-custom-runners]
