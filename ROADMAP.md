@@ -27,9 +27,7 @@ path. The old alpha artifacts do not contain new source changes.
 
 1. Assess linked Git/SDK support, changing the lane of an existing isolated
    directory and finer locks from real use.
-2. Extend literal path recording to selective hunks. Leave unrelated unfinished
-   work untouched.
-3. Connect advisory claims to authenticated remote coordination and explicit
+2. Connect advisory claims to authenticated remote coordination and explicit
    cleanup/retention. Keep expiry separate from authorization and execution
    isolation; local leases must not look like a sandbox or permission boundary.
 

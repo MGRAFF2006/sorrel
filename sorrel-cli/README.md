@@ -107,9 +107,23 @@ sorrel change create -m "Record remaining work"
 Each selector names an exact file or a directory subtree at path-component
 boundaries (`src` does not select `src-old`). Paths are relative to the workspace
 root; `./` and trailing separators are normalized. Quote filenames containing
-shell metacharacters: selectors are literal, with no glob matching or hunk
-staging. `--path .` selects the visible workspace. Omitting `--path` retains
+shell metacharacters: selectors are literal, with no glob matching. `--path .` selects the visible workspace. Omitting `--path` retains
 full-workspace recording.
+
+To record only some changes within a file, name them with repeatable `--hunk`
+selectors. `diff` shows the id of each hunk after its line numbers, and as `id`
+in JSON:
+
+```sh
+sorrel diff                 # @@ -18,7 +18,7 @@ 3f9a1c0b77de
+sorrel change create -m "Fix the parser" --hunk 3f9a1c0b77de --path tests/parser
+```
+
+An id names exactly that change at that place. If the file was edited since, or
+an earlier hunk was recorded, look at `diff` again; an id that is no longer in it
+stops the command and nothing is recorded. Selecting all hunks of a file is the
+same as selecting its path. Selecting some leaves a mode change for later. Binary
+files have no hunks, so select their path.
 
 Selected additions, modifications, deletions, and executable-mode changes are
 overlaid on HEAD. Every unselected recorded entry is preserved; working files

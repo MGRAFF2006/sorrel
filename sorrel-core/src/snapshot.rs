@@ -647,6 +647,55 @@ pub fn read_snapshot_files(
     Ok(files)
 }
 
+/// Writes a snapshot that differs from `source` only in the contents of these
+/// files, which `source` must have. They keep their modes.
+pub fn replace_snapshot_files(
+    store: &impl ObjectStore,
+    source: &ObjectId,
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    fn rewrite(
+        store: &impl ObjectStore,
+        tree: &ObjectId,
+        files: &BTreeMap<PathBuf, Vec<u8>>,
+        replaced: &mut usize,
+    ) -> SnapshotResult<Tree> {
+        let mut entries = read_tree(store, tree)?.entries;
+        for entry in &mut entries {
+            match entry.entry_type {
+                EntryType::Directory if files.keys().any(|path| path.starts_with(&entry.path)) => {
+                    entry.object.id = rewrite(store, &entry.object.id, files, replaced)?.id;
+                }
+                EntryType::File => {
+                    if let Some(content) = files.get(&entry.path) {
+                        let blob = write_blob(store, content)?;
+                        entry.object.id = blob.id;
+                        entry.size = entry.size.map(|_| content.len() as u64);
+                        entry.content_hash = entry.content_hash.map(|_| blob.content_hash);
+                        *replaced += 1;
+                    }
+                }
+                EntryType::Directory => {}
+            }
+        }
+        write_tree(store, entries)
+    }
+    let mut replaced = 0;
+    let tree = rewrite(
+        store,
+        &read_snapshot(store, source)?.root_tree.id,
+        files,
+        &mut replaced,
+    )?;
+    if replaced != files.len() {
+        return Err(SnapshotError::InvalidPath {
+            path: files.keys().next().cloned().unwrap_or_default(),
+        });
+    }
+    write_snapshot(store, tree.id, options)
+}
+
 /// Restores a snapshot into a target directory.
 ///
 /// Existing files are overwritten when their paths are present in the snapshot.

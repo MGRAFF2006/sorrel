@@ -225,7 +225,7 @@ save unfinished edits, ignored files, or remote state. Details:
 | Secret references (SecretSpec), local workflows, redacted run logs | ✓ | ✓ |
 | Hub server images and release Compose file | ✓ | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
-| Record selected paths (`change create --path`) | — | ✓ |
+| Record selected paths and hunks (`change create --path`, `--hunk`) | — | ✓ |
 | Select lanes by unique name in `lane switch` and `merge` | — | ✓ |
 | Opt-in separate working directory per lane | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |

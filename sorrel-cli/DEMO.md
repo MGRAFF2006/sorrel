@@ -77,7 +77,7 @@ sorrel change create -m "nothing"
 printf 'line1\nLINE2\nline3\n' > a.txt
 sorrel diff
 # diff --sorrel a.txt (modified)
-# @@ -1,2 +1,3 @@
+# @@ -1,2 +1,3 @@ (hunk id)
 #  line1
 # -line2
 # +LINE2

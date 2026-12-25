@@ -52,6 +52,16 @@ impl HunkLine {
     }
 }
 
+impl LineEnding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::CrLf => "\r\n",
+            Self::None => "",
+        }
+    }
+}
+
 /// A contiguous group of changes with surrounding context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
@@ -65,6 +75,46 @@ pub struct Hunk {
     pub new_len: usize,
     /// Lines in this hunk.
     pub lines: Vec<HunkLine>,
+}
+
+impl Hunk {
+    /// Names this change of `path`. The name changes when the hunk does.
+    #[must_use]
+    pub fn id(&self, path: &str) -> String {
+        let mut text = format!("{path}\0{}\0", self.old_start);
+        for line in &self.lines {
+            text.push(match line.kind {
+                LineKind::Context => ' ',
+                LineKind::Added => '+',
+                LineKind::Removed => '-',
+            });
+            text.push_str(&line.text);
+            text.push_str(line.line_ending.as_str());
+            text.push('\0');
+        }
+        sorrel_core::ObjectId::for_bytes(text.as_bytes()).to_hex()[..12].to_owned()
+    }
+}
+
+/// Applies some of the [`hunks`] between `old_text` and another text, in order.
+#[must_use]
+pub fn apply(old_text: &str, selected: &[&Hunk]) -> String {
+    let old = split_lines(old_text);
+    let mut out = String::new();
+    let mut next = 0;
+    for hunk in selected {
+        let start = hunk.old_start - 1;
+        out.extend(old[next..start].iter().map(String::as_str));
+        for line in &hunk.lines {
+            if line.kind != LineKind::Removed {
+                out.push_str(&line.text);
+                out.push_str(line.line_ending.as_str());
+            }
+        }
+        next = start + hunk.old_len;
+    }
+    out.extend(old[next..].iter().map(String::as_str));
+    out
 }
 
 /// One element of the line-by-line edit script.
@@ -227,14 +277,19 @@ pub fn hunks(old_text: &str, new_text: &str, context: usize) -> Vec<Hunk> {
     hunks
 }
 
-/// Renders hunks as a unified-diff body (without file headers).
+/// Renders the hunks of `path` as a unified-diff body (without file headers).
+/// The hunk id follows the line numbers.
 #[must_use]
-pub fn render_unified(hunks: &[Hunk]) -> String {
+pub fn render_unified(path: &str, hunks: &[Hunk]) -> String {
     let mut out = String::new();
     for hunk in hunks {
         out.push_str(&format!(
-            "@@ -{},{} +{},{} @@\n",
-            hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
+            "@@ -{},{} +{},{} @@ {}\n",
+            hunk.old_start,
+            hunk.old_len,
+            hunk.new_start,
+            hunk.new_len,
+            hunk.id(path)
         ));
         for line in &hunk.lines {
             let prefix = match line.kind {
@@ -321,6 +376,35 @@ mod tests {
     }
 
     #[test]
+    fn applying_hunks_reproduces_either_side_and_every_mix() {
+        let old: String = (0..40).map(|n| format!("line {n}\n")).collect();
+        let new = old
+            .replace("line 0\n", "")
+            .replace("line 12\n", "line twelve\r\nand more\n")
+            .replace("line 25\n", "line 25\ninserted\n")
+            .replace("line 39\n", "line 39");
+        let all = hunks(&old, &new, 3);
+        assert_eq!(all.len(), 4);
+        assert_eq!(apply(&old, &[]), old);
+        assert_eq!(apply(&old, &all.iter().collect::<Vec<_>>()), new);
+        let some = apply(&old, &[&all[1], &all[3]]);
+        assert!(some.starts_with("line 0\n"));
+        assert!(some.contains("line twelve\r\nand more\n"));
+        assert!(!some.contains("inserted"));
+        assert!(some.ends_with("line 39"));
+        // What is left is exactly the other two.
+        assert_eq!(hunks(&some, &new, 3).len(), 2);
+        assert_eq!(
+            apply("", &hunks("", "a\nb", 3).iter().collect::<Vec<_>>()),
+            "a\nb"
+        );
+
+        let ids: std::collections::BTreeSet<_> = all.iter().map(|hunk| hunk.id("a")).collect();
+        assert_eq!(ids.len(), 4);
+        assert_ne!(all[0].id("a"), all[0].id("b"));
+    }
+
+    #[test]
     fn linear_reconstruction_matches_original_ties_and_line_endings() {
         for (alphabet, max_len) in [
             (&["a\n", "b\n"][..], 6),
@@ -339,14 +423,23 @@ mod tests {
         }
     }
 
+    /// Without the hunk ids, which have a test of their own.
+    fn rendered(hunks: &[Hunk]) -> String {
+        let mut text = render_unified("a", hunks);
+        for hunk in hunks {
+            text = text.replacen(&format!(" {}\n", hunk.id("a")), "\n", 1);
+        }
+        text
+    }
+
     #[test]
     fn repeated_line_ties_preserve_hunk_positions_and_order() {
         assert_eq!(
-            render_unified(&hunks("a\nb\n", "b\na\n", 0)),
+            rendered(&hunks("a\nb\n", "b\na\n", 0)),
             "@@ -1,1 +1,0 @@\n-a\n@@ -3,0 +2,1 @@\n+a\n"
         );
         assert_eq!(
-            render_unified(&hunks("a\na\n", "a\n", 3)),
+            rendered(&hunks("a\na\n", "a\n", 3)),
             "@@ -1,2 +1,1 @@\n a\n-a\n"
         );
     }
@@ -375,7 +468,7 @@ mod tests {
         assert_eq!(result[0].lines[0].line_ending, LineEnding::CrLf);
         assert_eq!(result[0].lines[1].line_ending, LineEnding::None);
         assert_eq!(
-            render_unified(&result),
+            rendered(&result),
             "@@ -1,1 +1,1 @@\n-a\n\\ CRLF line ending\n+a\n\\ No newline at end of file\n"
         );
     }
@@ -428,7 +521,8 @@ mod tests {
     #[test]
     fn render_includes_hunk_header_and_signs() {
         let result = hunks("a\nb\n", "a\nc\n", 3);
-        let rendered = render_unified(&result);
+        let rendered = render_unified("a", &result);
+        assert!(rendered.contains(&result[0].id("a")));
         assert!(rendered.contains("@@ -"));
         assert!(rendered.contains("-b"));
         assert!(rendered.contains("+c"));

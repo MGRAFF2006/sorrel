@@ -26,7 +26,7 @@ build of `main`.
 | Secret references, local workflows, redacted run logs | ✓ | ✓ |
 | Hub server images and release Compose file | ✓ (first release with them) | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
-| Selected-path recording (`change create --path`) | — | ✓ |
+| Recording selected paths and hunks (`change create --path`, `--hunk`) | — | ✓ |
 | Lane selection by unique name (`lane switch`, `merge`); `lane create` requires `--name` | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
@@ -48,8 +48,8 @@ untracked files, or secrets. See
 [the CLI recovery guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#local-operations-checkpoints-and-undo).
 
 **Selective recording.** Repeatable `change create --path` selectors record
-exact files and directory subtrees; unrelated edits stay dirty. Hunk staging is
-future work. See [selective recording](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#workspace-file-selection).
+exact files and directory subtrees, and `--hunk` selectors single changes within
+a file; unrelated edits stay dirty. See [selective recording](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#workspace-file-selection).
 
 **Isolated lane directories.** `workspace enable --apply` opts a repository in
 after a preflight and a durable metadata backup; `workspace add` then gives a

@@ -16,12 +16,13 @@ use sorrel_core::{
     git_current_branch, git_export_recorded, git_import, git_recover_export, is_descendant,
     materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
     parse_object_id_hex, preview_workspace_snapshot, read_conflict, read_merge_result,
-    read_snapshot, read_snapshot_files, read_stack, read_tree, snapshot_diff,
-    validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge, write_snapshot,
-    write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult, FileObjectStore,
-    GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions, MergeOptions,
-    ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal, SnapshotError,
-    SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason, Visibility,
+    read_snapshot, read_snapshot_files, read_stack, read_tree, replace_snapshot_files,
+    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
+    write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
+    FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal,
+    SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason,
+    Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -330,6 +331,10 @@ struct ChangeCreateArgs {
     /// Record only this literal workspace-relative file or directory (repeatable).
     #[arg(long = "path")]
     paths: Vec<PathBuf>,
+
+    /// Record only this change, named by the id `sorrel diff` shows (repeatable).
+    #[arg(long = "hunk")]
+    hunks: Vec<String>,
 
     /// Optional longer description.
     #[arg(long)]
@@ -1283,11 +1288,12 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
 
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
 
-    if args.paths.is_empty() {
+    let everything = args.paths.is_empty() && args.hunks.is_empty();
+    if everything {
         refuse_during_pending_merge("recording a change")?;
     }
     let mut stat_cache = repo::load_stat_cache();
-    let new_snapshot = if args.paths.is_empty() {
+    let new_snapshot = if everything {
         materialize_worktree(
             &store,
             &repo_id,
@@ -1301,22 +1307,38 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                 "cannot selectively record during a pending merge; use `sorrel merge --continue`",
             ));
         }
-        let mut options = SnapshotOptions::new(repo_id);
+        let mut options = SnapshotOptions::new(repo_id.clone());
         options.created_at = repo::now_rfc3339();
         options.message = Some(args.message.clone());
         options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base_id)];
-        to_io(
-            sorrel_core::materialize_workspace_snapshot_paths_with_registry(
-                &store,
-                Path::new("."),
-                &base_id,
-                &args.paths,
-                Some(&mut stat_cache),
-                options,
-                Some(&repo::registry_dir(repo::SECRETS_DIR)),
-            ),
-        )?
-        .id
+        let mut paths = args.paths.clone();
+        let mut partial = BTreeMap::new();
+        if !args.hunks.is_empty() {
+            let (whole, some) = select_hunks(&store, &repo_id, &base_id, &args.hunks)?;
+            paths.extend(whole);
+            partial = some;
+        }
+        // A path selected as a whole includes its hunks.
+        partial.retain(|file, _| !paths.iter().any(|path| file.starts_with(path)));
+        let mut snapshot = base_id;
+        if !paths.is_empty() {
+            snapshot = to_io(
+                sorrel_core::materialize_workspace_snapshot_paths_with_registry(
+                    &store,
+                    Path::new("."),
+                    &base_id,
+                    &paths,
+                    Some(&mut stat_cache),
+                    options.clone(),
+                    Some(&repo::registry_dir(repo::SECRETS_DIR)),
+                ),
+            )?
+            .id;
+        }
+        if !partial.is_empty() {
+            snapshot = to_io(replace_snapshot_files(&store, &snapshot, &partial, options))?.id;
+        }
+        snapshot
     };
     let diff = to_io(snapshot_diff(&store, &base_id, &new_snapshot))?;
 
@@ -1432,8 +1454,62 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
     Ok(CommandOutput { json, human })
 }
 
+/// Unchanged lines shown around a change. Hunk ids depend on it.
+const DIFF_CONTEXT: usize = 3;
+
+/// Finds the hunks with these ids in the current diff. Returns paths to record
+/// as a whole, because all their hunks are selected, and the content to record
+/// for the others.
+fn select_hunks(
+    store: &FileObjectStore,
+    repo_id: &str,
+    base_id: &ObjectId,
+    ids: &[String],
+) -> io::Result<(Vec<PathBuf>, restore::Contents)> {
+    let (current, _) = preview_worktree(store, repo_id, None, &[], None)?;
+    let base_files = to_io(read_snapshot_files(store, base_id))?;
+    let current_files = to_io(read_snapshot_files(store, &current))?;
+    let mut missing: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut whole = Vec::new();
+    let mut partial = BTreeMap::new();
+    for change in to_io(snapshot_diff(store, base_id, &current))?.changes {
+        let text = |files: &BTreeMap<PathBuf, Vec<u8>>| {
+            String::from_utf8(files.get(&change.path).cloned().unwrap_or_default()).ok()
+        };
+        let (Some(old), Some(new)) = (text(&base_files), text(&current_files)) else {
+            continue;
+        };
+        let name = change.path.to_string_lossy();
+        let hunks = linediff::hunks(&old, &new, DIFF_CONTEXT);
+        let selected: Vec<_> = hunks
+            .iter()
+            .filter(|hunk| {
+                let id = hunk.id(&name);
+                let wanted = ids.contains(&id);
+                missing.remove(id.as_str());
+                wanted
+            })
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        if selected.len() == hunks.len() {
+            whole.push(change.path);
+        } else {
+            let content = linediff::apply(&old, &selected).into_bytes();
+            partial.insert(change.path, content);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(io::Error::other(format!(
+            "not in the current diff: {}; the files may have changed, run `sorrel diff` again",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok((whole, partial))
+}
+
 fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
-    let context = 3usize;
     let RepoContext {
         repo_id,
         head,
@@ -1475,12 +1551,13 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
             std::str::from_utf8(new_bytes),
         ) {
             (Ok(old_text), Ok(new_text)) => {
-                let hunks = linediff::hunks(old_text, new_text, context);
-                let rendered = linediff::render_unified(&hunks);
+                let hunks = linediff::hunks(old_text, new_text, DIFF_CONTEXT);
+                let rendered = linediff::render_unified(&path_str, &hunks);
                 let hunks_json: Vec<Value> = hunks
                     .iter()
                     .map(|hunk| {
                         json!({
+                            "id": hunk.id(&path_str),
                             "oldStart": hunk.old_start,
                             "oldLen": hunk.old_len,
                             "newStart": hunk.new_start,

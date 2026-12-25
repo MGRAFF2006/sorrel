@@ -167,6 +167,10 @@ directory), and skips ignored untracked files before reading or storing their
 contents. Existing ordinary tracked files remain tracked when a new ignore rule
 matches them; removing a tracked file from disk still records a deletion.
 
+Repeatable `change create --hunk <id>` selectors record single changes within a
+file. An id is a digest of the path, position and lines of a hunk in the current
+diff, so a stale one matches nothing.
+
 Current source adds repeatable `change create --path <relative-path>` selectors
 through Core's additive `materialize_workspace_snapshot_paths`. Literal files
 and directory subtrees overlay HEAD while every unselected recorded entry stays
