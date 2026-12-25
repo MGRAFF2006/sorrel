@@ -435,9 +435,19 @@ pub fn record_copied_files(
     let mut found_directories = BTreeSet::new();
     collect_tracked(store, &tree.id, &mut found, &mut found_directories)?;
     let new_directories = found_directories.difference(&recorded_directories);
+    // A directory is gone if the copy had all that is in it.
+    let had: BTreeSet<_> = files.iter().flat_map(|path| path.ancestors()).collect();
+    let is_gone = |directory: &Path| {
+        !directory.as_os_str().is_empty()
+            && !found_directories.contains(directory)
+            && recorded
+                .iter()
+                .chain(&recorded_directories)
+                .all(|path| !path.starts_with(directory) || had.contains(path.as_path()))
+    };
     for path in found.difference(files).chain(new_directories.clone()) {
         // Whoever made it could not know what it replaces.
-        let replaces = recorded_directories.contains(path)
+        let replaces = (recorded_directories.contains(path) && !is_gone(path))
             || path
                 .ancestors()
                 .any(|path| recorded.contains(path) && !files.contains(path));
@@ -448,21 +458,15 @@ pub fn record_copied_files(
             ));
         }
     }
-    // A directory is gone if the copy had all that is in it.
-    let had: BTreeSet<_> = files.iter().flat_map(|path| path.ancestors()).collect();
-    let is_gone = |directory: &&Path| {
-        !directory.as_os_str().is_empty()
-            && !found_directories.contains(*directory)
-            && recorded
-                .iter()
-                .chain(&recorded_directories)
-                .all(|path| !path.starts_with(directory) || had.contains(path.as_path()))
-    };
     let selectors = files
         .union(&found)
         .chain(new_directories)
         .cloned()
-        .chain(had.iter().copied().filter(is_gone).map(Path::to_owned))
+        .chain(
+            had.iter()
+                .filter(|path| is_gone(path))
+                .map(|path| path.to_path_buf()),
+        )
         .collect();
     let current = write_snapshot(store, tree.id, options.clone())?.id;
     let result = record_selected_paths(store, store, base, &current, &selectors, options)?;

@@ -390,6 +390,7 @@ fn directories_of_a_slice_come_back_as_they_are() {
     let root = &dir.path().join("repo");
     for path in [
         "app/lib/a.ts",
+        "app/file/a.ts",
         "app/kept/a.ts",
         "app/kept/b.ts",
         "app/emptied/a.ts",
@@ -401,6 +402,7 @@ fn directories_of_a_slice_come_back_as_they_are() {
     let files = [
         INDEX,
         ("lib/a.ts", ""),
+        ("file/a.ts", ""),
         ("kept/a.ts", ""),
         ("emptied/a.ts", ""),
     ];
@@ -410,6 +412,8 @@ fn directories_of_a_slice_come_back_as_they_are() {
     ok(root, &args);
     let app = dir.path().join("context/app");
     fs::rename(app.join("lib"), app.join("library")).unwrap();
+    fs::remove_dir_all(app.join("file")).unwrap();
+    fs::write(app.join("file"), "").unwrap();
     // The slice did not have all of this one.
     fs::remove_dir_all(app.join("kept")).unwrap();
     fs::remove_file(app.join("emptied/a.ts")).unwrap();
@@ -418,7 +422,7 @@ fn directories_of_a_slice_come_back_as_they_are() {
     ok(root, &["merge", "context"]);
     let app = root.join("app");
     assert!(!app.join("lib").exists());
-    assert!(app.join("library/a.ts").is_file());
+    assert!(app.join("library/a.ts").is_file() && app.join("file").is_file());
     assert!(!app.join("kept/a.ts").exists());
     assert!(app.join("kept/b.ts").is_file());
     assert!(app.join("emptied").is_dir() && !app.join("emptied/a.ts").exists());
