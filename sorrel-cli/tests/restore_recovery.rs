@@ -150,6 +150,19 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     assert_eq!(read(root, "changed.txt"), "edited since\n");
     assert_eq!(read(root, "zz-new/mine.txt"), "mine\n");
     assert!(!root.join("zz-new/file.txt").exists());
+
+    // Commands that run without the workspace lock stop as well.
+    put(root, "changed.txt", "main\n");
+    for args in [
+        &["secret", "run", "--", "true"][..],
+        &["workflow", "run", "test"],
+    ] {
+        leave_record(root, &main, &other);
+        put(root, "changed.txt", "other\n");
+        let error = fail(root, args);
+        assert!(error.contains("Nothing else was done"), "{error}");
+        assert_eq!(read(root, "changed.txt"), "main\n");
+    }
 }
 
 #[test]
