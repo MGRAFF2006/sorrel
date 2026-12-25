@@ -594,7 +594,7 @@ test('a default submission integrates its snapshot into the ref the CLI publishe
   assert.deepEqual(f.sync.listRefs('repo_test').map(ref => ref.name).sort(), ['HEAD', 'source']);
 });
 
-for (const [what, name] of [['a source ref', 'lane_feature'], ['another ref for the default lane', 'HEAD']]) test(`publication refuses ${what} that appears after the last evaluation`, async t => {
+for (const [what, name] of [['a source ref', 'lane_feature'], ['another ref for the default lane', 'HEAD'], ['a ref named like the default lane', 'lane_main']]) test(`publication refuses ${what} that appears after the last evaluation`, async t => {
   const f = await fixture(t, { integrationFault: stage => { if (stage === 'journal') appear(); } });
   const appear = () => fs.writeFileSync(path.join(f.data, 'repo_test/refs', name),
     JSON.stringify({ name, snapshot: f.ids.target, generation: 'new' }));
@@ -613,8 +613,10 @@ test('the default lane goes to the published ref, and nowhere if that is not cle
   f.sync.setRef('repo_test', 'HEAD', f.ids.base);
   const unclear = await f.call(`${endpoint}/integration`, {});
   assert.equal(unclear.status, 409);
-  assert.match(unclear.error.message, /HEAD or main.*targetLane and targetBranch/);
-  for (const ref of ['main', 'HEAD']) {
+  assert.match(unclear.error.message, /HEAD or main;.*targetLane and targetBranch/);
+  f.sync.setRef('repo_test', 'lane_main', f.ids.base);
+  assert.match((await f.call(`${endpoint}/integration`, {})).error.message, /HEAD or main or lane_main/);
+  for (const ref of ['main', 'HEAD', 'lane_main']) {
     assert.equal((await f.call(endpoint, { targetLane: ref, targetBranch: ref }, 'author', 'PATCH')).status, 200);
     assert.equal((await review.ready(endpoint)).inputs.targetRef, ref);
   }

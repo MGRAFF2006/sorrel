@@ -21,8 +21,8 @@ export function resolveRequiredChecks(env = process.env) {
 }
 // The id of the default lane in a checkout. Submissions name it as their target.
 const DEFAULT_LANE = 'lane_main';
-// Where that lane is published: the default of the CLI, and the usual other name.
-const DEFAULT_LANE_REFS = ['HEAD', 'main'];
+// Where that lane may be published. The first is the default of the CLI.
+const DEFAULT_LANE_REFS = ['HEAD', 'main', DEFAULT_LANE];
 // Generation of a source that is a submitted snapshot rather than a ref.
 const SUBMITTED = 'submitted';
 
@@ -57,10 +57,9 @@ export function createProposalIntegration(store, options) {
   /** Refs whose absence decided what the inputs name, so publication checks it again. */
   function absentRefs({ targetBranch, targetLane }, { sourceRef, sourceGeneration, targetRef }) {
     const absent = sourceGeneration === SUBMITTED ? [sourceRef] : [];
-    const wasChosen = targetLane === DEFAULT_LANE && targetRef !== DEFAULT_LANE && (!targetBranch || targetBranch === 'main');
-    if (!wasChosen) return absent;
-    const names = targetBranch ? DEFAULT_LANE_REFS : [DEFAULT_LANE, ...DEFAULT_LANE_REFS];
-    return [...absent, ...names.filter(name => name !== targetRef)];
+    const isNamed = targetBranch ? targetBranch !== 'main' : targetRef === DEFAULT_LANE;
+    if (targetLane !== DEFAULT_LANE || isNamed) return absent;
+    return [...absent, ...DEFAULT_LANE_REFS.filter(name => name !== targetRef)];
   }
   function proposalInputs(proposal) {
     const provenance = lookup('proposalAuthors', proposal.id);

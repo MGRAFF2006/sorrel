@@ -675,9 +675,9 @@ A lane is not a ref. The source is the ref named like the source lane if there i
 one, otherwise the proposal's `sourceSnapshot`, which `sorrel lane submit` uploads
 without publishing a ref. A ref that appears later invalidates the binding. For
 the target lane `lane_main`, a `targetBranch` other than `main` names the ref.
-Otherwise it is `HEAD`, where `sorrel push` publishes by default, or `main`. If the
-repository has both, preparation is refused until `targetLane` and `targetBranch` of the
-proposal both name one of them. Every other target lane must be a published ref.
+Otherwise it is `HEAD`, where `sorrel push` publishes by default, `main` or
+`lane_main`. If the repository has more than one of them, preparation is refused until
+`targetLane` and `targetBranch` of the proposal both name one. Every other target lane must be a published ref.
 
 The binding covers project/repository/proposal identities, canonical source and
 target refs, exact tips and ref generations, merge base/result/candidate, the
