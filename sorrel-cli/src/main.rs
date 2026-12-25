@@ -85,7 +85,11 @@ enum Commands {
         command: CheckpointCommand,
     },
     /// Undo the latest local HEAD transition, retaining all recorded history.
-    Undo,
+    Undo {
+        /// Check everything and show what would change, but change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Work with Sorrel Change objects.
     Change {
         #[command(subcommand)]
@@ -203,13 +207,22 @@ enum CheckpointCommand {
     /// List named recorded snapshots.
     List,
     /// Restore a named snapshot onto the current lane, preserving other lanes.
-    Restore { name: String },
+    Restore {
+        name: String,
+        /// Check everything and show what would change, but change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]
 struct MergeArgs {
     /// Lane name or id to merge into the active lane (from `sorrel lane list`).
     lane_id: Option<String>,
+
+    /// Check everything and show what would change and conflict, but change nothing.
+    #[arg(long, conflicts_with_all = ["abort", "continue"])]
+    dry_run: bool,
 
     /// Abort an in-progress conflicted merge and restore the pre-merge tree.
     #[arg(long)]
@@ -386,6 +399,10 @@ struct LaneCreateArgs {
 struct LaneSwitchArgs {
     /// Lane name or id to activate (from `sorrel lane list`).
     lane_id: String,
+
+    /// Check everything and show what would change, but change nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -750,10 +767,19 @@ fn only_shows(command: &Commands) -> bool {
         | Commands::Path { .. }
         | Commands::Operation { .. }
         | Commands::Run { .. } => true,
+        Commands::Undo { dry_run } => *dry_run,
+        Commands::Merge(args) => args.dry_run,
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
-        Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
+        Commands::Checkpoint { command } => matches!(
+            command,
+            CheckpointCommand::List | CheckpointCommand::Restore { dry_run: true, .. }
+        ),
         Commands::Change { command } => matches!(command, ChangeCommand::List),
-        Commands::Lane { command } => matches!(command, LaneCommand::List),
+        Commands::Lane { command } => match command {
+            LaneCommand::List => true,
+            LaneCommand::Switch(args) => args.dry_run,
+            _ => false,
+        },
         Commands::Stack { command } => {
             matches!(command, StackCommand::List | StackCommand::Show(_))
         }
@@ -867,7 +893,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             command: OperationCommand::Log,
         } => operation_log_output(),
         Commands::Checkpoint { command } => checkpoint_output(command),
-        Commands::Undo => recovery_output(None),
+        Commands::Undo { dry_run } => recovery_output(None, dry_run),
         Commands::Change { command } => match command {
             ChangeCommand::Create(args) => change_create_output(args),
             ChangeCommand::List => change_list_output(),
@@ -970,8 +996,8 @@ fn require_clean_recovery(context: &RepoContext) -> io::Result<ObjectId> {
 }
 
 fn checkpoint_output(command: CheckpointCommand) -> io::Result<CommandOutput> {
-    if let CheckpointCommand::Restore { name } = command {
-        return recovery_output(Some(name));
+    if let CheckpointCommand::Restore { name, dry_run } = command {
+        return recovery_output(Some(name), dry_run);
     }
     let context = open_repo()?;
     match command {
@@ -1008,7 +1034,35 @@ fn checkpoint_output(command: CheckpointCommand) -> io::Result<CommandOutput> {
     }
 }
 
-fn recovery_output(checkpoint_name: Option<String>) -> io::Result<CommandOutput> {
+/// What a command with `--dry-run` found out. `details` come from the command.
+fn preview_output(
+    store: &FileObjectStore,
+    command: &str,
+    (from, to): (&ObjectId, &ObjectId),
+    details: Value,
+    summary: &str,
+) -> io::Result<CommandOutput> {
+    let diff = to_io(snapshot_diff(store, from, to))?;
+    let (changes, total) = diff_json(&diff);
+    let mut json = json!({
+        "command": command,
+        "mocked": false,
+        "status": "preview",
+        "changedPaths": total,
+        "diff": changes,
+    });
+    if let (Value::Object(json), Value::Object(details)) = (&mut json, details) {
+        json.extend(details);
+    }
+    let mut human = format!("{summary}; nothing was changed");
+    for change in &diff.changes {
+        let path = repo::display_path(&change.path);
+        human.push_str(&format!("\n  {} {path}", change_kind(change.kind)));
+    }
+    Ok(CommandOutput { json, human })
+}
+
+fn recovery_output(checkpoint_name: Option<String>, dry_run: bool) -> io::Result<CommandOutput> {
     let context = open_repo()?;
     let current = require_clean_recovery(&context)?;
     let (target, prepared, command) = if let Some(name) = &checkpoint_name {
@@ -1027,6 +1081,20 @@ fn recovery_output(checkpoint_name: Option<String>) -> io::Result<CommandOutput>
         (target, prepared, "undo")
     };
     let target_id = to_io(parse_object_id_hex(&target.snapshot))?;
+    if dry_run {
+        restore::check(&context.store, &current, &target_id, &BTreeMap::new())?;
+        return preview_output(
+            &context.store,
+            command,
+            (&current, &target_id),
+            json!({"repoId": context.repo_id, "checkpoint": checkpoint_name,
+                "before": context.head, "after": target}),
+            &format!(
+                "Would restore snapshot {} on lane {}",
+                target.snapshot, target.lane
+            ),
+        );
+    }
     let operation_id = prepared.operation_id.clone();
     // Compares again after restore, then journals the record and refs together.
     restore::switch(&context.store, command, &current, &target_id, prepared)?;
@@ -2257,6 +2325,28 @@ fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         "lane switch",
         None,
     )?;
+    if args.dry_run {
+        restore::check(
+            &store,
+            &current_snapshot,
+            &target_snapshot,
+            &BTreeMap::new(),
+        )?;
+        return preview_output(
+            &store,
+            "lane switch",
+            (&current_snapshot, &target_snapshot),
+            json!({
+                "repoId": repo_id,
+                "lane": { "kind": "Lane", "id": args.lane_id },
+                "headSnapshot": { "kind": "Snapshot", "id": target_snapshot_hex },
+            }),
+            &format!(
+                "Would switch to lane {}",
+                lane_label(&selector, &args.lane_id)
+            ),
+        );
+    }
     restore::switch(
         &store,
         "lane switch",
@@ -3197,7 +3287,7 @@ fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {
             io::ErrorKind::InvalidInput,
             "specify either a lane id or --continue, not both",
         )),
-        (false, false, Some(lane_id)) => merge_lane_output(lane_id),
+        (false, false, Some(lane_id)) => merge_lane_output(lane_id, args.dry_run),
         (false, false, None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "missing lane id (or pass --abort / --continue)",
@@ -3744,7 +3834,7 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
     Ok(paths)
 }
 
-fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
+fn merge_lane_output(selector: &str, dry_run: bool) -> io::Result<CommandOutput> {
     let RepoContext {
         repo_id,
         head,
@@ -3797,7 +3887,32 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
         ))
     })?;
 
+    let preview = |to: &ObjectId, outcome: &str, conflicts: &[String], files, summary: &str| {
+        restore::check(&store, &ours_id, to, files)?;
+        preview_output(
+            &store,
+            "merge",
+            (&ours_id, to),
+            json!({
+                "outcome": outcome,
+                "conflicts": conflicts,
+                "repoId": repo_id,
+                "lane": { "kind": "Lane", "id": lane_id },
+                "baseSnapshot": { "kind": "Snapshot", "id": base_id.to_hex() },
+                "oursSnapshot": { "kind": "Snapshot", "id": ours_id.to_hex() },
+                "theirsSnapshot": { "kind": "Snapshot", "id": theirs_hex },
+            }),
+            summary,
+        )
+    };
+    let nothing = BTreeMap::new();
+    let label = lane_label(selector, lane_id);
+
     // Fast-forward: active lane has not diverged; just advance to theirs.
+    if base_id == ours_id && dry_run {
+        let summary = format!("Would fast-forward to {label}");
+        return preview(&theirs_id, "fastForward", &[], &nothing, &summary);
+    }
     if base_id == ours_id {
         let prepared = repo::prepare_head_transition(
             &repo::Head {
@@ -3847,6 +3962,13 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     let Some(result_snapshot) = merge_result.merged_snapshot else {
         // Clean changes first, then the conflict markers; HEAD stays at ours.
         let (paths, files) = conflict_files(&store, &merge_result)?;
+        if dry_run {
+            let summary = format!(
+                "Merging {label} would conflict in {}",
+                display_paths(&paths)
+            );
+            return preview(&working_snapshot, "conflicts", &paths, &files, &summary);
+        }
         let state = repo::MergeState {
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
@@ -3870,6 +3992,11 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             "merge conflicts in: {listed}; fix text markers and acknowledge every binary or modify/delete path with `sorrel merge --continue --resolved <path>` (repeat --resolved), or `sorrel merge --abort`"
         )));
     };
+
+    if dry_run {
+        let summary = format!("Would merge {label} without conflicts");
+        return preview(&result_snapshot, "merged", &[], &nothing, &summary);
+    }
 
     // Clean three-way merge: restore merged tree, advance HEAD, record Change.
     let change = to_io(create_change(

@@ -30,6 +30,7 @@ build of `main`.
 | Lane selection by unique name (`lane switch`, `merge`); `lane create` requires `--name` | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
 | Integrity check and storage accounting (`doctor`) | — | ✓ |
+| Previews (`--dry-run`) of `lane switch`, `merge`, `undo` and `checkpoint restore` | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |

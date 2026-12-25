@@ -705,6 +705,21 @@ remote Hub/Git state, grants, external processes, or arbitrary filesystem action
 and does not back up secrets, ignored, or untracked files. There is no
 checkpoint overwrite, deletion, or automatic history pruning in this version.
 
+### Looking before changing something
+
+`lane switch`, `merge <lane>`, `undo` and `checkpoint restore` accept `--dry-run`:
+
+```sh
+sorrel merge agent-b --dry-run
+```
+
+It makes all checks of the real command, fails where that would, and otherwise
+lists the paths that would change. For a merge it also says how it would end. JSON
+has `status: "preview"`, `changedPaths` and `diff` as usual, and for a merge
+`outcome` (`fastForward`, `merged` or `conflicts`) with the paths in `conflicts`.
+Working files, HEAD, lanes and the operation log stay as they are. Like `diff`, a
+preview can leave unreferenced objects in the store.
+
 ### If a command stops while it changes files
 
 Lane switch, pull, merge and its abort, Git import and sync, checkpoint restore

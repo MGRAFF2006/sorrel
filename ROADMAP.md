@@ -32,8 +32,7 @@ path. The old alpha artifacts do not contain new source changes.
    isolation; local leases must not look like a sandbox or permission boundary.
 
 Acceptance: two agents work separately, submit focused changes and recover from
-an abandoned or incorrect operation without losing each other's files. Add
-mutation previews using the same contracts. Retain recovery records through migrations and future garbage collection.
+an abandoned or incorrect operation without losing each other's files. Retain recovery records through migrations and future garbage collection.
 
 ## 3. Make reviews consequential
 
