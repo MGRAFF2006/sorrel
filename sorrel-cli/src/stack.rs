@@ -55,15 +55,14 @@ impl Lanes {
         })
     }
 
-    /// The lane that `id` goes to: the closest one below it whose work is not in
-    /// `lane_main` yet, otherwise `lane_main`.
+    /// The lane that `id` goes to: the one it builds on, or `lane_main` when that
+    /// has all work of the lane below. Lanes further down do not count then, as
+    /// `lane_main` already has what `id` needs of them.
     pub fn target<'a>(&'a self, id: &str) -> io::Result<&'a str> {
-        for parent in self.below(id) {
-            if !self.is_in(parent, repo::DEFAULT_LANE_ID)? {
-                return Ok(parent);
-            }
+        match self.below(id).first() {
+            Some(parent) if !self.is_in(parent, repo::DEFAULT_LANE_ID)? => Ok(parent),
+            _ => Ok(repo::DEFAULT_LANE_ID),
         }
-        Ok(repo::DEFAULT_LANE_ID)
     }
 
     /// The lanes that `id` builds on, closest first.
@@ -210,14 +209,22 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
             "needsRestack": needs_restack,
         });
         if remote.is_some() {
-            let proposal = latest_open(&proposals, id);
             let target_head = lanes.get(target)?.head.to_hex();
-            object["proposal"] = json!(proposal.map(|proposal| {
-                let outdated = proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
+            let outdated = |proposal: &Value| {
+                proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
                     || proposal["targetLane"] != target
                     // `lane_main` moves all the time, as for lanes without a stack.
                     || lane.parent.is_some()
-                        && proposal["targetSnapshot"] != target_head.as_str();
+                        && proposal["targetSnapshot"] != target_head.as_str()
+            };
+            // The Hub answers a submission with an older proposal if that fits.
+            let proposal = proposals
+                .iter()
+                .filter(|proposal| proposal["sourceLane"] == id)
+                .filter(|proposal| matches!(proposal["status"].as_str(), Some("open" | "draft")))
+                .max_by_key(|proposal| (!outdated(proposal), proposal["createdAt"].as_str()));
+            object["proposal"] = json!(proposal.map(|proposal| {
+                let outdated = outdated(proposal);
                 line.push_str(&format!(
                     "  {}{}",
                     proposal["id"].as_str().unwrap_or("?"),
@@ -242,12 +249,4 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
         }),
         human: lines.join("\n"),
     })
-}
-
-fn latest_open<'a>(proposals: &'a [Value], lane: &str) -> Option<&'a Value> {
-    proposals
-        .iter()
-        .filter(|proposal| proposal["sourceLane"] == lane)
-        .filter(|proposal| matches!(proposal["status"].as_str(), Some("open" | "draft")))
-        .max_by_key(|proposal| proposal["createdAt"].as_str())
 }

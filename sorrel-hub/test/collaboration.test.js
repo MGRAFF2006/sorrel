@@ -248,16 +248,20 @@ test('lane-submit creates open proposal and reuses same tip', async () => {
     const stackedBody = await stacked.json();
     assert.equal(stacked.status, 201);
     assert.equal(stackedBody.data.targetBranch, 'lane_below');
-    const moved = await postJson(`${baseUrl}/collaboration/lane-submit`, {
-      ...payload, targetLane: 'lane_below', targetSnapshot: 'cc'.repeat(32),
-    });
-    assert.equal(moved.status, 201);
+    const submit = (fields) => postJson(`${baseUrl}/collaboration/lane-submit`, { ...payload, ...fields });
+    const exact = { targetLane: 'lane_below', targetSnapshot: null, exactTarget: true };
+    assert.equal((await submit(exact)).status, 200);
+    // So is another state of that lane, if the client asks for it, also of `lane_main`.
+    assert.equal((await submit({ ...exact, targetSnapshot: 'cc'.repeat(32) })).status, 201);
+    assert.equal((await submit({ ...exact, targetSnapshot: 'cc'.repeat(32) })).status, 200);
+    assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32) })).status, 200);
+    assert.equal((await submit({ targetSnapshot: 'dd'.repeat(32), exactTarget: true })).status, 201);
 
     const summary = await fetch(
       `${baseUrl}/collaboration/proposal-summary?projectId=${project.id}`,
     ).then((r) => r.json());
-    assert.equal(summary.data.total, 3);
-    assert.equal(summary.data.byStatus.open, 3);
+    assert.equal(summary.data.total, 4);
+    assert.equal(summary.data.byStatus.open, 4);
   });
 });
 

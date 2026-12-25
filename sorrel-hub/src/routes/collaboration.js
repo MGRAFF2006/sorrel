@@ -88,9 +88,9 @@ async function laneSubmit(request, response, context) {
         proposal.syncRepoId === syncRepoId &&
         proposal.sourceSnapshot === sourceSnapshot.trim() &&
         proposal.targetLane === targetLane &&
-        // `lane_main` moves without changing what a lane adds to it. A lane below
-        // is compared as it was, so another state of it is another review.
-        (targetLane === 'lane_main' || proposal.targetSnapshot === body.targetSnapshot) &&
+        // Lanes of a stack ask for a review against exactly this state of the target.
+        (body.exactTarget !== true ||
+          (proposal.targetSnapshot ?? null) === (body.targetSnapshot ?? null)) &&
         (proposal.status === 'open' || proposal.status === 'draft'),
     );
 

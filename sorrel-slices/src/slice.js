@@ -84,7 +84,7 @@ export function createSliceManifest(options) {
     }
   }
 
-  const packageMetadata = detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded);
+  const packageMetadata = detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded, digests);
   for (const metadata of packageMetadata) {
     queueFile(metadata.path, included, queued);
   }
@@ -336,7 +336,7 @@ function resolveImport(projectRoot, fromAbs, specifier) {
   return { resolved: true, path: toProjectPath(projectRoot, resolved) };
 }
 
-function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded) {
+function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMatchers, excluded, digests) {
   const metadataPaths = new Set();
   for (const relPath of included) {
     let currentDir = path.dirname(path.join(projectRoot, relPath));
@@ -367,13 +367,14 @@ function detectPackageMetadata(projectRoot, included, includeMatchers, excludeMa
     }
   }
 
-  return sortStrings([...metadataPaths]).map((relPath) => readMetadata(projectRoot, relPath));
+  return sortStrings([...metadataPaths]).map((relPath) => readMetadata(projectRoot, relPath, digests));
 }
 
-function readMetadata(projectRoot, relPath) {
+function readMetadata(projectRoot, relPath, digests) {
   if (path.basename(relPath) === "package.json") {
-    const raw = fs.readFileSync(path.join(projectRoot, relPath), "utf8");
-    const packageJson = JSON.parse(raw);
+    const contents = fs.readFileSync(path.join(projectRoot, relPath));
+    digests.set(relPath, digest(contents));
+    const packageJson = JSON.parse(contents.toString("utf8"));
     return {
       type: "package.json",
       path: relPath,

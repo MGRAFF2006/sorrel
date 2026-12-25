@@ -86,10 +86,14 @@ pub fn lane_submit(
         source_snapshot,
         target_lane,
         None,
+        false,
     )
 }
 
-/// Submit a review with an immutable target snapshot for comparison.
+/// Submit a review with an immutable target snapshot for comparison. With
+/// `exact_target`, an open proposal that compares with another state of the
+/// target lane is not reused.
+#[allow(clippy::too_many_arguments)]
 pub fn lane_submit_with_target_snapshot(
     remote: &Remote,
     project_id: &str,
@@ -98,6 +102,7 @@ pub fn lane_submit_with_target_snapshot(
     source_snapshot: &str,
     target_lane: &str,
     target_snapshot: Option<&str>,
+    exact_target: bool,
 ) -> io::Result<LaneSubmitResult> {
     let (base, token) = hub_base_and_token(&remote.url)?;
     let body = json!({
@@ -108,6 +113,7 @@ pub fn lane_submit_with_target_snapshot(
         "targetLane": target_lane,
         "sourceSnapshot": source_snapshot,
         "targetSnapshot": target_snapshot,
+        "exactTarget": exact_target,
         "authorPrincipal": serde_json::from_str::<Value>(DEFAULT_ACTING_PRINCIPAL)
             .unwrap_or_else(|_| json!({"type":"user","id":"local"})),
         "open": true,
@@ -145,9 +151,11 @@ pub fn lane_submit_with_target_snapshot(
         .unwrap_or(false);
 
     // Hubs before this version look only at the source.
-    if proposal["targetLane"].as_str() != Some(target_lane) {
+    if proposal["targetLane"].as_str() != Some(target_lane)
+        || exact_target && proposal["targetSnapshot"].as_str() != target_snapshot
+    {
         return Err(io::Error::other(format!(
-            "this Hub answered with proposal {}, which goes to another lane; close it there, or update the Hub, then submit again",
+            "this Hub answered with proposal {}, which goes to another lane or an earlier state of it; close it there, or update the Hub, then submit again",
             proposal["id"].as_str().unwrap_or("?")
         )));
     }

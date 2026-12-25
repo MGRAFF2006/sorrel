@@ -2673,6 +2673,9 @@ fn submit_lane(
         &snapshot_hex,
         &target_lane,
         target_snapshot.as_deref(),
+        // `lane_main` moves without changing what an ordinary lane adds to it. In a
+        // stack, another state of the lane below is another review.
+        target_lane != repo::DEFAULT_LANE_ID || repo::is_stacked(source_lane),
     )?;
 
     let proposal_id = result

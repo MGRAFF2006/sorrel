@@ -649,6 +649,7 @@ fn a_restored_lane_below_makes_the_proposal_outdated() {
     work("first");
     run(&["checkpoint", "create", "first"]);
     work("second");
+    run(&["checkpoint", "create", "second"]);
     run(&["lane", "create", "--stacked", "--name", "two"]);
     run(&["lane", "switch", "two"]);
     work("two");
@@ -662,6 +663,28 @@ fn a_restored_lane_below_makes_the_proposal_outdated() {
     run(&["checkpoint", "restore", "first"]);
     assert_eq!(outdated(), true);
     run(&["lane", "switch", "two"]);
+    assert_eq!(run(&["lane", "submit"])["reused"], false);
+    assert_eq!(outdated(), false);
+    // Back at the state of the first proposal, that one is current again.
+    run(&["lane", "switch", "one"]);
+    run(&["checkpoint", "restore", "second"]);
+    run(&["lane", "switch", "two"]);
+    assert_eq!(outdated(), false);
+    assert_eq!(run(&["lane", "submit"])["reused"], true);
+
+    // The same holds for `lane_main` once the lane goes there.
+    run(&["lane", "switch", "lane_main"]);
+    run(&["merge", "one"]);
+    run(&["checkpoint", "create", "merged"]);
+    work("more");
+    run(&["lane", "switch", "two"]);
+    run(&["stack", "restack"]);
+    assert_eq!(run(&["lane", "submit"])["reused"], false);
+    assert_eq!(outdated(), false);
+    run(&["lane", "switch", "lane_main"]);
+    run(&["checkpoint", "restore", "merged"]);
+    run(&["lane", "switch", "two"]);
+    assert_eq!(outdated(), true);
     assert_eq!(run(&["lane", "submit"])["reused"], false);
     assert_eq!(outdated(), false);
 }

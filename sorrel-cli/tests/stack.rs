@@ -160,3 +160,25 @@ fn an_integrated_lane_does_not_hold_up_new_work_below() {
     assert!(!error.contains("restack"), "{error}");
     assert!(error.contains("remote"), "{error}");
 }
+
+#[test]
+fn a_lane_does_not_fall_back_to_lanes_further_down() {
+    let dir = stack();
+    let root = dir.path();
+    ok(root, &["lane", "create", "--stacked", "--name", "three"]);
+    ok(root, &["lane", "switch", "three"]);
+    record(root, "three.txt", "1\n");
+    ok(root, &["lane", "switch", "lane_main"]);
+    ok(root, &["merge", "two"]);
+    ok(root, &["lane", "switch", "one"]);
+    record(root, "one.txt", "2\n");
+    // `lane_main` has all of `two`; the new work of `one` is none of its business.
+    assert_eq!(
+        status(root),
+        json!([
+            ["one", "lane_main", true],
+            ["two", "one", false],
+            ["three", "lane_main", false]
+        ])
+    );
+}
