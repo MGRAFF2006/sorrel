@@ -219,3 +219,38 @@ fn a_lane_whose_parent_is_lost_is_not_sent_to_main() {
     assert_eq!(lane["target"], Value::Null);
     assert!(lane["problem"].as_str().unwrap().contains("doctor"));
 }
+
+#[test]
+fn a_lane_with_a_damaged_record_is_not_sent_to_main() {
+    let dir = stack();
+    let root = dir.path();
+    let head: Value =
+        serde_json::from_slice(&fs::read(root.join(".sorrel/HEAD")).unwrap()).unwrap();
+    let path = format!(".sorrel/lanes/{}.json", head["lane"].as_str().unwrap());
+    fs::write(root.join(path), "{").unwrap();
+    let error = fail(root, &["lane", "submit"]);
+    assert!(error.contains("on which lane it builds"), "{error}");
+}
+
+/// The id of a lane follows from name, contents and time.
+#[test]
+fn a_lane_is_not_replaced_by_one_that_builds_on_it() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    record(root, "main.txt", "main\n");
+    let create = ["lane", "create", "--stacked", "--name", "one"];
+    let mut refused = false;
+    for _ in 0..5 {
+        let lane = ok(root, &create)["object"]["id"].clone();
+        ok(root, &["lane", "switch", lane.as_str().unwrap()]);
+        let again = sorrel(root, &create);
+        refused |= String::from_utf8_lossy(&again.stderr).contains("a moment ago");
+        assert_eq!(status(root)[0], json!(["one", "lane_main", false]));
+        if refused {
+            break;
+        }
+        ok(root, &["lane", "switch", "lane_main"]);
+    }
+    assert!(refused);
+}

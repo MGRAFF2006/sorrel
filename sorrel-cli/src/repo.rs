@@ -2483,11 +2483,28 @@ pub fn lane_display_name(lane_id: &str) -> String {
         .unwrap_or_else(|| lane_id.to_owned())
 }
 
-/// Whether the lane was made to build on another one, as far as its record can
-/// be read.
-#[must_use]
-pub fn is_stacked(lane_id: &str) -> bool {
-    lane_field(lane_id, "parent").is_some()
+/// Whether the lane was made to build on another one. `lane_main` never does.
+pub fn is_stacked(lane_id: &str) -> io::Result<bool> {
+    if lane_id == DEFAULT_LANE_ID {
+        return Ok(false);
+    }
+    let unknown = |reason: String| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "the record of lane `{lane_id}` does not tell on which lane it builds ({reason}); see `sorrel doctor`, or name a lane with `sorrel lane submit --target-lane`"
+            ),
+        )
+    };
+    if !is_lane_id_syntax(lane_id) {
+        return Err(unknown("invalid lane id".to_owned()));
+    }
+    let path = registry_dir(LANES_DIR).join(format!("{lane_id}.json"));
+    match read_lane_record(&path).map_err(|error| unknown(error.to_string()))? {
+        LaneRecord::Present(entry) if entry["id"] == lane_id => Ok(!entry["parent"].is_null()),
+        LaneRecord::Present(_) => Err(unknown("it belongs to another lane".to_owned())),
+        LaneRecord::Absent => Err(unknown("it is missing".to_owned())),
+    }
 }
 
 fn lane_field(lane_id: &str, field: &str) -> Option<String> {

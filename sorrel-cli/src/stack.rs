@@ -160,20 +160,23 @@ impl Lanes {
         Ok(lanes)
     }
 
-    /// Those that build directly on `id` and lack some of its work.
-    pub fn left_behind(&self, id: &str) -> io::Result<Vec<&str>> {
-        let mut behind = Vec::new();
-        for (lane, record) in &self.lanes {
-            if id != repo::DEFAULT_LANE_ID
-                && record.parent.as_deref() == Some(id)
-                && !self.is_in(lane, repo::DEFAULT_LANE_ID)?
+    /// Those that build directly on `id` and lack some of its work. Lanes for
+    /// which that cannot be told are left to `stack status`, since the restack
+    /// that asks for them is done.
+    pub fn left_behind(&self, id: &str) -> Vec<&str> {
+        let is_behind = |lane: &str| -> io::Result<bool> {
+            Ok(!self.is_in(lane, repo::DEFAULT_LANE_ID)?
                 && self.target(lane)? == id
-                && self.needs_restack(lane)?
-            {
-                behind.push(self.name(lane));
-            }
-        }
-        Ok(behind)
+                && self.needs_restack(lane)?)
+        };
+        self.lanes
+            .iter()
+            .filter(|(_, record)| {
+                id != repo::DEFAULT_LANE_ID && record.parent.as_deref() == Some(id)
+            })
+            .filter(|(lane, _)| is_behind(lane).unwrap_or(false))
+            .map(|(_, record)| record.name.as_str())
+            .collect()
     }
 }
 
@@ -243,10 +246,10 @@ pub fn status(remote: Option<&str>) -> io::Result<CommandOutput> {
                 None => None,
             };
             let outdated = |proposal: &Value| {
-                // What is in `lane_main` needs no other review.
-                !integrated
-                    && (proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
-                        || proposal["targetLane"].as_str() != target
+                proposal["sourceSnapshot"] != lane.head.to_hex().as_str()
+                    // What is in `lane_main` goes nowhere else.
+                    || !integrated
+                        && (proposal["targetLane"].as_str() != target
                         // `lane_main` moves all the time for lanes without a stack.
                         || lane.parent.is_some()
                             && proposal["targetSnapshot"].as_str() != target_head.as_deref())

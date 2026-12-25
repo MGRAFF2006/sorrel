@@ -2225,6 +2225,17 @@ fn lane_create_output(args: LaneCreateArgs) -> io::Result<CommandOutput> {
     let lane_id = lane.id.to_hex();
     let head_snapshot = base_id.to_hex();
 
+    // The id is made of name, contents and time in seconds.
+    if repo::lane_exists(&lane_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "lane {} was created here a moment ago ({lane_id})",
+                args.name
+            ),
+        ));
+    }
+
     // Persist a lane registry entry: name -> lane object id + per-lane HEAD.
     let mut entry = json!({
         "kind": "Lane",
@@ -2554,7 +2565,7 @@ fn stack_restack_output(dry_run: bool) -> io::Result<CommandOutput> {
     output.json["command"] = json!("stack restack");
     if !dry_run {
         let lanes = stack::Lanes::load()?;
-        let behind = lanes.left_behind(&head.lane)?;
+        let behind = lanes.left_behind(&head.lane);
         if !behind.is_empty() {
             output
                 .human
@@ -2628,7 +2639,7 @@ fn submit_lane(
     let target_lane = match args.target_lane {
         Some(target) => target,
         // Needs none of the other records.
-        None if !repo::is_stacked(source_lane) => repo::DEFAULT_LANE_ID.to_owned(),
+        None if !repo::is_stacked(source_lane)? => repo::DEFAULT_LANE_ID.to_owned(),
         None => {
             let lanes = stack::Lanes::load()?;
             lanes.check_submittable(source_lane)?;
@@ -2675,7 +2686,7 @@ fn submit_lane(
         target_snapshot.as_deref(),
         // `lane_main` moves without changing what an ordinary lane adds to it. In a
         // stack, another state of the lane below is another review.
-        target_lane != repo::DEFAULT_LANE_ID || repo::is_stacked(source_lane),
+        target_lane != repo::DEFAULT_LANE_ID || repo::is_stacked(source_lane).unwrap_or(true),
     )?;
 
     let proposal_id = result

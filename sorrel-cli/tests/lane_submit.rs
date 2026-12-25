@@ -644,6 +644,7 @@ fn a_restored_lane_below_makes_the_proposal_outdated() {
         std::fs::write(root.join(path), path).unwrap();
         run(&["change", "create", "-m", path]);
     };
+    run(&["checkpoint", "create", "main"]);
     run(&["lane", "create", "--name", "one"]);
     run(&["lane", "switch", "one"]);
     work("first");
@@ -671,6 +672,16 @@ fn a_restored_lane_below_makes_the_proposal_outdated() {
     run(&["lane", "switch", "two"]);
     assert_eq!(outdated(), false);
     assert_eq!(run(&["lane", "submit"])["reused"], true);
+
+    // Without its work, the lane has nothing that `lane_main` lacks, but its
+    // proposal still shows that work.
+    run(&["checkpoint", "create", "submitted"]);
+    run(&["checkpoint", "restore", "main"]);
+    let status = run(&["stack", "status", "--remote", "origin"]);
+    assert_eq!(status["lanes"][1]["integrated"], true);
+    assert_eq!(status["lanes"][1]["proposal"]["outdated"], true);
+    run(&["checkpoint", "restore", "submitted"]);
+    assert_eq!(outdated(), false);
 
     // The same holds for `lane_main` once the lane goes there.
     run(&["lane", "switch", "lane_main"]);
