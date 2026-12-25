@@ -101,7 +101,7 @@ export function SyncView() {
 
       <section class="surface connection-guide">
         <h2>Connect a workspace</h2>
-        <p>From an existing Sorrel workspace with a snapshot, run these commands. Submission pushes the current snapshot and opens a review in this project.</p>
+        <p>From an existing Sorrel workspace with a snapshot, run these commands. Submission uploads the current snapshot and opens a review in this project. Other checkouts receive the work after you merge and push it.</p>
         <pre><code>{connectionCommands()}</code></pre>
         <p class="muted">The CLI needs your Hub credentials and write grants. To reuse a remote, choose its name instead of origin.</p>
         <Show when={(allSyncRepos() ?? []).some(repo => repo.id && !projectSyncRepos().some(linked => linked.id === repo.id))}>

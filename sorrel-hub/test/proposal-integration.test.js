@@ -253,6 +253,40 @@ test('two real processes exclude canonical aliases and release every root on clo
   assert.ok(reopened); await reopened.close();
 });
 
+test('a failing lock process is reported as itself, not as a second writer', { skip: process.platform === 'win32' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sorrel-lock-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bridge = path.join(root, 'bridge.sh');
+  fs.writeFileSync(bridge, '#!/bin/sh\nprintf "disk\\033[2J on fire\\nsecond line" >&2\nexit 42\n', { mode: 0o755 });
+  const previous = process.env.SORREL_HUB_CORE_INTEGRATION_BIN;
+  process.env.SORREL_HUB_CORE_INTEGRATION_BIN = bridge;
+  t.after(() => { if (previous === undefined) delete process.env.SORREL_HUB_CORE_INTEGRATION_BIN; else process.env.SORREL_HUB_CORE_INTEGRATION_BIN = previous; });
+  await assert.rejects(acquireDatasetWriter([path.join(root, 'data')]), error => {
+    assert.match(error.message, /exit status 42\): disk \[2J on fire second line$/);
+    assert.doesNotMatch(error.message, /Hub writer/);
+    return true;
+  });
+});
+
+test('running out of file descriptors reports the spawn error', { skip: process.platform === 'win32' }, async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sorrel-lock-')); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const module = new URL('../src/core-integration.js', import.meta.url).href;
+  const script = `import fs from 'node:fs';
+    import { acquireDatasetWriter, coreIntegration } from ${JSON.stringify(module)};
+    const report = [];
+    const held = [];
+    try { for (;;) held.push(fs.openSync('/dev/null')); } catch {}
+    for (const call of [() => acquireDatasetWriter([${JSON.stringify(root)}]), () => coreIntegration({ operation: 'probe' })]) {
+      await call().then(() => report.push('ok'), error => report.push(error.name + ': ' + error.message));
+    }
+    held.forEach(fd => fs.closeSync(fd));
+    console.log(JSON.stringify(report));`;
+  const child = spawn('/bin/sh', ['-c', 'ulimit -n 64; exec "$0" --input-type=module -e "$1"', process.execPath, script], { stdio: ['ignore', 'pipe', 'inherit'] });
+  let output = ''; for await (const chunk of child.stdout) output += chunk;
+  const [lease, probe] = JSON.parse(output);
+  assert.match(lease, /could not be started \(EMFILE\)/);
+  assert.match(probe, /Core integration executable is unavailable/);
+});
+
 test('malformed/future bridge inputs and wire overflow fail closed', async () => {
   await assert.rejects(coreIntegration({ operation: 'prepare', unknown: true }), /missing field|unknown field/);
   await assert.rejects(coreIntegration({ operation: 'probe', input: 'x'.repeat(2 * 1024 * 1024) }), /safety limit/);

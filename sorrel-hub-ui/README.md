@@ -44,7 +44,8 @@ model. Project repository ids, repository records, or submitted proposal sync
 ids connect the Code page to a synchronized repository.
 
 The repository page provides CLI commands populated with the current Hub URL
-and project id. `lane submit` pushes and associates the current workspace;
+and project id. `lane submit` uploads snapshots for review and associates the
+current workspace, but does not publish them to other checkouts;
 already pushed repositories can be linked explicitly. Project creation offers
 known organizations and a local-workspace default. Review creation selects
 repository refs and captures their snapshot ids for stable comparisons.

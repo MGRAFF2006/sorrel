@@ -253,8 +253,14 @@ pub(super) fn serve(roots: impl Iterator<Item = String>) -> super::Result<()> {
             .create(true)
             .truncate(false)
             .open(root.join(".sorrel-hub-writer.lock"))?;
-        file.try_lock()
-            .map_err(|_| "filesystem dataset already has a Hub writer")?;
+        file.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                "filesystem dataset already has a Hub writer".to_owned()
+            }
+            std::fs::TryLockError::Error(error) => {
+                format!("cannot lock {}: {error}", root.display())
+            }
+        })?;
         files.push(file);
     }
     let mut input = BufReader::new(io::stdin());

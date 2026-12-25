@@ -100,9 +100,19 @@ fn hub_repo_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../sorrel-hub")
 }
 
+/// Restores the working directory, also when the test fails.
+struct RestoreCwd(PathBuf);
+
+impl Drop for RestoreCwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 #[test]
 fn push_then_pull_round_trip_preserves_snapshot_id() {
     let hub = LiveHub::start();
+    let _restore = RestoreCwd(std::env::current_dir().expect("cwd"));
 
     let local = TempDir::new().expect("tempdir");
     std::env::set_current_dir(local.path()).expect("chdir");

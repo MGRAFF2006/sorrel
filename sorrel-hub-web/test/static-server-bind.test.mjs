@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
@@ -35,4 +36,13 @@ test('static server binds to loopback unless HOST is set', async () => {
 test('static server honors an explicit HOST', async () => {
   const line = await listeningLine({ HOST: '0.0.0.0' });
   assert.match(line, /^sorrel-hub-web listening on http:\/\/0\.0\.0\.0:\d+$/);
+});
+
+test('static server prints an IPv6 address as a usable URL', async (t) => {
+  if (!Object.values(networkInterfaces()).flat().some((address) => address.address === '::1')) {
+    t.skip('no IPv6 loopback');
+    return;
+  }
+  const line = await listeningLine({ HOST: '::1' });
+  assert.match(line, /^sorrel-hub-web listening on http:\/\/\[::1\]:\d+$/);
 });
