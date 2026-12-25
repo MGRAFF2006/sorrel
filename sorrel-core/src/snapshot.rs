@@ -1332,7 +1332,7 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
     let has = |attributes: &BTreeMap<Vec<u8>, Vec<u8>>, name: &str| {
         attributes.contains_key(name.as_bytes())
     };
-    Ok(group_from(path)?.is_none_or(|group| group == new.gid())
+    Ok(group_from(path)? == new.gid()
         && !has(&attributes, "system.posix_acl_access")
         && !has(
             &extended_attributes(parent_of(path))?,
@@ -1346,15 +1346,14 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
 pub(crate) fn has_other_access(path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)?;
-    let group = match group_from(path)? {
-        Some(group) => group,
-        None => rustix::process::getegid().as_raw(),
-    };
     let owner = rustix::process::geteuid().as_raw();
-    Ok((metadata.uid(), metadata.gid()) != (owner, group)
-        || extended_attributes(path)?
-            .keys()
-            .any(|name| name.starts_with(b"system.posix_acl_")))
+    Ok(
+        (metadata.uid(), metadata.gid()) != (owner, group_from(path)?)
+            || extended_attributes(path)?
+                .keys()
+                .any(|name| name.starts_with(b"system.posix_acl_"))
+            || extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..]),
+    )
 }
 
 #[cfg(not(unix))]
@@ -1363,14 +1362,17 @@ pub(crate) fn has_other_access(_: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The group that the parent directory hands on to what is created at `path`.
+/// The group of what is created at `path`.
 #[cfg(unix)]
-fn group_from(path: &Path) -> io::Result<Option<u32>> {
+fn group_from(path: &Path) -> io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     let directory = fs::metadata(parent_of(path))?;
-    // On Linux only a set-group-id directory does.
-    let hands_on = !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0;
-    Ok(hands_on.then(|| directory.gid()))
+    // On Linux only a set-group-id directory hands on its group.
+    if !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0 {
+        Ok(directory.gid())
+    } else {
+        Ok(rustix::process::getegid().as_raw())
+    }
 }
 
 #[cfg(unix)]

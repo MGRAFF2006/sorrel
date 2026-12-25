@@ -698,8 +698,8 @@ given for other files. Look at `sorrel status` and run them again.
 
 Each file is replaced in one step, so it has either its old or its new content.
 There are two exceptions, which are written in place: files on another
-filesystem than `.sorrel`, and files that belong to another owner or group or
-have an access list, which a replacement would lose. If the process is killed
+filesystem than `.sorrel`, and files with an owner, group, access list or other
+extended attributes that a replacement would lose. If the process is killed
 while it writes one of these, the file is incomplete and treated like one that
 someone changed.
 
