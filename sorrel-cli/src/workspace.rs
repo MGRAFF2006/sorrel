@@ -691,7 +691,7 @@ fn unchanged(then: &fs::Metadata, now: &fs::Metadata) -> io::Result<bool> {
             return Ok(false);
         }
         // Deleting another name of the file changes its stamp.
-        if then.nlink() == 1 && stamp(then)? != stamp(now)? {
+        if (then.is_dir() || then.nlink() == 1) && stamp(then)? != stamp(now)? {
             return Ok(false);
         }
     }
@@ -701,12 +701,16 @@ fn unchanged(then: &fs::Metadata, now: &fs::Metadata) -> io::Result<bool> {
 /// Deletes everything below `root` that is older than `started`. A directory
 /// that is newer was moved here, or something was added to it; it stays whole.
 fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
-    let mut directories = vec![root.to_owned()];
+    let mut directories = vec![(root.to_owned(), fs::symlink_metadata(root)?)];
     let mut files = Vec::new();
     let mut next = 0;
     // Look first: deleting one name of a file changes the stamp of the others.
-    while let Some(directory) = directories.get(next).cloned() {
+    while let Some((directory, seen)) = directories.get(next).cloned() {
         next += 1;
+        // Another directory may have taken its place while others were read.
+        if !unchanged(&seen, &fs::symlink_metadata(&directory)?)? {
+            continue;
+        }
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
@@ -714,7 +718,7 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
                 continue;
             }
             if metadata.is_dir() {
-                directories.push(entry.path());
+                directories.push((entry.path(), metadata));
             } else {
                 files.push((entry.path(), metadata));
             }
@@ -727,7 +731,7 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
             _ => {}
         }
     }
-    for directory in directories.iter().skip(1).rev() {
+    for (directory, _) in directories.iter().skip(1).rev() {
         // Something newer in it keeps it.
         if fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_none()) {
             fs::remove_dir(directory)?;

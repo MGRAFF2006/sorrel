@@ -314,6 +314,7 @@ pub fn secret_provider_paths(
     secret_registry: &Path,
 ) -> SnapshotResult<BTreeSet<PathBuf>> {
     let mut selection = WorkspaceSelection::empty(at);
+    selection.files = Some(files.to_owned());
     selection.load_provider_registry(secret_registry)?;
     for name in PROVIDER_CONFIGS {
         if let Some(bytes) = read_optional(&files.join(name))? {
@@ -575,6 +576,8 @@ const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
 
 pub(crate) struct WorkspaceSelection {
     root: PathBuf,
+    /// Where the files of `root` are, if they were moved.
+    files: Option<PathBuf>,
     selectors: Option<BTreeSet<PathBuf>>,
     tracked: BTreeSet<PathBuf>,
     tracked_directories: BTreeSet<PathBuf>,
@@ -603,6 +606,7 @@ impl WorkspaceSelection {
         let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
         let mut selection = Self {
             root,
+            files: None,
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
@@ -745,6 +749,7 @@ impl WorkspaceSelection {
     pub(crate) fn empty(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
+            files: None,
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
@@ -855,13 +860,48 @@ impl WorkspaceSelection {
         self.protect_path(path)
     }
 
+    /// Where `path` leads, whether or not anything is there.
+    fn follow_links(&self, path: &Path) -> PathBuf {
+        let parts = |path: &Path| -> Vec<PathBuf> {
+            let parts = path.components().rev();
+            parts.map(|part| PathBuf::from(part.as_os_str())).collect()
+        };
+        let mut pending = parts(path);
+        let mut result = PathBuf::new();
+        let mut links = 0;
+        while let Some(part) = pending.pop() {
+            if part == Path::new("..") {
+                result.pop();
+                continue;
+            }
+            // An absolute part replaces what is there.
+            result.push(part);
+            let actual = match (&self.files, result.strip_prefix(&self.root)) {
+                (Some(files), Ok(relative)) => files.join(relative),
+                _ => result.clone(),
+            };
+            if let Ok(target) = fs::read_link(actual) {
+                links += 1;
+                if links > 40 {
+                    break;
+                }
+                result.pop();
+                pending.extend(parts(&target));
+            }
+        }
+        result
+    }
+
     fn protect_path(&mut self, path: PathBuf) -> SnapshotResult<()> {
         let mut paths = vec![normalize(&path)];
         // Providers follow symlinks. Protect both the configured spelling and
         // its actual file, including platform-normalized absolute prefixes.
         match fs::canonicalize(&path) {
             Ok(actual) => paths.push(actual),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Links may lead to a place that is gone or not there yet.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                paths.push(self.follow_links(&path));
+            }
             Err(error) => return Err(config_io(&path, error)),
         }
         let lowercase_root = PathBuf::from(self.root.to_string_lossy().to_ascii_lowercase());

@@ -1780,6 +1780,20 @@ impl PreparedTransition {
     }
 }
 
+/// Differs after any command that changed files or moved HEAD. Needs no lock.
+#[must_use]
+pub fn state_mark() -> (Option<Vec<u8>>, Option<Vec<u8>>, usize) {
+    let operations = fs::read_dir(registry_dir(OPERATIONS_DIR));
+    (
+        fs::read(head_path()).ok(),
+        fs::metadata(merge_state_path())
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|_| fs::read(merge_state_path()).ok()),
+        operations.map_or(0, Iterator::count),
+    )
+}
+
 /// Whether a metadata publication was started and has to be finished.
 #[must_use]
 pub fn metadata_transaction_pending() -> bool {

@@ -73,6 +73,8 @@ fn secret_run_respects_declared_providers_and_explicit_overrides() {
         let revealed: Value = serde_json::from_slice(&get_output.get_output().stdout).unwrap();
         assert_eq!(revealed["value"], expected);
 
+        // The first use of a secret generates this file.
+        let _ = fs::remove_file(root.join("secretspec.toml"));
         let mut run = cli(root, environment_value);
         run.args(["secret", "run", "--secret", SECRET_ID, "--json"]);
         if let Some(override_provider) = override_provider {
@@ -109,6 +111,94 @@ fn secret_run_respects_declared_providers_and_explicit_overrides() {
         }
         assert!(!String::from_utf8_lossy(&run_output.get_output().stdout).contains(expected));
     }
+}
+
+/// The provider answers only after the files were exchanged for others.
+#[cfg(unix)]
+#[test]
+fn secrets_are_not_given_to_a_program_that_was_exchanged_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    cli(root, None).arg("init").assert().success();
+    fs::write(
+        root.join("sorrel.secrets.yml"),
+        format!(
+            "secretRefs:\n  - id: {SECRET_ID}\n    name: {SECRET_NAME}\n    provider: dotenv:slow.env\n    environment: dev\n    required: true\n"
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("script.sh"), "true\n").unwrap();
+    fs::write(root.join("slow.env"), format!("{SECRET_NAME}=synthetic\n")).unwrap();
+    let grant = [
+        "grant",
+        "create",
+        "--local-demo",
+        "--action",
+        "secret.inject",
+        "--secret",
+        SECRET_ID,
+        "--agent",
+        "agent_mock_cli",
+        "--environment",
+        "dev",
+    ];
+    for args in [
+        &grant[..],
+        // Generates a configuration file, which is recorded with the rest.
+        &["secret", "get", SECRET_ID, "--reveal"],
+        &["change", "create", "-m", "first"],
+        &["lane", "create", "--name", "other"],
+        &["lane", "switch", "other"],
+    ] {
+        cli(root, None).args(args).assert().success();
+    }
+    fs::write(root.join("script.sh"), "touch ran\n").unwrap();
+    cli(root, None)
+        .args(["change", "create", "-m", "second"])
+        .assert()
+        .success();
+    fs::remove_file(root.join("slow.env")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join("slow.env"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let mut run = std::process::Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .env("SORREL_LOCAL_DEMO", "1")
+        .args([
+            "secret",
+            "run",
+            "--secret",
+            SECRET_ID,
+            "--",
+            "sh",
+            "script.sh",
+        ])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Opening waits for the provider to read.
+    let mut provider = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("slow.env"))
+        .unwrap();
+    cli(root, None)
+        .args(["lane", "switch", "lane_main"])
+        .assert()
+        .success();
+    std::io::Write::write_all(
+        &mut provider,
+        format!("{SECRET_NAME}=synthetic\n").as_bytes(),
+    )
+    .unwrap();
+    drop(provider);
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(run.stderr.as_mut().unwrap(), &mut stderr).unwrap();
+    assert!(!run.wait().unwrap().success());
+    assert!(stderr.contains("changed the workspace"), "{stderr}");
+    assert!(!root.join("ran").exists());
 }
 
 fn cli(root: &Path, environment_value: Option<&str>) -> Command {

@@ -1353,6 +1353,7 @@ fn an_ambiguous_name_selects_no_directory() {
     fail(&f.main, &["workspace", "remove", &id], "several");
     assert!(f.other.exists() && third.exists());
     // Two lanes of that name are no less ambiguous than one.
+    record(&f.main, "a different head gives it another id\n");
     ok(&f.main, &["lane", "create", "--name", &id]);
     fail(&f.main, &["workspace", "remove", &id], "ambiguous");
     ok(&f.main, &["workspace", "remove", f.other.to_str().unwrap()]);
@@ -1412,6 +1413,20 @@ fn a_move_that_would_expose_a_secret_is_refused() {
     fs::rename(&moved, &f.other).unwrap();
 
     fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    // The provider's name is relative, but leads to an absolute place.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.other.join("private.txt"), f.other.join("link")).unwrap();
+        fs::write(f.other.join("private.txt"), "synthetic\n").unwrap();
+        fs::write(&config, "provider: 'dotenv:link'\n").unwrap();
+        let args = ["workspace", "move", &f.lane, to];
+        fail(&f.main, &args, "private.txt is protected");
+        fs::rename(&f.other, &moved).unwrap();
+        fail(&f.main, &args, "private.txt is protected");
+        fs::rename(&moved, &f.other).unwrap();
+        fs::remove_file(f.other.join("link")).unwrap();
+        fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    }
     // An interrupted command may be about to put another configuration back.
     let pending = f.other.join(".sorrel/RESTORE_STATE");
     fs::write(&pending, "{}").unwrap();

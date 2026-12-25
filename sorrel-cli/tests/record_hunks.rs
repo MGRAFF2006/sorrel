@@ -240,3 +240,27 @@ fn whole_files_are_recorded_by_hunk_wherever_they_are() {
     json(root, &["change", "create", "-m", "rest"]);
     assert_eq!(json(root, &["status"])["worktree"]["dirty"], false);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_deletion_is_not_mistaken_for_something_else() {
+    let dir = edited();
+    let root = dir.path();
+    let file = root.join("b.txt");
+    let refused = |hunk: &str, reason: &str| {
+        let message = error(root, &["change", "create", "-m", "x", "--hunk", hunk]);
+        assert!(message.contains(reason), "{message}");
+    };
+    // Both show the same removed line.
+    fs::write(&file, "").unwrap();
+    let emptied = id_of(root, "b.txt", "\"b\"");
+    fs::remove_file(&file).unwrap();
+    let deleted = id_of(root, "b.txt", "\"b\"");
+    refused(&emptied, "not in the current diff");
+    fs::write(&file, "").unwrap();
+    refused(&deleted, "not in the current diff");
+    // A link cannot be recorded, and is no deletion.
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("a.txt", &file).unwrap();
+    refused(&deleted, "cannot hold it");
+}

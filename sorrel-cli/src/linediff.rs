@@ -78,10 +78,11 @@ pub struct Hunk {
 }
 
 impl Hunk {
-    /// Names this change of `path`. The name changes when the hunk does.
+    /// Names this part of `change`, which says what happens to which file. The
+    /// name changes when the hunk does.
     #[must_use]
-    pub fn id(&self, path: &str) -> String {
-        let mut text = format!("{path}\0{}\0", self.old_start);
+    pub fn id(&self, change: &str) -> String {
+        let mut text = format!("{change}\0{}\0", self.old_start);
         for line in &self.lines {
             text.push(match line.kind {
                 LineKind::Context => ' ',

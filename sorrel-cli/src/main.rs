@@ -1492,6 +1492,23 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
 /// Unchanged lines shown around a change. Hunk ids depend on it.
 const DIFF_CONTEXT: usize = 3;
 
+fn change_kind(kind: PathChangeKind) -> &'static str {
+    match kind {
+        PathChangeKind::Added => "added",
+        PathChangeKind::Modified => "modified",
+        PathChangeKind::Deleted => "deleted",
+    }
+}
+
+/// What a hunk id is about. Emptying a file and deleting it have the same lines.
+fn hunk_scope(change: &sorrel_core::PathChange) -> String {
+    format!(
+        "{} {}",
+        change_kind(change.kind),
+        change.path.to_string_lossy()
+    )
+}
+
 /// What to record for selected hunks.
 struct SelectedHunks {
     /// The working files that were compared.
@@ -1509,7 +1526,7 @@ fn select_hunks(
     base_id: &ObjectId,
     ids: &[String],
 ) -> io::Result<SelectedHunks> {
-    let (current, _) = preview_worktree(preview, repo_id, None, &[], None)?;
+    let (current, unrecordable) = preview_worktree(preview, repo_id, None, &[], None)?;
     let base_files = to_io(read_snapshot_files(preview, base_id))?;
     let current_files = to_io(read_snapshot_files(preview, &current))?;
     let base_paths = to_io(validate_snapshot_restore(preview, base_id))?;
@@ -1529,12 +1546,13 @@ fn select_hunks(
         let (Some(old), Some(new)) = (text(&base_files), text(&current_files)) else {
             continue;
         };
-        let name = change.path.to_string_lossy();
+        let name = repo::display_path(&change.path);
+        let scope = hunk_scope(&change);
         let hunks = linediff::hunks(&old, &new, DIFF_CONTEXT);
         let selected: Vec<_> = hunks
             .iter()
             .filter(|hunk| {
-                let id = hunk.id(&name);
+                let id = hunk.id(&scope);
                 let wanted = ids.contains(&id);
                 missing.remove(id.as_str());
                 wanted
@@ -1554,6 +1572,15 @@ fn select_hunks(
         if replaces {
             return Err(io::Error::other(format!(
                 "{name} is part of a file that became a directory or the other way round; select the replaced path with --path",
+            )));
+        }
+        // Shown as a deletion, but there is something.
+        if let Some(entry) = unrecordable.iter().find(|entry| {
+            entry.path.starts_with(&change.path) || change.path.starts_with(&entry.path)
+        }) {
+            return Err(io::Error::other(format!(
+                "{name} cannot be recorded, because {} is there and a snapshot cannot hold it",
+                repo::display_path(&entry.path)
             )));
         }
         if selected.len() == hunks.len() {
@@ -1596,11 +1623,8 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
     for change in &diff.changes {
         let path = change.path.clone();
         let path_str = path.to_string_lossy().into_owned();
-        let kind = match change.kind {
-            PathChangeKind::Added => "added",
-            PathChangeKind::Modified => "modified",
-            PathChangeKind::Deleted => "deleted",
-        };
+        let kind = change_kind(change.kind);
+        let scope = hunk_scope(change);
 
         let old_bytes = base_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = current_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
@@ -1615,12 +1639,12 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
         ) {
             (Ok(old_text), Ok(new_text)) => {
                 let hunks = linediff::hunks(old_text, new_text, DIFF_CONTEXT);
-                let rendered = linediff::render_unified(&path_str, &hunks);
+                let rendered = linediff::render_unified(&scope, &hunks);
                 let hunks_json: Vec<Value> = hunks
                     .iter()
                     .map(|hunk| {
                         json!({
-                            "id": hunk.id(&path_str),
+                            "id": hunk.id(&scope),
                             "oldStart": hunk.old_start,
                             "oldLen": hunk.old_len,
                             "newStart": hunk.new_start,
