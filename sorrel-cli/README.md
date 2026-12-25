@@ -73,7 +73,9 @@ A snapshot holds files and directories whose names are valid UTF-8. `status`
 and `diff` list everything else in the workspace, such as symbolic links,
 sockets and names in another encoding, and still show all other changes. In JSON
 they are in `worktree.unrecordable` (`status`) and `unrecordable` (`diff`), each
-with a `path` and a `reason`: `invalid-name`, `symbolic-link` or `special-file`.
+with a `path`, an `escapedPath` that also shows bytes which are not valid UTF-8
+(`bad\xFF.txt`), and a `reason`: `invalid-name`, `symbolic-link` or
+`special-file`.
 `change create` without `--path` refuses while such an entry exists. Select other
 paths, rename or remove the entry, or ignore it in `.sorrelignore`.
 
@@ -81,8 +83,10 @@ paths, rename or remove the entry, or ignore it in `.sorrelignore`.
 
 If `merge --continue` recorded the merge but was stopped before it cleared the
 merge state, running it again finishes that step and reports
-`alreadyRecorded: true` in JSON. A secrets provider file with conflict markers
-does not block `merge --abort`.
+`alreadyRecorded: true` in JSON. A secrets provider file as the merge left it,
+with conflict markers, does not block `merge --abort`. One that was edited since
+must be readable or removed first, because it could name a secret file that
+aborting would delete.
 
 ## Workspace file selection
 
