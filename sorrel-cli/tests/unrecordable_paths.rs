@@ -131,6 +131,13 @@ fn terminal_output_escapes_text_that_reorders_a_file_name() {
         assert!(error.contains(r#""photo\u{202e}gpj.exe""#), "{error}");
         assert!(!error.contains('\u{202e}'), "{error}");
     }
+    let config = "secretRefs:\n  - id: \"db\u{202e}x\"\n    name: DB\n    provider: env\n    environment: dev\n";
+    std::fs::write(root.join("sorrel.secrets.yml"), config).unwrap();
+    let listed = ok(root, &["secret", "list"]);
+    assert!(
+        listed.contains(r"db\u{202e}x") && !listed.contains('\u{202e}'),
+        "{listed}"
+    );
     ok(root, &["lane", "create", "--name", "a\u{202e}b"]);
     assert!(!ok(root, &["lane", "list"]).contains('\u{202e}'));
     let (_, _, error) = sorrel(root, &["lane", "switch", "no\u{202e}lane"]);
@@ -147,6 +154,27 @@ fn a_fifo_in_place_of_an_ignore_file_is_reported() {
         .unwrap();
     assert!(made.success());
     let (success, _, error) = sorrel(root, &["status"]);
+    assert!(!success);
+    assert!(error.contains("must be a regular file"), "{error}");
+    std::fs::remove_file(root.join(".sorrelignore")).unwrap();
+
+    // Also while the merge looks for conflict markers.
+    std::fs::write(root.join("a.txt"), "base\n").unwrap();
+    ok(root, &["change", "create", "-m", "base"]);
+    ok(root, &["lane", "create", "--name", "other"]);
+    std::fs::write(root.join("a.txt"), "ours\n").unwrap();
+    ok(root, &["change", "create", "-m", "ours"]);
+    ok(root, &["lane", "switch", "other"]);
+    std::fs::write(root.join("a.txt"), "theirs\n").unwrap();
+    ok(root, &["change", "create", "-m", "theirs"]);
+    assert!(!sorrel(root, &["merge", "lane_main"]).0);
+    std::fs::write(root.join("a.txt"), "resolved\n").unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join(".sorrelignore"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (success, _, error) = sorrel(root, &["merge", "--continue"]);
     assert!(!success);
     assert!(error.contains("must be a regular file"), "{error}");
 }

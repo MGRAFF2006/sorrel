@@ -960,8 +960,6 @@ pub fn merge_in_progress_at(root: &Path) -> bool {
 /// On-disk record for an in-progress conflicted merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeState {
-    /// `merge --abort` started to restore the working tree.
-    pub aborting: bool,
     /// MergeResult object id (64-hex).
     pub merge_result: String,
     /// Lane id being merged into the active lane.
@@ -996,7 +994,6 @@ pub fn load_merge_state_record() -> io::Result<Option<MergeState>> {
         return Ok(None);
     }
     Ok(Some(MergeState {
-        aborting: value.get("aborting") == Some(&Value::Bool(true)),
         merge_result,
         lane: value
             .get("lane")
@@ -1054,7 +1051,6 @@ pub fn write_merge_state_record(state: &MergeState) -> io::Result<()> {
             "theirsSnapshot": state.theirs_snapshot,
             "workingSnapshot": state.working_snapshot,
             "message": state.message,
-            "aborting": state.aborting,
         }),
     )
 }
@@ -1071,7 +1067,6 @@ pub fn write_merge_state(merge_result_id: &str) -> io::Result<()> {
         theirs_snapshot: String::new(),
         working_snapshot: None,
         message: String::new(),
-        aborting: false,
     })
 }
 

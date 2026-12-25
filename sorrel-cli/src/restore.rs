@@ -1,16 +1,18 @@
 //! Changing the working tree from one snapshot to another so that a failure or
 //! a killed process never leaves a mixture of both.
 //!
-//! `.sorrel/RESTORE_STATE` names both snapshots while files change. The command
-//! commits by moving HEAD (or by recording the pending merge); after that the
-//! record is stale. If the command does not get that far, it or the next one
-//! puts the old files back. Files that match neither snapshot are kept.
+//! `.sorrel/RESTORE_STATE` records what stood at every affected path while files
+//! change. The command commits by moving HEAD, or by recording or removing the
+//! pending merge; after that the record is stale. If the command does not get
+//! that far, it or the next one puts back what was there, unrecorded work
+//! included. Files changed by anyone else since are kept.
 
 use crate::{repo, workspace};
 use serde::{Deserialize, Serialize};
 use sorrel_core::{
-    parse_object_id_hex, read_snapshot_files, replace_file, restore_snapshot_replacing,
-    undo_restore, validate_snapshot_restore, write_blob, FileObjectStore, ObjectId,
+    parse_object_id_hex, read_snapshot_files, record_originals, replace_file,
+    restore_snapshot_replacing, undo_restore, validate_snapshot_restore, write_blob,
+    FileObjectStore, ObjectId, Originals,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,6 +21,8 @@ use std::{
 };
 
 const RESTORE_STATE_FILE: &str = "RESTORE_STATE";
+/// Unrecorded contents that RESTORE_STATE refers to.
+const SAVED_DIR: &str = "restore-saved";
 const VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
@@ -26,13 +30,33 @@ const VERSION: u32 = 1;
 struct RestoreState {
     version: u32,
     command: String,
-    from: String,
     to: String,
-    head_before: Option<repo::Head>,
-    /// `None` when the command ends in a pending merge instead of a new HEAD.
-    head_after: Option<repo::Head>,
+    head: Option<repo::Head>,
+    end: End,
     /// Files written after `to`: path → blob.
-    files: BTreeMap<String, String>,
+    files: BTreeMap<PathBuf, String>,
+    originals: Originals,
+}
+
+/// What a command publishes once all files are in place.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum End {
+    /// This HEAD.
+    Head(repo::Head),
+    /// A pending merge.
+    MergeStarted,
+    /// That there is no pending merge any more.
+    MergeEnded,
+}
+
+impl End {
+    /// The HEAD `prepared` publishes.
+    pub fn head(prepared: &repo::PreparedTransition) -> io::Result<Self> {
+        let head = prepared.head().cloned();
+        head.map(Self::Head)
+            .ok_or_else(|| io::Error::other("the prepared transition does not set HEAD"))
+    }
 }
 
 /// File contents by workspace-relative path.
@@ -54,17 +78,27 @@ fn engine<T, E: std::fmt::Display>(result: Result<T, E>) -> io::Result<T> {
     result.map_err(|error| io::Error::other(error.to_string()))
 }
 
-fn scratch() -> io::Result<PathBuf> {
-    let path = repo::sorrel_dir().join("tmp");
+/// A directory of its own in `.sorrel/`, private because contents of private
+/// files pass through it.
+fn own_directory(name: &str) -> io::Result<PathBuf> {
+    let path = repo::sorrel_dir().join(name);
     fs::create_dir_all(&path)?;
-    if fs::symlink_metadata(&path)?.is_dir() {
-        Ok(path)
-    } else {
-        Err(io::Error::other(format!(
+    if !fs::symlink_metadata(&path)?.is_dir() {
+        return Err(io::Error::other(format!(
             "`{}` must be a directory, not a symlink",
             path.display()
-        )))
+        )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(path)
+}
+
+fn scratch() -> io::Result<PathBuf> {
+    own_directory("tmp")
 }
 
 /// Whether an earlier command stopped while it changed the working tree.
@@ -75,6 +109,14 @@ pub fn is_pending() -> bool {
 
 fn clear() -> io::Result<()> {
     match fs::remove_file(state_path()) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => remove_saved(),
+    }
+}
+
+/// Removes contents no record refers to.
+fn remove_saved() -> io::Result<()> {
+    match fs::remove_dir_all(repo::sorrel_dir().join(SAVED_DIR)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -102,12 +144,13 @@ pub fn recover() -> io::Result<Option<Undone>> {
         return Err(explain(io::Error::other("unsupported record version")));
     }
     let head = repo::load_head()?;
-    let committed = match &state.head_after {
-        Some(after) => state.head_before.as_ref() != Some(after) && head.as_ref() == Some(after),
-        None => repo::merge_in_progress(),
+    let committed = match &state.end {
+        End::Head(after) => state.head.as_ref() != Some(after) && head.as_ref() == Some(after),
+        End::MergeStarted => repo::merge_in_progress(),
+        End::MergeEnded => !repo::merge_in_progress(),
     };
     // Any other HEAD was published by a command that does not know the record.
-    if committed || head != state.head_before {
+    if committed || head != state.head {
         clear().map_err(explain)?;
         return Ok(None);
     }
@@ -124,14 +167,15 @@ fn undo(state: &RestoreState) -> io::Result<Vec<PathBuf>> {
     let files = state
         .files
         .iter()
-        .map(|(path, id)| Ok((PathBuf::from(path), engine(parse_object_id_hex(id))?)))
+        .map(|(path, id)| Ok((path.clone(), engine(parse_object_id_hex(id))?)))
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     engine(undo_restore(
         &store,
         Path::new("."),
-        &engine(parse_object_id_hex(&state.from))?,
+        &state.originals,
         &engine(parse_object_id_hex(&state.to))?,
         &files,
+        &repo::sorrel_dir().join(SAVED_DIR),
         &scratch()?,
     ))
 }
@@ -144,35 +188,64 @@ pub fn switch(
     to: &ObjectId,
     prepared: repo::PreparedTransition,
 ) -> io::Result<()> {
-    let after = prepared.head().cloned();
+    let end = End::head(&prepared)?;
     let files = BTreeMap::new();
-    transition(store, command, (from, to), &files, after, || {
+    transition(store, command, (from, to), &files, end, || {
         repo::publish_prepared(prepared)
     })
 }
 
 /// Restores `to` over `from`, writes `files` and calls `commit`, which must
-/// publish `head_after`, or record a pending merge if that is `None`. If any of
-/// it fails, the working tree is put back.
+/// publish what `end` says. If any of it fails, the working tree is put back.
 pub fn transition(
     store: &FileObjectStore,
     command: &str,
     (from, to): (&ObjectId, &ObjectId),
     files: &Contents,
-    head_after: Option<repo::Head>,
+    end: End,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if let Some(layout) = workspace::current() {
-        workspace::validate_snapshot_secrets(layout, store, to)?;
+    // Returning to HEAD, whose own rules the caller checked, replaces those in
+    // the directory.
+    if !matches!(end, End::MergeEnded) {
+        if let Some(layout) = workspace::current() {
+            workspace::validate_snapshot_secrets(layout, store, to)?;
+        }
     }
-    let plan = Restore::plan(store, from, to, false)?;
+    let plan = Restore::plan(store, from, to)?;
     let known = engine(validate_snapshot_restore(store, from))?;
     for path in files.keys().filter(|path| !known.contains(*path)) {
         if fs::symlink_metadata(path).is_ok() {
             return Err(would_overwrite(path));
         }
     }
-    let apply = || {
+    let mut blobs = BTreeMap::new();
+    for (path, content) in files {
+        blobs.insert(path.clone(), engine(write_blob(store, content))?.id);
+    }
+    remove_saved()?;
+    let originals = engine(record_originals(
+        store,
+        Path::new("."),
+        from,
+        to,
+        &blobs,
+        &own_directory(SAVED_DIR)?,
+    ))?;
+    let state = RestoreState {
+        version: VERSION,
+        command: command.to_owned(),
+        to: to.to_hex(),
+        head: repo::load_head()?,
+        end,
+        files: blobs
+            .into_iter()
+            .map(|(path, id)| (path, id.to_hex()))
+            .collect(),
+        originals,
+    };
+    repo::write_json_atomic(&state_path(), &serde_json::to_value(&state)?)?;
+    let applied = (|| {
         plan.run(store)?;
         let scratch = scratch()?;
         for (path, content) in files {
@@ -182,32 +255,8 @@ pub fn transition(
             engine(replace_file(path, content, None, &scratch))?;
         }
         commit()
-    };
-    if from == to && files.is_empty() {
-        return apply();
-    }
-
-    let mut blobs = BTreeMap::new();
-    for (path, content) in files {
-        let name = path
-            .to_str()
-            .ok_or_else(|| io::Error::other("a recorded path is not valid UTF-8"))?;
-        blobs.insert(
-            name.to_owned(),
-            engine(write_blob(store, content))?.id.to_hex(),
-        );
-    }
-    let state = RestoreState {
-        version: VERSION,
-        command: command.to_owned(),
-        from: from.to_hex(),
-        to: to.to_hex(),
-        head_before: repo::load_head()?,
-        head_after,
-        files: blobs,
-    };
-    repo::write_json_atomic(&state_path(), &serde_json::to_value(&state)?)?;
-    match apply() {
+    })();
+    match applied {
         Ok(()) => {
             // Stale from here on; the next command drops it if this fails.
             let _ = clear();
@@ -261,39 +310,36 @@ fn would_overwrite(path: &Path) -> io::Error {
 }
 
 /// A checked restore. Making the plan changes nothing.
-pub struct Restore {
+struct Restore {
     target: ObjectId,
+    /// Directories it needs.
+    needed: BTreeSet<PathBuf>,
     removed: BTreeSet<PathBuf>,
     replaced_directories: Vec<PathBuf>,
 }
 
 impl Restore {
-    /// Plans to restore `target`, which the caller checked for secrets, over `current`, deleting paths only the latter
-    /// has. Refuses to touch anything else, except that `again` accepts files
-    /// an earlier, interrupted run of the same restore already wrote.
-    pub fn plan(
-        store: &FileObjectStore,
-        current: &ObjectId,
-        target: &ObjectId,
-        again: bool,
-    ) -> io::Result<Self> {
+    /// Plans to restore `target`, which the caller checked for secrets, over
+    /// `current`, deleting paths only the latter has. Refuses to touch anything
+    /// else.
+    fn plan(store: &FileObjectStore, current: &ObjectId, target: &ObjectId) -> io::Result<Self> {
         // Validate the complete object graph before removing any existing file.
         let current_paths = engine(validate_snapshot_restore(store, current))?;
         let target_paths = engine(validate_snapshot_restore(store, target))?;
+        if ignores_case()? {
+            if let Some((first, second)) = same_ignoring_case(&target_paths) {
+                return Err(io::Error::other(format!(
+                    "this filesystem cannot hold both {} and {}",
+                    repo::display_path(first),
+                    repo::display_path(second)
+                )));
+            }
+        }
         let current_files = engine(read_snapshot_files(store, current))?;
         let target_files = engine(read_snapshot_files(store, target))?;
-        let already_written = |path: &Path| {
-            again
-                && target_files
-                    .get(path)
-                    .is_some_and(|content| fs::read(path).is_ok_and(|found| found == *content))
-        };
-        let already_directory =
-            |path: &Path| again && target_paths.contains(path) && !target_files.contains_key(path);
         let removed: BTreeSet<_> = current_files
             .keys()
             .filter(|path| !target_files.contains_key(*path))
-            .filter(|path| !(path.is_dir() && already_directory(path)))
             .cloned()
             .collect();
         let mut replaced_directories = Vec::new();
@@ -309,8 +355,7 @@ impl Restore {
                     Ok(metadata)
                         if !metadata.is_dir()
                             && ancestor != path
-                            && !removed.contains(ancestor)
-                            && !already_written(ancestor) =>
+                            && !removed.contains(ancestor) =>
                     {
                         return Err(io::Error::other(format!(
                             "restore path is blocked by {}",
@@ -332,8 +377,7 @@ impl Restore {
                     Ok(metadata)
                         if ancestor == path
                             && current_files.contains_key(path)
-                            && !metadata.is_file()
-                            && !already_directory(path) =>
+                            && !metadata.is_file() =>
                     {
                         return Err(io::Error::other(format!(
                             "tracked file is blocked by {}",
@@ -356,10 +400,7 @@ impl Restore {
                     validate_directory_replacement(path, &removed, &current_paths)?;
                     replaced_directories.push(path.clone());
                 }
-                Ok(metadata)
-                    if !metadata.is_file()
-                        || !(current_files.contains_key(path) || already_written(path)) =>
-                {
+                Ok(metadata) if !metadata.is_file() || !current_files.contains_key(path) => {
                     return Err(would_overwrite(path));
                 }
                 Ok(metadata) => {
@@ -387,13 +428,17 @@ impl Restore {
 
         Ok(Self {
             target: *target,
+            needed: target_paths
+                .into_iter()
+                .filter(|path| !target_files.contains_key(path))
+                .collect(),
             removed,
             replaced_directories,
         })
     }
 
     /// Never modifies `.sorrel/` except for its temporary files.
-    pub fn run(&self, store: &FileObjectStore) -> io::Result<()> {
+    fn run(&self, store: &FileObjectStore) -> io::Result<()> {
         for path in &self.removed {
             match fs::remove_file(path) {
                 Ok(()) => {}
@@ -404,7 +449,7 @@ impl Restore {
                     ) => {}
                 Err(error) => return Err(error),
             }
-            remove_empty_parent_dirs(path)?;
+            remove_empty_parent_dirs(path, &self.needed)?;
         }
         for path in &self.replaced_directories {
             remove_empty_directory_tree(path)?;
@@ -455,19 +500,54 @@ fn remove_empty_directory_tree(path: &Path) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-/// Removes empty parent directories of `path` up to (but not including) `.`.
-fn remove_empty_parent_dirs(path: &Path) -> io::Result<()> {
+/// Removes empty parent directories of `path` up to `.` or one that is `needed`,
+/// which keeps its permissions that way.
+fn remove_empty_parent_dirs(path: &Path, needed: &BTreeSet<PathBuf>) -> io::Result<()> {
     let mut current = path.parent();
     while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") || needed.contains(dir) {
             break;
         }
         match fs::remove_dir(dir) {
             Ok(()) => current = dir.parent(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            // Directory not empty or not removable — stop walking up.
+            // Not empty or not removable: stop walking up.
             Err(_) => break,
         }
     }
     Ok(())
+}
+
+/// Whether the workspace is on a filesystem that ignores case in file names.
+fn ignores_case() -> io::Result<bool> {
+    let other_case = repo::SORREL_DIR.to_uppercase();
+    match fs::symlink_metadata(other_case) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Two paths that name the same file where case is ignored.
+fn same_ignoring_case(paths: &BTreeSet<PathBuf>) -> Option<(&Path, &Path)> {
+    let mut seen = BTreeMap::new();
+    paths.iter().find_map(|path| {
+        seen.insert(path.to_string_lossy().to_lowercase(), path.as_path())
+            .map(|first| (first, path.as_path()))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_paths_that_differ_only_in_case() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let found = paths(&["a/Readme.md", "a/b", "a/readme.md"]);
+        assert_eq!(
+            same_ignoring_case(&found),
+            Some((Path::new("a/Readme.md"), Path::new("a/readme.md")))
+        );
+        assert_eq!(same_ignoring_case(&paths(&["A/x", "a.x", "a"])), None);
+    }
 }

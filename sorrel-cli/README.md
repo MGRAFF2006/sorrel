@@ -642,20 +642,27 @@ checkpoint overwrite, deletion, or automatic history pruning in this version.
 
 ### If a command stops while it changes files
 
-Lane switch, pull, merge, Git import and sync, checkpoint restore and undo all
-change working files first and publish HEAD (or the pending merge) last. If
-writing a file or publishing fails, the command puts the old files back before it
-reports the error. If the process is killed, the next command does that and says
-so on stderr; JSON on stdout is unaffected.
+Lane switch, pull, merge and its abort, Git import and sync, checkpoint restore
+and undo all change working files first and publish HEAD, or the start or end of a
+merge, last. If writing a file or publishing fails, the command puts back what
+was there before it reports the error. That includes unrecorded work which
+`--force` or an abort would have given up, and Unix file permissions.
+
+If the process is killed, the next command does this and says so on stderr.
+Commands that only show something, such as `status`, `diff` and `log`, then go
+on. All others stop there with an error and do nothing else, because they were
+given for other files. Look at `sorrel status` and run them again.
 
 Each file is replaced in one step, so it has either its old or its new content.
 A path with any other content was changed by someone else since: it is left alone
-and named in the message. `.sorrel/RESTORE_STATE` holds what is needed for this.
-If undoing keeps failing, the message says what to fix; deleting that file keeps
-the working files exactly as they are.
+and named in the message. `.sorrel/RESTORE_STATE` holds what is needed for this,
+with copies of unrecorded contents in the private `.sorrel/restore-saved/`; both
+are removed when the command is through. If undoing keeps failing, the message
+says what to fix; deleting `RESTORE_STATE` keeps the working files exactly as
+they are.
 
-An interrupted `merge --abort` is finished by running it again. Until then
-`merge --continue` refuses, so a half-restored tree cannot be recorded.
+On a filesystem that ignores case, a snapshot with two paths that differ only in
+case is refused before anything changes.
 
 This covers failed writes and killed processes. After a power loss or a crash of
 the operating system, file contents that had not reached the disk can be missing.

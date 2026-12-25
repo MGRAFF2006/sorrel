@@ -213,8 +213,10 @@ pub fn validate_workspace_snapshot_secrets(
 
 /// Like [`validate_workspace_snapshot_secrets`], for undoing a merge, which
 /// removes files of the tentative `snapshot`. The merge may have changed the
-/// provider configuration or left it unparseable, so what `recorded`, the
-/// snapshot to return to, names as protected counts as well. Only files that
+/// provider configuration, so what `recorded`, the snapshot to return to, names
+/// as protected counts as well. `conflicted` holds the content with conflict
+/// markers the merge wrote; only a configuration that is still exactly that may
+/// be unparseable, since any other could hide a protected file. Only files that
 /// exist can be lost; the others do not matter.
 pub fn validate_workspace_snapshot_secrets_during_merge(
     store: &impl ObjectStore,
@@ -222,6 +224,7 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
     snapshot: &ObjectId,
     secret_registry: &Path,
     recorded: &ObjectId,
+    conflicted: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> SnapshotResult<()> {
     let root = root.as_ref();
     let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
@@ -229,10 +232,10 @@ pub fn validate_workspace_snapshot_secrets_during_merge(
     let recorded = read_tree(store, &read_snapshot(store, recorded)?.root_tree.id)?;
     for name in PROVIDER_CONFIGS {
         if let Some(bytes) = read_optional(&root.join(name))? {
-            // Conflict markers make it unparseable. Anything else that is wrong
-            // with it could hide a protected file.
-            if let Ok(config) = parse_provider_config(&root.join(name), &bytes) {
-                selection.protect_providers(Path::new(name), &config)?;
+            match parse_provider_config(&root.join(name), &bytes) {
+                Ok(config) => selection.protect_providers(Path::new(name), &config)?,
+                Err(_) if conflicted.get(Path::new(name)) == Some(&bytes) => {}
+                Err(error) => return Err(error),
             }
         }
         let entry = recorded

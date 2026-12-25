@@ -115,10 +115,11 @@ and checkpoint registries without a format migration. Checkpoints name recorded
 snapshots; restore and undo refuse dirty work or pending merges, preflight the
 restore and publication, and compare saved ref state before publishing. Undo
 records a new transition and retains later history. Commands that change working
-files record both snapshots in `.sorrel/RESTORE_STATE` first and publish HEAD
-last. If they fail or are killed before that, the old files are put back, except
-for paths that match neither snapshot. Recovery does not capture unfinished or
-ignored files and does not cover power loss.
+files first record what stands at every affected path in `.sorrel/RESTORE_STATE`,
+and publish HEAD, or the start or end of a merge, last. If they fail or are killed
+before that, the old files are put back, unrecorded work included, except where
+someone else changed a path since. After undoing what a killed command did, the
+next one goes on only if it just shows something. Power loss is not covered.
 Unknown format versions fail closed.
 There is no general migration framework yet, so alpha workspaces and Hub data
 must be backed up before upgrading.

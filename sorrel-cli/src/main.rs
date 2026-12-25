@@ -653,6 +653,20 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
             "Git bridge commands are unavailable in linked workspaces; use the default directory",
         ));
     }
+    let locks = !matches!(
+        &cli.command,
+        Commands::Workflow { .. } | Commands::Path { .. }
+    ) && !matches!(
+        &cli.command,
+        Commands::Secret {
+            command: sorrel_cli::secret_cmd::SecretCommand::Run(_)
+        }
+    );
+    if !locks && restore::is_pending() {
+        // These run without the lock, but need whole files too.
+        let _lock = repo::WorkspaceLock::acquire(&workspace::common_dir())?;
+        undo_interrupted_change(&cli.command)?;
+    }
     if let Commands::Secret {
         command: sorrel_cli::secret_cmd::SecretCommand::Run(args),
     } = cli.command
@@ -673,8 +687,13 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     }
 
     let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
-    // `secret get --reveal` prints the value itself.
-    let is_secret = matches!(&cli.command, Commands::Secret { .. });
+    // Prints the value itself.
+    let reveals_secret = matches!(
+        &cli.command,
+        Commands::Secret {
+            command: sorrel_cli::secret_cmd::SecretCommand::Get(args)
+        } if args.reveal
+    );
     let output = execute(cli.command)?;
     let code = if is_workflow {
         workflow_cmd::exit_code(&output)
@@ -686,7 +705,7 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         write_json(io::stdout().lock(), &output.json)?;
     } else {
         let mut stdout = io::stdout().lock();
-        if is_secret {
+        if reveals_secret {
             writeln!(stdout, "{}", output.human)?;
         } else {
             writeln!(stdout, "{}", neutralize_message(&output.human))?;
@@ -695,11 +714,41 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
-fn undo_interrupted_change() -> io::Result<()> {
-    if let Some(undone) = restore::recover()? {
-        eprintln!("note: {undone}");
+/// Whether a command only shows things, so that it can go on after an
+/// interrupted change was undone. Others were given for other files.
+fn only_shows(command: &Commands) -> bool {
+    match command {
+        Commands::Status
+        | Commands::Diff(_)
+        | Commands::Log(_)
+        | Commands::Path { .. }
+        | Commands::Operation { .. }
+        | Commands::Run { .. } => true,
+        Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
+        Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
+        Commands::Change { command } => matches!(command, ChangeCommand::List),
+        Commands::Lane { command } => matches!(command, LaneCommand::List),
+        Commands::Stack { command } => {
+            matches!(command, StackCommand::List | StackCommand::Show(_))
+        }
+        Commands::Grant { command } => matches!(command, GrantCommand::List),
+        Commands::Remote { command } => matches!(command, RemoteCommand::List),
+        _ => false,
     }
-    Ok(())
+}
+
+/// Undoes what an interrupted command did to the files. Call with the lock.
+fn undo_interrupted_change(command: &Commands) -> io::Result<()> {
+    let Some(undone) = restore::recover()? else {
+        return Ok(());
+    };
+    if only_shows(command) {
+        eprintln!("note: {}", neutralize_message(&undone.to_string()));
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{undone}. Nothing else was done; look at `sorrel status`, then run this command again"
+    )))
 }
 
 fn execute(command: Commands) -> io::Result<CommandOutput> {
@@ -754,11 +803,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         None
     };
     if workspace_lock.is_some() {
-        undo_interrupted_change()?;
-    } else if restore::is_pending() {
-        // This command runs without the lock; it still needs whole files.
-        let _lock = repo::WorkspaceLock::acquire(&root)?;
-        undo_interrupted_change()?;
+        undo_interrupted_change(&command)?;
     }
     if let Some(args) = first_git_import {
         if preflight_under_lock {
@@ -2247,6 +2292,12 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         "git import",
         None,
     )?;
+    // Commits of other mirrors stay known. A damaged map has none to keep.
+    let mut git_to_snapshot = match load_git_sha_map() {
+        Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+        known => known.unwrap_or_default(),
+    };
+    git_to_snapshot.extend(imported.git_to_snapshot.clone());
     let map_value = json!({
         "schemaVersion": PROTOCOL_VERSION,
         "kind": "GitImportMap",
@@ -2263,19 +2314,18 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
                 })
             })
             .collect::<Vec<_>>(),
-        "gitToSnapshot": imported
-            .git_to_snapshot
+        "gitToSnapshot": git_to_snapshot
             .iter()
             .map(|(sha, id)| (sha.clone(), Value::String(id.to_hex())))
             .collect::<serde_json::Map<String, Value>>(),
     });
-    let head_after = prepared.head().cloned();
+    let end = restore::End::head(&prepared)?;
     restore::transition(
         &store,
         "git import",
         (&previous, &imported.head_snapshot),
         &BTreeMap::new(),
-        head_after,
+        end,
         || {
             for commit in &imported.commits {
                 repo::append_changes_index(&repo::ChangesIndexEntry {
@@ -2800,16 +2850,16 @@ fn park_git_lane(
     repo::ensure_heads_migrated()?;
 
     let lanes = repo::list_registry_entries(repo::LANES_DIR)?;
-    let named = |name: &str| {
-        lanes
+    let field =
+        |lane: &Value, key: &str, value: &str| lane.get(key).and_then(Value::as_str) == Some(value);
+    while lanes.iter().any(|lane| field(lane, "name", &name)) {
+        // Refuses a damaged or ambiguous record, which could name another lane.
+        let id = repo::resolve_lane(&name)?;
+        let id = id.as_str();
+        let entry = lanes
             .iter()
-            .find(|lane| lane.get("name").and_then(Value::as_str) == Some(name))
-    };
-    while let Some(entry) = named(&name) {
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| io::Error::other(format!("the record of lane {name:?} has no id")))?;
+            .find(|lane| field(lane, "id", id))
+            .ok_or_else(|| io::Error::other(format!("lane {name:?} has no record")))?;
         let head = repo::load_lane_head(id)?
             .map(|hex| to_io(parse_object_id_hex(&hex)))
             .transpose()?;
@@ -2966,8 +3016,10 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    let (merge_snapshot, left_in_place, mut state) = match plan_merge_abort(&store, &head_snapshot)?
-    {
+    let (merge_snapshot, left_in_place, conflicted) = match plan_merge_abort(
+        &store,
+        &head_snapshot,
+    )? {
         AbortPlan::HeadMoved { ours } => {
             // Recording or switching lanes moved HEAD after the merge started;
             // the working tree now belongs to that HEAD, so only drop the
@@ -2993,8 +3045,8 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         AbortPlan::Restore {
             from,
             left_in_place,
-            state,
-        } => (from, left_in_place, state),
+            conflicted,
+        } => (from, left_in_place, conflicted),
     };
     // Removing merge-added paths must not delete a file that is now a
     // protected secret provider.
@@ -3004,8 +3056,12 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
         &head_snapshot,
+        &conflicted,
     )
     .map_err(|error| match error {
+        SnapshotError::WorkspaceConfiguration { .. } => io::Error::other(format!(
+            "{error}; it could name a secret file that aborting would delete, so correct that and abort again"
+        )),
         SnapshotError::TrackedSecret { path } => io::Error::other(format!(
             "aborting would delete {}, which is now a protected secret file; move it out of the workspace, abort again and put it back",
             repo::display_path(&path)
@@ -3015,19 +3071,14 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     if let Some(layout) = workspace::current() {
         workspace::validate_recorded_secrets(layout, &store, &head_snapshot)?;
     }
-    let plan = restore::Restore::plan(&store, &merge_snapshot, &head_snapshot, state.aborting)?;
-    // From here on the files are no longer the merge, so `--continue` refuses.
-    if !state.aborting {
-        state.aborting = true;
-        repo::write_merge_state_record(&state)?;
-    }
-    plan.run(&store).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("{error}; fix the cause and run `sorrel merge --abort` again to finish"),
-        )
-    })?;
-    repo::clear_merge_state()?;
+    restore::transition(
+        &store,
+        "merge --abort",
+        (&merge_snapshot, &head_snapshot),
+        &BTreeMap::new(),
+        restore::End::MergeEnded,
+        repo::clear_merge_state,
+    )?;
 
     let mut human = format!(
         "Merge aborted; restored working tree to {}",
@@ -3062,7 +3113,8 @@ enum AbortPlan {
     Restore {
         from: ObjectId,
         left_in_place: Vec<String>,
-        state: repo::MergeState,
+        /// What the merge wrote for conflicted paths.
+        conflicted: restore::Contents,
     },
 }
 
@@ -3125,11 +3177,12 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     if ours != *head_snapshot {
         return Ok(AbortPlan::HeadMoved { ours });
     }
+    let (_, conflicted) = conflict_files(store, &result)?;
     if let Some(working) = working {
         return Ok(AbortPlan::Restore {
             from: working,
             left_in_place: Vec::new(),
-            state,
+            conflicted,
         });
     }
 
@@ -3195,7 +3248,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     Ok(AbortPlan::Restore {
         from: *head_snapshot,
         left_in_place,
-        state,
+        conflicted,
     })
 }
 
@@ -3232,11 +3285,6 @@ fn merge_continue_output(resolved: &[PathBuf]) -> io::Result<CommandOutput> {
         io::Error::other("no merge in progress (`.sorrel/MERGE_STATE` not found)")
     })?;
 
-    if state.aborting {
-        return Err(io::Error::other(
-            "`sorrel merge --abort` was interrupted while it restored files; run it again to finish",
-        ));
-    }
     if state.ours_snapshot.is_empty() || state.theirs_snapshot.is_empty() {
         return Err(io::Error::other(
             "MERGE_STATE is missing ours/theirs snapshots; abort and re-merge",
@@ -3453,8 +3501,13 @@ fn conflict_marker_paths() -> io::Result<Vec<String>> {
             if name == repo::SORREL_DIR || name == ".git" {
                 continue;
             }
-            if path.is_dir() {
+            // Not through links, and never a FIFO, which would block.
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
                 walk(&path, out)?;
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let Ok(bytes) = fs::read(&path) else {
@@ -3582,9 +3635,8 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
 
     let Some(result_snapshot) = merge_result.merged_snapshot else {
         // Clean changes first, then the conflict markers; HEAD stays at ours.
-        let (paths, files) = conflict_files(&store, &merge_result, &base_id, &ours_id, &theirs_id)?;
+        let (paths, files) = conflict_files(&store, &merge_result)?;
         let state = repo::MergeState {
-            aborting: false,
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
             base_snapshot: base_id.to_hex(),
@@ -3598,7 +3650,7 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             "merge",
             (&ours_id, &working_snapshot),
             &files,
-            None,
+            restore::End::MergeStarted,
             || repo::write_merge_state_record(&state),
         )?;
 
@@ -3667,19 +3719,15 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
 /// Returns the sorted conflicted paths of `merge_result` and the content to
 /// write for them into a working tree that has the clean merged changes.
 ///
-/// Content/add-add conflicts get
-/// `merge3` marker output, modify/delete keeps whichever side still has the
-/// file, and binary conflicts keep ours untouched.
+/// Content/add-add conflicts get `merge3` marker output, modify/delete keeps
+/// whichever side still has the file, and binary conflicts keep ours untouched.
 fn conflict_files(
     store: &FileObjectStore,
     merge_result: &sorrel_core::MergeResult,
-    base_id: &ObjectId,
-    ours_id: &ObjectId,
-    theirs_id: &ObjectId,
 ) -> io::Result<(Vec<String>, restore::Contents)> {
-    let base_files = to_io(read_snapshot_files(store, base_id))?;
-    let ours_files = to_io(read_snapshot_files(store, ours_id))?;
-    let theirs_files = to_io(read_snapshot_files(store, theirs_id))?;
+    let base_files = to_io(read_snapshot_files(store, &merge_result.base_snapshot))?;
+    let ours_files = to_io(read_snapshot_files(store, &merge_result.ours_snapshot))?;
+    let theirs_files = to_io(read_snapshot_files(store, &merge_result.theirs_snapshot))?;
     let empty: Vec<u8> = Vec::new();
 
     let mut paths = Vec::new();
