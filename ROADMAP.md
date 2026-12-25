@@ -54,8 +54,8 @@ state of proposals and checks.
 
 Add stacked-change append/amend/restack/submit and show affected dependent
 reviews. Materialize inspectable context slices pinned to snapshots, reporting
-unresolved imports and exclusions before bidirectional slice sync. Add log
-following, authorized streaming and cancellation.
+unresolved imports and exclusions before bidirectional slice sync. Add
+authorized streaming of run logs to the Hub.
 
 ## 5. Expand into a dependable team product
 

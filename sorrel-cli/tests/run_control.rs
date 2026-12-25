@@ -1,0 +1,168 @@
+//! Following and cancelling runs while they go on.
+#![cfg(unix)]
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn sorrel(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sorrel"));
+    command
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let args = [args, &["--json"]].concat();
+    let output = sorrel(root, &args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn wait_for<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < deadline, "no {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A workspace where `command` runs as job `test`, and the id of the run once
+/// the job has created the file `started`.
+fn start(command: &str) -> (TempDir, Child, String) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    let job = serde_json::to_string(&format!("touch started; {command}")).unwrap();
+    let workflow = format!("jobs:\n  test:\n    command: {job}\n");
+    fs::write(root.join("sorrel.workflow.yml"), workflow).unwrap();
+    fs::write(root.join(".sorrelignore"), "started\npid\ngo\n").unwrap();
+    ok(root, &["change", "create", "-m", "base"]);
+    let run = sorrel(root, &["workflow", "run", "test", "--json"]);
+    let run = { run }.spawn().unwrap();
+    wait_for("start", || root.join("started").exists().then_some(()));
+    let runs = ok(root, &["run", "list"]);
+    assert_eq!(runs["runs"][0]["status"], "running");
+    let id = runs["runs"][0]["id"].as_str().unwrap().to_owned();
+    (dir, run, id)
+}
+
+fn result(run: Child) -> (Output, Value) {
+    let output = run.wait_with_output().unwrap();
+    let json = serde_json::from_slice(&output.stdout).unwrap();
+    (output, json)
+}
+
+fn is_alive(pid: &str) -> bool {
+    let status = Command::new("sh")
+        .args(["-c", &format!("kill -0 {pid}")])
+        .stderr(Stdio::null())
+        .status();
+    status.unwrap().success()
+}
+
+#[test]
+fn output_can_be_followed_while_a_job_runs() {
+    let (dir, run, id) = start("echo one; while [ ! -f go ]; do sleep 0.05; done; echo two >&2");
+    let root = dir.path();
+    let mut follow = sorrel(root, &["run", "logs", "--follow", "--json"])
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(follow.stdout.take().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    assert_eq!(events.next().unwrap()["type"], "started");
+    assert_eq!(events.next().unwrap()["chunk"], "one\n");
+    // Neither keeps others from working.
+    ok(root, &["status"]);
+    let so_far = ok(root, &["run", "logs", &id]);
+    assert_eq!(so_far["status"], "running");
+    assert_eq!(so_far["events"].as_array().unwrap().len(), 2);
+
+    fs::write(root.join("go"), "").unwrap();
+    let two = events.next().unwrap();
+    assert_eq!(
+        (&two["stream"], &two["chunk"]),
+        (&"stderr".into(), &"two\n".into())
+    );
+    assert_eq!(events.next().unwrap()["status"], "completed");
+    assert!(events.next().is_none());
+    assert!(follow.wait().unwrap().success());
+    let (_, json) = result(run);
+    assert_eq!(json["job"]["stdout"], "one\n");
+    assert_eq!(
+        ok(root, &["run", "show", &id])["run"]["status"],
+        "completed"
+    );
+}
+
+#[test]
+fn a_run_can_be_cancelled_with_all_its_processes() {
+    let (dir, run, id) = start("sleep 300 & echo $! > pid; wait");
+    let root = dir.path();
+    let pid = wait_for("pid", || {
+        fs::read_to_string(root.join("pid"))
+            .ok()
+            .filter(|pid| pid.ends_with('\n'))
+    });
+    assert!(is_alive(pid.trim()));
+    assert_eq!(ok(root, &["run", "cancel", &id])["status"], "cancelled");
+    let (output, json) = result(run);
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(json["status"], "cancelled");
+    wait_for("end of the process", || {
+        (!is_alive(pid.trim())).then_some(())
+    });
+    // It is no result of the files, and there is nothing left to cancel.
+    let handoff = ok(root, &["handoff", "create", "--task", "x"]);
+    assert_eq!(handoff["handoff"]["verification"], Value::Array(vec![]));
+    let again = sorrel(root, &["run", "cancel", &id]).output().unwrap();
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("it is cancelled"));
+}
+
+#[test]
+fn an_interrupt_ends_the_job_and_its_record() {
+    let (dir, run, id) = start("exec sleep 300");
+    let status = Command::new("sh")
+        .args(["-c", &format!("kill -s INT {}", run.id())])
+        .status();
+    assert!(status.unwrap().success());
+    let (_, json) = result(run);
+    assert_eq!(json["status"], "cancelled");
+    let shown = ok(dir.path(), &["run", "show", &id]);
+    assert_eq!(shown["run"]["status"], "cancelled");
+}
+
+#[test]
+fn a_run_whose_process_is_gone_is_not_shown_as_running() {
+    let (dir, mut run, id) = start("while [ ! -f go ]; do sleep 0.05; done");
+    let root = dir.path();
+    run.kill().unwrap();
+    run.wait().unwrap();
+    assert_eq!(
+        ok(root, &["run", "show", &id])["run"]["status"],
+        "interrupted"
+    );
+    let follow = sorrel(root, &["run", "logs", &id, "--follow"])
+        .output()
+        .unwrap();
+    assert!(!follow.status.success());
+    assert!(String::from_utf8_lossy(&follow.stderr).contains("without a result"));
+    fs::write(root.join("go"), "").unwrap();
+}

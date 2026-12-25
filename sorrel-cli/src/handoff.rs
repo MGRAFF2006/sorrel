@@ -385,6 +385,9 @@ fn verification() -> io::Result<Vec<Verification>> {
     let mut found = Vec::new();
     // Newest first.
     for run in run_log::testing_head()? {
+        if run.status == "cancelled" {
+            continue;
+        }
         // Only the same job again replaces an earlier result.
         let job = (
             run.workflow_id.clone(),

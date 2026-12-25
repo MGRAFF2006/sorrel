@@ -243,14 +243,15 @@ jobs:
     assert_eq!(logs["command"], "run logs");
     assert!(!logs["events"].as_array().unwrap().is_empty());
 
+    // Following a finished run shows all of it.
     let follow = Command::cargo_bin("sorrel")
         .expect("sorrel binary is available")
         .current_dir(root)
         .args(["run", "logs", run_id, "--follow"])
         .output()
         .expect("follow command runs");
-    assert!(!follow.status.success());
-    assert!(String::from_utf8_lossy(&follow.stderr).contains("following is not implemented"));
+    assert!(follow.status.success());
+    assert!(String::from_utf8_lossy(&follow.stdout).contains("finished status=completed exit=0"));
 }
 
 #[test]

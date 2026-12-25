@@ -32,6 +32,7 @@ build of `main`.
 | MCP tools for agents (`sorrel mcp`) | — | ✓ |
 | Workflow runs name the snapshot they tested; secret denials name the missing approval | — | ✓ |
 | Proposals with comments, checks and blockers in the CLI (`proposal list`, `proposal show`) | — | ✓ |
+| Following and cancelling workflow runs (`run logs --follow`, `run cancel`) | — | ✓ |
 | Handoffs pinned to recorded and tested work (`handoff`) | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
@@ -203,7 +204,7 @@ actual native grants. Authority-chain signatures remain unverified.
 | **App embedding** | Desktop and mobile ship as thin Hub companions only; neither embeds Core or operates a local workspace until the stable embedding surface exists. Desktop remote-Hub selection, keychain use, and deep links are not yet shipped. |
 | **Hub secret backend** | Optional hosted / BYO provider binding (Phase 4) not shipped; local keyring/dotenv remain default. |
 | **devenv task mapping** | Prefer devenv when present; full `sorrel.workflow.yml` → devenv tasks shim and remote runners are still thin. |
-| **Run log follow / Hub stream** | Local `.sorrel/runs/` + `run show\|logs` shipped; unsupported `--follow` requests now fail explicitly, and Hub streaming is not implemented. |
+| **Hub run stream** | Runs can be followed and cancelled where they run (`run logs --follow`, `run cancel`); streaming their logs to the Hub is not implemented. |
 
 ## Module map
 

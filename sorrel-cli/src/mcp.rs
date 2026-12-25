@@ -340,7 +340,8 @@ const TOOLS: &[Tool] = &[
         name: "run_list",
         command: &["run", "list"],
         effect: Effect::Reads,
-        description: "Earlier workflow runs with their results. testedHead tells whether a run \
+        description:
+            "Running and earlier workflow runs with their results. testedHead tells whether a run \
                       tested exactly the files that are recorded now.",
         arguments: &[],
     },
@@ -348,7 +349,14 @@ const TOOLS: &[Tool] = &[
         name: "run_logs",
         command: &["run", "logs"],
         effect: Effect::Reads,
-        description: "Output of an earlier workflow run, with secrets removed.",
+        description: "Output of a workflow run, so far if it is running, with secrets removed.",
+        arguments: &[argument("run", "", Kind::Operand, "Run id from run_list.")],
+    },
+    Tool {
+        name: "run_cancel",
+        command: &["run", "cancel"],
+        effect: Effect::Changes,
+        description: "Stop a running workflow job and what it started.",
         arguments: &[argument("run", "", Kind::Operand, "Run id from run_list.")],
     },
 ];

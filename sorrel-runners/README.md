@@ -25,7 +25,9 @@ The alpha workflow-file contract and compatibility limits are documented in
   requirements, SecretRef dependencies, and local policy decisions.
 - `RunnerCapabilities`: a Sorrel protocol-compatible runner descriptor.
 - `LocalProcessRunner`: runs jobs as local processes and captures stdout,
-  stderr, exit status, and a JSON-lines log artifact.
+  stderr, exit status, and a JSON-lines log artifact. With `run_observed` the
+  host gets redacted output as it comes and can stop the job with all its
+  processes.
 - `ContainerRunner`: minimal Docker/Podman adapter that runs the same bundle
   shape in a local container engine.
 - Inputs can be modeled as content-addressed object references or simple local

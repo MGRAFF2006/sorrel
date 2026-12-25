@@ -21,6 +21,7 @@ pub struct RunOutcome {
 pub enum RunStatus {
     Completed,
     Failed,
+    Cancelled,
 }
 
 impl RunStatus {
@@ -29,6 +30,7 @@ impl RunStatus {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
@@ -83,6 +85,18 @@ impl LocalProcessRunner {
         evaluator: &CorePermissionEvaluator<'_>,
         env: BTreeMap<String, String>,
     ) -> Result<RunOutcome, RunError> {
+        self.run_observed(bundle, evaluator, env, &mut sorrel_runners::Unobserved)
+    }
+
+    /// Like [`Self::run_with_env`], for an observer that follows the output or
+    /// stops the job. It knows best whether it did.
+    pub fn run_observed(
+        &self,
+        bundle: &JobBundle,
+        evaluator: &CorePermissionEvaluator<'_>,
+        env: BTreeMap<String, String>,
+        observer: &mut dyn sorrel_runners::Observer,
+    ) -> Result<RunOutcome, RunError> {
         evaluator
             .authorize(bundle)
             .map_err(RunError::PolicyDenied)?;
@@ -102,7 +116,7 @@ impl LocalProcessRunner {
         ));
         let policy = evaluator.with_environment(bundle.environment.as_deref());
         let result = sorrel_runners::LocalProcessRunner::default_local()
-            .run_with_env(&native, &policy, &env)
+            .run_observed(&native, &policy, &env, observer)
             .map_err(|error| RunError::SpawnFailed {
                 message: error.to_string(),
             })?;

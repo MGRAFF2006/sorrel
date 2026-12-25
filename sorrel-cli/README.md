@@ -350,7 +350,7 @@ output. Start it in the workspace. For a client that reads `.mcp.json`:
 | `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
 | `handoff_create`, `handoff_list`, `handoff_show` | `handoff …` |
 | `proposal_list`, `proposal_show` | `proposal …` |
-| `workflow_run`, `run_list`, `run_logs` | `workflow run`, `run …` |
+| `workflow_run`, `run_list`, `run_logs`, `run_cancel` | `workflow run`, `run …` |
 
 Each call runs the command itself, so it refuses the same things, reports the same
 JSON and leaves the same operation log. `lane_switch`, `merge`, `undo` and
@@ -361,7 +361,7 @@ undo a command that was interrupted, and keep caches in `.sorrel`. There are no 
 
 Calls that use the workspace wait for each other; a running workflow does not
 block them. A client that cancels a call gets no answer, but the command
-finishes. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
+finishes; `run_cancel` stops a workflow. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
 2025-06-18 for clients that open with `initialize`.
 
 ## Workflow file
@@ -411,6 +411,24 @@ puts them back, the run still counts for the files it began with.
 `sorrel run list` marks runs on exactly the files HEAD records with `HEAD`
 (`testedHead`). That includes runs from just before the files were recorded.
 Ignored files such as dependencies and build output are not compared.
+
+A run is recorded while it goes on, so others can watch and stop it:
+
+```bash
+sorrel run logs --follow          # the latest run, or name one from `run list`
+sorrel run cancel <run-id>
+```
+
+`--follow` ends with the run; with `--json` it prints one event per line. Output is
+redacted before it is written and appears in whole lines. Text that may be the
+beginning of a secret with several lines waits until that is clear.
+
+`run cancel` asks the job and everything it started to stop and kills what is left
+after five seconds; on Windows it ends them at once. Ctrl-C and a termination
+signal do the same on Linux and macOS. The run then has the status `cancelled`,
+`workflow run` returns 130 and the result counts for no files. If the job was
+started from a terminal, cancelling works like Ctrl-C there. A run whose process
+was killed is shown as `interrupted`.
 
 Policy gates still apply to workflow execution. A run is denied when the CLI
 agent principal lacks grants for `workflow.run`, `runner.use`, or any declared

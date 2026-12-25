@@ -219,7 +219,8 @@ sorrel env info                  # devenv when available, local fallback otherwi
 sorrel workflow run test
 sorrel run list
 sorrel run show <run-id>
-sorrel run logs <run-id>
+sorrel run logs <run-id>         # --follow while it runs
+sorrel run cancel <run-id>
 ```
 
 Resolution, `secret set`, and injection require scoped `secret.read` and/or
