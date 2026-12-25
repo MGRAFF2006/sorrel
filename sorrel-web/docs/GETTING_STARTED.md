@@ -2,7 +2,7 @@
 
 # Getting started
 
-Last updated: 2026-12-01
+Last updated: 2026-12-25
 
 How to install Sorrel, record a first local change, host a release server, build
 from source, and start the development Hub stack.
@@ -13,30 +13,27 @@ Pick a path:
   [record your first change](#record-your-first-change).
 - **Review lanes in a local Hub:** [host a release server](#host-a-release-server)
   with Docker, then [sync from the CLI](#sync-the-cli-with-a-hub).
-- **Use recovery, isolated lane directories or the latest fixes:**
+- **Work on Sorrel or use unreleased changes:**
   [build from source](#build-from-source-or-run-the-development-hub).
 - **Operate the invite-only hosted pilot:** [hosted pilot from current source](#hosted-pilot-from-current-source).
 
-The published `v0.1.0-alpha.2` is a developer preview. Everything merged since
-then, including hosted sign-in, recovery commands and data-safety fixes, needs a
-source build. Use disposable checkouts.
+The published `v0.1.0-alpha.3` is a developer preview. Use disposable checkouts.
 
 ## Install the CLI
 
-The verified `v0.1.0-alpha.2` assets provide Linux x64/ARM64, macOS Intel/Apple
-Silicon, and Windows x64 binaries. That release has no Windows ARM64 archive
-or desktop installers. Check the [actual release assets](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2);
-an intended build matrix does not establish download availability.
+The [`v0.1.0-alpha.3` release](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+provides binaries for Linux, macOS and Windows on x64 and ARM64. Only the Linux
+x64 build was run; the macOS, Windows and Linux ARM64 builds are untested.
 
 ```sh
 # Linux and macOS
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.sh | sh
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.ps1 | iex"
 ```
 
 The installers select the correct archive, verify its SHA-256 checksum, install
@@ -55,18 +52,14 @@ sorrel --help
 
 ## Install the desktop companion
 
-Desktop source hosts exist for Windows, macOS, and Linux. The published alpha
-does not contain their installers. Check a future release's actual bundles
-before following native installation instructions.
+The release contains unsigned desktop installers for Windows, macOS, and Linux
+on x64 and ARM64. None of them was run before the release.
 
 The current desktop app is a native companion for a Hub running on
-`http://127.0.0.1:3000`; it does not replace the local `sorrel` CLI. Start the
-Hub before launching the app:
-
-```sh
-cd /path/to/sorrel/sorrel-hub
-SORREL_HUB_LOCAL_DEMO=1 SORREL_HUB_BOOTSTRAP_GRANTS=1 npm start
-```
+`http://127.0.0.1:3000`; it does not replace the local `sorrel` CLI. Start a Hub
+[with Docker](#host-a-release-server) or
+[from source](#build-from-source-or-run-the-development-hub) before launching the
+app.
 
 Installer signing/notarization is not yet configured for this developer
 preview, so operating systems may show their standard unverified-publisher
@@ -121,9 +114,9 @@ expose it or move it away from the address used in
 containers report healthy; if a port is taken, startup fails, so stop rather
 than pushing to whatever is listening. The separate project name
 `sorrel-demo-hub` keeps it from reconfiguring or stopping another Sorrel stack
-on the same machine. `SORREL_HUB_LOCAL_DEMO=1` is needed by
-Compose files from the current release pipeline; the `v0.1.0-alpha.2` file does
-not pass it through and works without it. It persists Hub state in the `hub-data` volume and explicitly
+on the same machine. `SORREL_HUB_LOCAL_DEMO=1` is needed from
+`v0.1.0-alpha.3` on; the `v0.1.0-alpha.2` file does
+not pass it through and works without it. The stack persists Hub state in the `hub-data` volume and explicitly
 provisions broad local demo grants. Use these flags only for an isolated demo.
 Without demo mode, private API reads and writes require a verified session and
 matching operator-configured native Core grants. See the
@@ -135,10 +128,9 @@ WorkOS variables. Configure `SORREL_HUB_TRUSTED_GRANTS_FILE` and optionally
 `SORREL_HUB_TRUSTED_POLICIES_FILE` with native Core records; in Compose these
 paths refer to files mounted inside the API container. Use a read-only Compose
 override mount for operator configuration. Put a TLS reverse proxy in front and set
-`SORREL_BIND_ADDRESS` only after the network boundary is in place. The alpha
-browser UI does not yet implement an IdP login flow, sealed WorkOS sessions are
-not shipped, and no alpha Hub should be treated as a production security
-boundary.
+`SORREL_BIND_ADDRESS` only after the network boundary is in place. Browser
+sign-in needs the [hosted pilot setup](#hosted-pilot-from-current-source). No
+alpha Hub should be treated as a production security boundary.
 
 Pinning the `image@sha256:...` references from `sorrel-server-images.txt`
 instead of version tags makes a deployment byte-for-byte immutable. Back up the
@@ -147,21 +139,14 @@ are not available yet.
 
 ## Record your first change
 
-The published alpha's lane commands take the lane id, not the name, so the
-example reads it with [`jq`](https://jqlang.org/). Source builds also accept a
-lane name that matches exactly one lane; an ambiguous name lists the matching
-ids. A selector that matches an existing lane id, such as `lane_main`, always selects
+Lane commands take a lane id or a name that matches exactly one lane; an
+ambiguous name lists the matching ids. A selector that matches an existing lane id, such as `lane_main`, always selects
 that lane, so a lane whose name equals another lane's id must be selected by its
 own id. The block is one `&&` chain: if any step fails (for
 example because `/tmp/sorrel-demo` already exists), nothing after it runs, so
 nothing is written or recorded in the wrong place. If the block stops, fix the
 cause and start again from the top rather than running the remaining lines by
 hand.
-
-Without `jq`, run the lines up to `sorrel log`, check that `pwd` prints
-`/tmp/sorrel-demo`, then run `sorrel lane create --name feature`, set
-`LANE=<id>` from its output or `sorrel lane list`, and continue from
-`sorrel lane switch "$LANE"`.
 
 ```sh
 mkdir /tmp/sorrel-demo && cd /tmp/sorrel-demo &&
@@ -172,13 +157,13 @@ sorrel change create -m "add a.txt" &&
 sorrel log &&
 
 # Lanes + merge
-LANE=$(sorrel lane create --name feature --json | jq -r .object.id) &&
+sorrel lane create --name feature &&
 sorrel lane list &&
-sorrel lane switch "$LANE" &&
+sorrel lane switch feature &&
 echo feature > b.txt &&
 sorrel change create -m "add b" &&
 sorrel lane switch lane_main &&
-sorrel merge "$LANE"
+sorrel merge feature
 ```
 
 Longer walkthrough: [`sorrel-cli/DEMO.md`](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/DEMO.md).  
@@ -197,10 +182,10 @@ sorrel status
 
 Creates `.sorrel/` if needed, imports commits reachable from `HEAD` as Sorrel
 snapshots/changes, writes `.sorrel/git-map.json`, and restores the working tree
-to the tip. Current source rejects a first colocated import whose files differ
+to the tip. A first colocated import is rejected when its files differ
 from the selected committed tree unless `--force` explicitly permits discarding
 those edits. Selected history containing `.env` provider paths, or provider
-files configured in the current source checkout, is rejected before copying
+files configured in the current checkout, is rejected before copying
 blobs. This does not detect arbitrary credentials committed under other names;
 audit history before uploading. Symlinks and submodules are unsupported.
 Use `sorrel git export` for one-way export or `sorrel git sync` to
@@ -253,25 +238,25 @@ cargo build --release -p sorrel-cli
 Sorrel is a single monorepo. No submodules or private dependency tokens are
 required.
 
-This source-built CLI includes `operation log`, named checkpoint
-creation/listing/restoration, and `undo`; the published alpha does not.
+The CLI includes `operation log`, named checkpoint
+creation/listing/restoration, and `undo`.
 Checkpoints reference recorded snapshots. Creation and recovery require a clean
 working tree with no pending merge; they do not save unfinished or ignored work.
-Use the source-built binary in your initialized workspace and follow the
+Follow the
 [local recovery guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#local-operations-checkpoints-and-undo).
 
-The source-built CLI also supports literal file/subtree recording, for example
+It also supports literal file/subtree recording, for example
 `sorrel change create -m "Parser fix" --path src/parser.rs --path tests/parser`.
 Without `--path` or `--hunk` the whole visible workspace is recorded. Unselected edits remain
 untouched and dirty for a later change; ignore and secret protections still
 apply. `--hunk <id>` records a single change within a file, by the id that
-`sorrel diff` shows. Both are absent from the published alpha.
+`sorrel diff` shows.
 See [selector rules](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#workspace-file-selection).
 
 To give a lane its own working directory, opt the repository in once with
 `sorrel workspace enable --apply` (preflight plus metadata backup), then run
 `sorrel workspace add <lane-id> ../<dir>`. See
-[isolated lane directories](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
+[isolated lane directories](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories).
 
 ## Hub API + Hub UI
 
@@ -286,8 +271,8 @@ Use one API instance with a persistent volume for the first invite-only pilot.
 Docker Compose **2.24.4 or newer** is required for both direct hosted TLS and
 Cloudflare Tunnel source deployments; their overlays use `!override`.
 
-The source includes WorkOS browser login and an HTTPS Compose overlay; the
-published alpha images do not include these changes.
+The pilot runs containers built from source, because the hosted Compose overlay
+builds them. It is not verified with real teams yet.
 
 Register a WorkOS AuthKit application with exact callback
 `https://YOUR-HUB-HOST/api/auth/callback` and sign-out URI
@@ -469,9 +454,9 @@ Useful Hub env vars:
   identities in development mode; Core grants are still required
 - `SORREL_HUB_BOOTSTRAP_GRANTS=1` — explicitly enable broad local demo grants
   (disabled by default)
-- `SORREL_HUB_AUTH` — `dev` (default), `workos`, or `oidc`. WorkOS browser
-  sign-in with sealed sessions exists in current source for the invite-only
-  pilot; the published alpha has bearer verification only
+- `SORREL_HUB_AUTH` — `dev` (default), `workos`, or `oidc`. WorkOS adds browser
+  sign-in with sealed sessions for the invite-only pilot; `oidc` verifies
+  bearer tokens only
 - `SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1` — permit dev auth/bootstrap grants on
   a non-loopback bind for an isolated demo only
 - `HUB_API_URL` — hub-web upstream for `/api`. `npm run dev` (Vite) defaults
@@ -517,61 +502,54 @@ sorrel pull origin   # downloads objects and restores the working tree
 
 ### Submit a lane for review
 
-`lane submit` uploads the active lane and opens a review proposal. The alpha
-CLI moves remote `HEAD` to the proposed snapshot before review, so use a
-disposable repository. The current source CLI also uploads the target lane tip
-for comparison and leaves remote refs unchanged. Other checkouts still pull
-the last published snapshot by default.
+`lane submit` uploads the active lane and the target lane's tip for comparison,
+and opens a review proposal. It leaves remote refs unchanged, so other checkouts
+still pull the last published snapshot by default.
 Without `--project-id` it creates or reuses a Hub project named after the
 repository id.
 
 ```sh
 cd /tmp/sorrel-demo &&
-LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id) &&
-sorrel lane switch "$LANE" &&
+sorrel lane create --name agent/tests &&
+sorrel lane switch agent/tests &&
 echo "test plan" > tests.txt &&
 sorrel change create -m "Agent: add test plan" &&
 sorrel lane submit --title "Add test plan" &&
 sorrel lane switch lane_main
 ```
 
-Open the Hub UI at [http://127.0.0.1:5180](http://127.0.0.1:5180) and choose
-that project under **Projects**:
+Open the Hub UI at [http://127.0.0.1:5180](http://127.0.0.1:5180), choose
+that project under **Projects**, and open the proposal from its **Work** board to
+compare the recorded before and after snapshots.
 
-- **Source-built CLI and Hub:** open the proposal from the project's **Work**
-  board to compare the recorded before and after snapshots.
-- **Published `v0.1.0-alpha.2`:** open the project's **Reviews** tab. The alpha
-  CLI records only the lane's snapshot, so there is no before/after comparison.
-
-The source CLI shows the same from the terminal. `sorrel proposal list` lists what
+The CLI shows the same from the terminal. `sorrel proposal list` lists what
 is still open; `sorrel proposal show <id>` adds review comments, required checks,
 what blocks integration and whether the lane has changed since.
 
 Work that needs a lane still in review can build on it: `sorrel lane create
---stacked` and `sorrel stack submit` review each lane against the one below. See
+--stacked --name <name>` and `sorrel stack submit` review each lane against the one below. See
 [the CLI guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#work-that-builds-on-other-work).
 
-After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
+After review, run `sorrel merge agent/tests && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.
 A filesystem Hub with [required checks](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-hub/README.md#consequential-proposal-integration)
 can do that instead: it integrates the submitted snapshot into the ref that
 `sorrel push` publishes, and `sorrel pull origin` gets the result.
 Hub's “Mark as merged” only records the decision.
-Without `jq`, copy the lane id from `sorrel lane list`.
 
 ### Hosted Hubs and authentication
 
-The published `v0.1.0-alpha.2` Hub verifies OIDC bearer tokens but has no
-browser sign-in, sealed sessions or CLI login; do not expose it to an untrusted
-network. Current source adds WorkOS browser sign-in and CLI device login for an
-operator-provisioned Hub. See [`SECURITY.md`](https://github.com/MGRAFF2006/sorrel/blob/main/SECURITY.md).
+The Hub verifies OIDC bearer tokens, or signs people in with WorkOS in the
+browser and with a device code in the CLI on an operator-provisioned Hub. That
+hosted setup is not verified with real teams yet; do not expose a Hub to an
+untrusted network. See [`SECURITY.md`](https://github.com/MGRAFF2006/sorrel/blob/main/SECURITY.md).
 
 For such a Hub, run `sorrel login <hub-url>` first;
 `sorrel auth status` shows where you are signed in, and `sorrel logout` removes
 the stored token and asks the Hub to revoke it. If the Hub is unreachable,
 logout still removes the local copy and reports `revoked: false`; revoke the
-token from your Hub profile page in that case. `sorrel login` and `logout` are
-source-only; the alpha CLI uses `SORREL_HUB_TOKEN` for bearer tokens.
+token from your Hub profile page in that case. For a bearer token from another
+provider, set `SORREL_HUB_TOKEN`.
 
 ## Run the mobile Hub companion
 

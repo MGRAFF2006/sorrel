@@ -4,24 +4,67 @@ All notable changes to `sorrel-cli` are documented here.
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
+### Added
+
+- Enable verified HTTPS connections in the CLI ([#101](https://github.com/MGRAFF2006/sorrel/pull/101)).
+- Add durable local operation history, checkpoints, and guarded undo ([#166](https://github.com/MGRAFF2006/sorrel/pull/166)).
+- Add opt-in fixed-lane isolated working directories with backed-up format enablement ([#170](https://github.com/MGRAFF2006/sorrel/pull/170)).
+
 ### Changed
 
-- Record and upload the target lane snapshot during review submission so
-  diverged histories can be compared without changing target refs.
-
-- Use canonical runners/Core workflow execution while retaining legacy YAML/JSON, add named-workflow selection, and surface workflow failures through exit status and redacted output/log hints.
-- Enforce workflow grant environment constraints and reject unsupported scope constraints before Core evaluation.
+- Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
+- Authenticate all CLI Hub requests with Bearer tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
+- Enforce component boundaries in CLI authority scopes ([#97](https://github.com/MGRAFF2006/sorrel/pull/97)).
+- Respect declared providers in secret run ([#103](https://github.com/MGRAFF2006/sorrel/pull/103)).
+- Protect Git export branches from unintended overwrites ([#104](https://github.com/MGRAFF2006/sorrel/pull/104)).
+- Keep Git export mappings flat across repeated exports ([#105](https://github.com/MGRAFF2006/sorrel/pull/105)).
+- Resolve selected secrets with their declared providers and profiles ([#107](https://github.com/MGRAFF2006/sorrel/pull/107)).
+- Require signed Core approval before issuing secret grants ([#117](https://github.com/MGRAFF2006/sorrel/pull/117)).
+- Require Core authorization for private Hub collaboration ([#119](https://github.com/MGRAFF2006/sorrel/pull/119)).
+- Show final-newline and CRLF changes in text diffs ([#120](https://github.com/MGRAFF2006/sorrel/pull/120)).
+- Detect changed files before reusing stat-cache blobs ([#127](https://github.com/MGRAFF2006/sorrel/pull/127)).
+- Report pending merge conflicts in repository status ([#130](https://github.com/MGRAFF2006/sorrel/pull/130)).
+- Bound line-diff memory while preserving edit ordering ([#140](https://github.com/MGRAFF2006/sorrel/pull/140)).
+- Keep status previews out of the permanent object store ([#149](https://github.com/MGRAFF2006/sorrel/pull/149)).
+- Show file and directory mode transitions in CLI diffs ([#150](https://github.com/MGRAFF2006/sorrel/pull/150)).
+- Declare and verify Rust 1.92 as the minimum toolchain ([#154](https://github.com/MGRAFF2006/sorrel/pull/154)).
+- Bound Hub request bodies and sync traversal with configurable limits ([#155](https://github.com/MGRAFF2006/sorrel/pull/155)).
+- Require explicit resolution of non-text merge conflicts ([#156](https://github.com/MGRAFF2006/sorrel/pull/156)).
+- Redact inherited secret-like environment values from workflow logs ([#157](https://github.com/MGRAFF2006/sorrel/pull/157)).
+- Keep Rust workspace checks compatible with stable Clippy ([#158](https://github.com/MGRAFF2006/sorrel/pull/158)).
+- Explain workspace path selection without writing repository state ([#159](https://github.com/MGRAFF2006/sorrel/pull/159)).
+- Persist Unix object and metadata directories before publishing references ([#161](https://github.com/MGRAFF2006/sorrel/pull/161)).
+- Protect worktrees before restore, Git import, and Hub pull ([#162](https://github.com/MGRAFF2006/sorrel/pull/162)).
+- Record selected files and directories without committing unrelated edits ([#169](https://github.com/MGRAFF2006/sorrel/pull/169)).
+- Merge --abort no longer deletes files created during conflict resolution ([#182](https://github.com/MGRAFF2006/sorrel/pull/182)).
+- Git export and first git sync no longer overwrite existing working-tree files ([#183](https://github.com/MGRAFF2006/sorrel/pull/183)).
+- Commands that move HEAD refuse while a merge is pending ([#185](https://github.com/MGRAFF2006/sorrel/pull/185)).
+- Revocable CLI tokens with owner list/revoke (managed CLI login 1/3) ([#187](https://github.com/MGRAFF2006/sorrel/pull/187)).
+- Sorrel login/logout/auth status with stored Hub tokens (managed CLI login 3/3) ([#189](https://github.com/MGRAFF2006/sorrel/pull/189)).
+- `sorrel status` lists which files changed ([#192](https://github.com/MGRAFF2006/sorrel/pull/192)).
+- A failed first `sorrel git import` no longer leaves a half-created workspace ([#195](https://github.com/MGRAFF2006/sorrel/pull/195)).
+- `sorrel lane switch` and `merge` accept lane names; `lane create` requires a name ([#197](https://github.com/MGRAFF2006/sorrel/pull/197)).
+- Push and pull errors show why the Hub refused the request ([#198](https://github.com/MGRAFF2006/sorrel/pull/198)).
+- Commands in a workspace subdirectory point to the workspace root instead of suggesting a nested `sorrel init` ([#205](https://github.com/MGRAFF2006/sorrel/pull/205)).
+- Keep submitted lane proposals out of default pulls ([#219](https://github.com/MGRAFF2006/sorrel/pull/219)).
+- Make Git export, sync and merge recovery keep work and state consistent ([#220](https://github.com/MGRAFF2006/sorrel/pull/220)).
+- Report why Hub's Core bridge failed instead of a lease conflict ([#221](https://github.com/MGRAFF2006/sorrel/pull/221)).
+- Keep required CI independent of live services and test order ([#222](https://github.com/MGRAFF2006/sorrel/pull/222)).
+- Undo interrupted commands, remove and move linked workspaces, and record single hunks ([#223](https://github.com/MGRAFF2006/sorrel/pull/223)).
+- Offer Sorrel to agents over MCP, with previews, integrity checks, tested snapshots and handoffs ([#224](https://github.com/MGRAFF2006/sorrel/pull/224)).
+- Follow and cancel runs, and see proposals and their checks from the terminal ([#225](https://github.com/MGRAFF2006/sorrel/pull/225)).
+- Stack lanes for review, and hand out and take back parts of a project as slices ([#227](https://github.com/MGRAFF2006/sorrel/pull/227)).
 
 ### Fixed
 
-- Apply safe workspace selection consistently to status, diff, and change creation before storing file contents or reusing cached blobs.
-
-- Reject competing workspace commands with a retryable busy error, use unique
-  temporary files, and recover interrupted lane-head, HEAD, and change-index
-  publication without advancing HEAD on a failed preparation.
-
-- Preserve clean additions, edits, deletions, and file modes during conflicted merges and subsequent `merge --continue`; `merge --abort` restores the original tree.
-- Retain incoming tracked files during conflict resolution and remove them on abort even when the receiving lane ignores their paths.
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
+- Reject unsupported workspace formats before commands and recovery ([#132](https://github.com/MGRAFF2006/sorrel/pull/132)).
+- Fix docs for CLI login, starting the Hub without Docker, and lane review ([#209](https://github.com/MGRAFF2006/sorrel/pull/209)).
+- Fix Hub integration of default submissions and keep executable modes on Windows ([#230](https://github.com/MGRAFF2006/sorrel/pull/230)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -76,5 +119,7 @@ Initial coordinated alpha release.
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

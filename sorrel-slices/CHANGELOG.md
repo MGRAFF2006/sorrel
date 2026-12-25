@@ -2,14 +2,20 @@
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
+### Changed
+
+- Ignore property and identifier lookalikes in slice imports ([#146](https://github.com/MGRAFF2006/sorrel/pull/146)).
+- Decode escaped module paths when generating slices ([#148](https://github.com/MGRAFF2006/sorrel/pull/148)).
+- Stack lanes for review, and hand out and take back parts of a project as slices ([#227](https://github.com/MGRAFF2006/sorrel/pull/227)).
+
 ### Fixed
 
-- Reject entrypoints and package metadata that resolve through symlinks outside
-  the project root, and report such imports as `outside_project_root` without
-  reading their contents. Preserve links within the project and symlinked roots.
-- Accept valid project paths whose names begin with `..`.
-- Ignore import-like examples inside strings, template text, and regex literals
-  while retaining dependency calls in template expressions and division operands.
+- Keep slice generation inside its project root ([#83](https://github.com/MGRAFF2006/sorrel/pull/83)).
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -35,5 +41,7 @@ No package-specific changes.
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

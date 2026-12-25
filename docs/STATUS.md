@@ -1,6 +1,6 @@
 # Sorrel status
 
-Last updated: 2026-12-01
+Last updated: 2026-12-25
 
 What works today, what does not, and where to look next. For how to run the
 stack, see [GETTING_STARTED.md](GETTING_STARTED.md). The forward plan is
@@ -8,14 +8,13 @@ stack, see [GETTING_STARTED.md](GETTING_STARTED.md). The forward plan is
 
 ## Snapshot
 
-### Release versus source
+### Latest release
 
 The latest release is
-[`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
-(2026-09-01), a developer preview. Everything merged since then needs a source
-build of `main`.
+[`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+(2026-12-25), a developer preview.
 
-| Capability | `v0.1.0-alpha.2` | `main` |
+| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.3` |
 | --- | :---: | :---: |
 | Local history, lanes, stacks, three-way merge | ✓ | ✓ |
 | Git import, export, colocated sync | ✓ | ✓ first import (without `--force`), Hub pull and restore protect unfinished work |
@@ -39,11 +38,11 @@ build of `main`.
 | WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
 | CLI device login (`sorrel login`), revocable Hub tokens | — | ✓ |
 
-On 2026-12-01 the published Linux x64 installer, the local lane/merge loop, Git
-import, and push plus `lane submit` against the release Compose stack were
-re-run successfully. Other platforms were not re-tested.
+Before the release the repository gate ran on Linux x64. The macOS, Windows and
+Linux ARM64 builds and the desktop installers are built by the release workflow
+but were not run.
 
-### What `main` adds
+### What `v0.1.0-alpha.3` adds
 
 **Recovery.** A durable operation log records every HEAD and lane-pointer
 transition. Named checkpoints point at recorded snapshots; `checkpoint restore`
@@ -59,12 +58,12 @@ a file; unrelated edits stay dirty. See [selective recording](../sorrel-cli/READ
 **Isolated lane directories.** `workspace enable --apply` opts a repository in
 after a preflight and a durable metadata backup; `workspace add` then gives a
 fixed lane its own directory. Directories share objects, lane heads and policy
-and keep their own HEAD, merges, operations and checkpoints. Older CLIs refuse
-enabled repositories. `workspace remove` frees a lane once its work is recorded
+and keep their own HEAD, merges, operations and checkpoints. Update every
+client first: `v0.1.0-alpha.2` does not notice the new format. `workspace remove` frees a lane once its work is recorded
 and `workspace move` relocates a directory. Linked Git commands, changing the
 lane of an existing directory and SDK linkage are unsupported. This separates
 files for cooperative clients; it is not a security sandbox. See
-[the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
+[the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories).
 
 **Agent claims.** The agent library adds owner-specific release, heartbeat and
 15-minute default leases. Claims are local advisory coordination with
@@ -142,9 +141,8 @@ Important remaining product gaps:
 - Git import protects conventional provider paths and current provider
   configuration, not arbitrary leaked credentials or every historical provider
   configuration. Audit existing history and rotate any exposed credentials.
-- The alpha release has five CLI platform archives (Linux x64/ARM64, macOS
-  Intel/Apple Silicon, Windows x64), no Windows ARM64 archive and no desktop
-  bundles. Only the Linux x64 installer was exercised.
+- Desktop installers are not signed or notarized, and nothing was run on macOS,
+  Windows or Linux ARM64.
 - GitHub's homepage field is empty, and the landing site's production URL is not
   recorded in this repository.
 
@@ -154,13 +152,12 @@ not establish market demand; validate a complete workflow with design partners.
 
 ### Published alpha baseline
 
-[`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
+[`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
 has a **working local VCS loop** (init → change → lanes → merge → push/pull) on
 a content-addressed engine, **Git import/export and colocated sync**, a
 hostable Hub API with a writable web UI, and downloadable CLI installers. Its
-Hub supports development auth and OIDC bearer-token verification but has no
-browser sign-in or sealed sessions; it must not be exposed to an untrusted
-network. A root **no-mock E2E** (`npm test`) wires every active module
+Hub supports development auth, OIDC bearer-token verification and WorkOS browser
+sign-in for an invite-only Hub; it must not be exposed to an untrusted network. A root **no-mock E2E** (`npm test`) wires every active module
 together. See the root [`CHANGELOG.md`](../CHANGELOG.md) for the shipped record.
 
 ## Working
@@ -177,7 +174,7 @@ together. See the root [`CHANGELOG.md`](../CHANGELOG.md) for the shipped record.
 | **Slices** | TS/JS slice manifest generator (prototype). |
 | **Hub API** | JSON HTTP server: health, projects/repository linking, admin collections with GET/PATCH, server-owned proposal transitions, lane-submit collaboration, sync transport, bounded tree/text browsing and recorded snapshot comparison, FS persistence; private reads/writes require verified sessions and Core grants; explicit local demo remains available. |
 | **Hub UI** | Shared Solid `sorrel-hub-ui` — guided organization/repository connection, file previews and recorded before/after review comparisons, proposal-backed Work board, global Inbox, organization/profile surfaces; keyboard-accessible dialogs with pending/error/retry states. Hosted by thin `sorrel-hub-web`. |
-| **Desktop app** | Tauri host for the shared Hub UI for Windows, macOS, and Linux; build from source (no published or signed installers yet). The app connects to a local loopback Hub and wires scoped native notification/external-link adapters. |
+| **Desktop app** | Tauri host for the shared Hub UI for Windows, macOS, and Linux; release installers are unsigned. The app connects to a local loopback Hub and wires scoped native notification/external-link adapters. |
 | **Mobile app** | Native Expo/React Native Hub companion for iPhone, iPad, Android phones, and Android tablets; native stacks/tabs, secure bearer storage, project/review/comment lifecycle, and repository refs. Run from source; not in app stores. |
 | **Hub install seams** | `GET /capabilities` + `GET /session`; AuthAdapter (`dev` / `workos` / OIDC JWKS); server-only internal `sorrel-hub/convex/` metadata mirror for SaaS + self-host; scoped proposal counters poll Hub. |
 | **Server distribution** | Release automation for unprivileged, health-checked Linux amd64/arm64 Hub API and browser-host images, with GHCR publication, SBOM/provenance, immutable digests, checksums, and a release Compose file. |
@@ -197,9 +194,9 @@ actual native grants. Authority-chain signatures remain unverified.
 
 | Area | Gap |
 | --- | --- |
-| **Production auth** | `main` has WorkOS browser sign-in with sealed sessions for an invite-only pilot; live refresh/revocation and two-team isolation are unverified, and the published alpha has development and OIDC bearer auth without browser sign-in. |
+| **Production auth** | WorkOS browser sign-in with sealed sessions exists for an invite-only pilot; live refresh/revocation and two-team isolation are unverified. |
 | **Format migrations** | Protocol and object stores are `v0`; unknown versions fail closed, but no general workspace/Hub migration framework is shipped. |
-| **Agents control plane** | Register/claim/active-work with leased advisory claims (leases on `main` only); no authentication, enforcement, Hub API or instruction overlays yet. |
+| **Agents control plane** | Register/claim/active-work with leased advisory claims; no authentication, enforcement, Hub API or instruction overlays yet. |
 | **SDKs** | Minimal Hub JS client + Rust `Workspace` wrapper shipped; embedding surface (C ABI / N-API / WASM / daemon) not shipped. |
 | **App embedding** | Desktop and mobile ship as thin Hub companions only; neither embeds Core or operates a local workspace until the stable embedding surface exists. Desktop remote-Hub selection, keychain use, and deep links are not yet shipped. |
 | **Hub secret backend** | Optional hosted / BYO provider binding (Phase 4) not shipped; local keyring/dotenv remain default. |

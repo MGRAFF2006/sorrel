@@ -2,14 +2,21 @@
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
+### Added
+
+- Release, renew, and expire advisory path claims ([#167](https://github.com/MGRAFF2006/sorrel/pull/167)).
+
+### Changed
+
+- Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
+
 ### Fixed
 
-- Preserve registrations and claims from concurrent local writers, refresh
-  readers from disk, and leave prior state intact after failed saves.
-
-- Keep distinct path claims when agent IDs or paths contain colons.
-- Write coordination state atomically and roll back rejected mutations when
-  persistence fails, cleaning temporary files after errors.
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -26,5 +33,7 @@
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

@@ -39,9 +39,8 @@ and want every agent change to be isolated, reviewable, and reversible before
 it reaches the main line.
 
 > **Developer preview.** The latest release is
-> [`v0.1.0-alpha.2`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2)
-> (2026-09-01). Several recovery and integration features exist only on `main`
-> and need a source build; [Availability](#availability) lists which. Use
+> [`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+> (2026-12-25); [Availability](#availability) lists what it contains. Use
 > disposable repositories, and do not expose a Hub to an untrusted network.
 
 ## The loop
@@ -50,11 +49,11 @@ Sorrel is built around one workflow, from handing out work to undoing a mistake:
 
 | Step | What Sorrel does | Main commands |
 | --- | --- | --- |
-| **Delegate** | Each task gets its own lane with an independent head. From source, a lane can also get its own working directory. | `sorrel lane create`, `sorrel workspace add` |
+| **Delegate** | Each task gets its own lane with an independent head. A lane can also get its own working directory. | `sorrel lane create`, `sorrel workspace add` |
 | **Verify** | Run declared workflow jobs locally; results and redacted logs are recorded per run. Secrets resolve through declared references and grants. | `sorrel workflow run`, `sorrel run show` |
-| **Review** | Submit a lane to Sorrel Hub as a proposal and discuss it there. From source, Hub compares the recorded before/after snapshots. | `sorrel lane submit` |
-| **Integrate** | Merge locally with three-way merge and explicit conflicts. From source, Hub can publish a proposal only after a non-author approval and passing trusted test reports for that exact candidate. | `sorrel merge` |
-| **Recover** | From source, every HEAD move is logged. Name checkpoints and undo the last transition without touching other lanes. | `sorrel checkpoint`, `sorrel undo` |
+| **Review** | Submit a lane to Sorrel Hub as a proposal and discuss it there. Hub compares the recorded before/after snapshots. | `sorrel lane submit` |
+| **Integrate** | Merge locally with three-way merge and explicit conflicts. Hub can publish a proposal only after a non-author approval and passing trusted test reports for that exact candidate. | `sorrel merge` |
+| **Recover** | Every HEAD move is logged. Name checkpoints and undo the last transition without touching other lanes. | `sorrel checkpoint`, `sorrel undo` |
 
 [Git worktrees](https://git-scm.com/docs/git-worktree), [Jujutsu](https://docs.jj-vcs.dev/latest/git-compatibility/) and
 [GitButler](https://docs.gitbutler.com/ai-agents/parallel-agents) already give
@@ -65,7 +64,7 @@ That complete loop has not yet been validated with outside teams; the
 
 ## Quick start
 
-These commands use the published alpha and were run on Linux x64. No Rust,
+These commands use the published alpha and are run on Linux x64. No Rust,
 Node.js, or source checkout is needed.
 
 **1. Install the CLI**
@@ -73,29 +72,23 @@ Node.js, or source checkout is needed.
 ```sh
 # Linux and macOS
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.sh | sh
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.sh | sh
 ```
 
 ```powershell
-# Windows x64 (PowerShell)
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-cli-installer.ps1 | iex"
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.ps1 | iex"
 ```
 
 **2. Record work and hand a task to an agent lane**
 
-The published alpha's lane commands take the lane id, so these examples read it
-with [`jq`](https://jqlang.org/). (Source builds also accept a lane name that
-matches exactly one lane, as in `sorrel lane switch agent/docs`. A selector that
-matches an existing lane id, such as `lane_main`, always selects that lane, so a
-lane whose name equals another lane's id must be selected by its own id.)
+Lane commands take a lane id or a name that matches exactly one lane. A selector
+that matches an existing lane id, such as `lane_main`, always selects that lane,
+so a lane whose name equals another lane's id must be selected by its own id.
 The block is one `&&` chain: if any step fails (for
 example because `sorrel-demo` already exists), nothing after it runs, so nothing
 is written or recorded in the wrong place. If the block stops, fix the cause and
 start again from the top rather than running the remaining lines by hand.
-
-Without `jq`, run the first four lines, check that `pwd` ends in `sorrel-demo`,
-then run `sorrel lane create --name agent/docs` and `sorrel lane list`, set
-`LANE=<id>`, and continue from `sorrel lane switch "$LANE"`.
 
 ```sh
 mkdir sorrel-demo && cd ./sorrel-demo &&
@@ -104,21 +97,21 @@ echo "hello" > notes.txt &&
 sorrel change create -m "Add notes" &&
 
 # Give the agent its own lane
-LANE=$(sorrel lane create --name agent/docs --json | jq -r .object.id) &&
-sorrel lane switch "$LANE" &&
+sorrel lane create --name agent/docs &&
+sorrel lane switch agent/docs &&
 echo "agent edit" >> notes.txt &&
 sorrel diff &&
 sorrel change create -m "Agent: extend notes" &&
 
 # Back on main, the agent's edit is not there until you merge it
 sorrel lane switch lane_main &&
-sorrel merge "$LANE" &&
+sorrel merge agent/docs &&
 sorrel log
 ```
 
 **3. Review in Sorrel Hub (optional, needs Docker)**
 
-The `v0.1.0-alpha.2` release includes a Compose file for the Hub API and web
+The `v0.1.0-alpha.3` release includes a Compose file for the Hub API and web
 UI. The flags below turn on development authentication with broad demo grants,
 so the example pins both ports to `127.0.0.1`: use it only on your own machine.
 Run Compose from a directory next to `sorrel-demo`, not inside it, so the
@@ -129,12 +122,13 @@ stack on the same machine.
 ```sh
 mkdir ../sorrel-hub && cd ../sorrel-hub &&
 curl --proto '=https' --tlsv1.2 -fLO \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.2/sorrel-server.compose.yml &&
-SORREL_VERSION=0.1.0-alpha.2 \
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-server.compose.yml &&
+SORREL_VERSION=0.1.0-alpha.3 \
 SORREL_BIND_ADDRESS=127.0.0.1 \
 SORREL_HUB_PORT=3000 \
 SORREL_HUB_WEB_PORT=5180 \
 SORREL_HUB_AUTH=dev \
+SORREL_HUB_LOCAL_DEMO=1 \
 SORREL_HUB_BOOTSTRAP_GRANTS=1 \
 SORREL_HUB_ALLOW_INSECURE_DEV_AUTH=1 \
 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml up -d --wait
@@ -145,18 +139,16 @@ demo away from the addresses used below. Continue only if that reports both
 containers healthy. If ports 3000 or 5180 are already taken, startup fails;
 stop here rather than pushing to whatever is listening.
 
-Use a disposable repository. The alpha CLI moves remote `HEAD` to the proposed
-snapshot before opening the review, so another checkout can pull unreviewed
-work. The [current source CLI](sorrel-cli/SYNC.md) leaves remote refs unchanged
-on submission.
+Use a disposable repository. Submitting a lane leaves the remote refs unchanged,
+so other checkouts [keep pulling](sorrel-cli/SYNC.md) the last published snapshot.
 
 ```sh
 # Back in sorrel-demo: push, then submit a lane as a review proposal
 cd ../sorrel-demo &&
 sorrel remote add origin http://127.0.0.1:3000 &&
 sorrel push origin &&
-LANE=$(sorrel lane create --name agent/tests --json | jq -r .object.id) &&
-sorrel lane switch "$LANE" &&
+sorrel lane create --name agent/tests &&
+sorrel lane switch agent/tests &&
 echo "test plan" > tests.txt &&
 sorrel change create -m "Agent: add test plan" &&
 sorrel lane submit --title "Add test plan" &&
@@ -165,30 +157,20 @@ sorrel lane switch lane_main
 
 Open <http://127.0.0.1:5180> to see the project and its open review. To stop
 the stack, run
-`SORREL_VERSION=0.1.0-alpha.2 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
+`SORREL_VERSION=0.1.0-alpha.3 docker compose -p sorrel-demo-hub -f sorrel-server.compose.yml down`
 in `../sorrel-hub`. For anything beyond a local demo, read the
 [deployment guide](docs/GETTING_STARTED.md#host-a-release-server).
 
 **Already on Git?** Run `sorrel git import` in a Git checkout to bring its
 history into Sorrel, and `sorrel git sync` to keep both sides aligned. Commit or
-stash your edits first: the alpha's first import can overwrite uncommitted
-changes to tracked files (source builds refuse unless you pass `--force`). Git
+stash your edits first: the first import refuses to overwrite uncommitted
+changes to tracked files unless you pass `--force`. Git
 import does not detect credentials committed in history, so audit it before
 uploading. See the [Git bridge guide](sorrel-cli/GIT.md).
 
-### Try the source-only features
+### Undo, selected recording and separate directories
 
-Recovery, isolated lane directories and selective recording are on `main` but
-not in a release yet. Build the CLI with Rust 1.92+:
-
-```sh
-git clone https://github.com/MGRAFF2006/sorrel.git
-cd sorrel
-cargo build -p sorrel-cli
-export PATH="$PWD/target/debug:$PATH"
-```
-
-Then, back in `sorrel-demo` (clean working tree, on `lane_main`):
+In `sorrel-demo` (clean working tree, on `lane_main`):
 
 ```sh
 sorrel checkpoint create before-agent      # name the current recorded state
@@ -202,6 +184,7 @@ mkdir docs && echo "draft" > docs/guide.md && echo "wip" > scratch.txt
 sorrel change create -m "Docs only" --path docs   # scratch.txt stays unrecorded
 
 # Give another agent its own directory on its own lane
+# (`workspace add` takes the lane id, read here with jq)
 LANE=$(sorrel lane create --name agent/review --json | jq -r .object.id)
 sorrel workspace enable --apply            # one-time, backed-up format opt-in
 sorrel workspace add "$LANE" ../agent-review
@@ -210,12 +193,12 @@ sorrel workspace add "$LANE" ../agent-review
 Checkpoints and undo cover recorded snapshots and lane pointers. They do not
 save unfinished edits, ignored files, or remote state. Details:
 [local recovery](sorrel-cli/README.md#local-operations-checkpoints-and-undo),
-[isolated lane directories](sorrel-cli/README.md#isolated-lane-directories-source-builds-only),
+[isolated lane directories](sorrel-cli/README.md#isolated-lane-directories),
 [selective recording](sorrel-cli/README.md#workspace-file-selection).
 
 ## Availability
 
-| Capability | `v0.1.0-alpha.2` | `main` (source build) |
+| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.3` |
 | --- | :---: | :---: |
 | Local history: init, status, diff, change, log | ✓ | ✓ |
 | Lanes, stacks, three-way merge with explicit conflicts | ✓ | ✓ |
@@ -231,12 +214,14 @@ save unfinished edits, ignored files, or remote state. Details:
 | Opt-in separate working directory per lane | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
 | Hub integration gated by non-author approval and trusted tests | — | ✓ |
-| WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ |
+| WorkOS browser sign-in for an invite-only hosted Hub | — | ✓ not yet verified on a live pilot |
 | CLI device login (`sorrel login`, approved in the browser) | — | ✓ |
-| Desktop (Windows, macOS, Linux) and mobile Hub companions | — | ✓ build from source; not packaged or signed |
+| Windows ARM64 CLI | — | ✓ not run on that platform |
+| Desktop Hub companion (Windows, macOS, Linux) | — | ✓ unsigned installers, not run on Windows or macOS |
+| Mobile Hub companion | — | from source only |
 
 **Not available yet:** a public hosted service or sign-up, a stable
-embedding API, Windows ARM64 binaries, and signed desktop installers.
+embedding API, and signed desktop installers.
 
 ## Limitations
 
@@ -244,15 +229,14 @@ embedding API, Windows ARM64 binaries, and signed desktop installers.
   (opt-in lane directories add `v1` local workspace manifests) with no general
   migration path; keep backups and expect breaking changes.
 - Lanes share one working directory unless you opt into separate lane
-  directories (source only). These separate files; they are not a security
-  sandbox.
-- Recovery covers recorded history. On `main`, the next command also undoes a
-  switch, merge or restore that was interrupted while it changed files. In the
-  published release, and after a power loss, a partial working tree can remain.
-- The alpha Hub offers development auth for loopback demos and OIDC bearer-token
-  verification, but no browser sign-in or sealed sessions. Browser sign-in and
-  `sorrel login` exist only on `main`, for the operator-provisioned WorkOS pilot. Do not expose any
-  Hub to an untrusted network.
+  directories. These separate files; they are not a security sandbox.
+- Recovery covers recorded history. The next command also undoes a switch, merge
+  or restore that was interrupted while it changed files. After a power loss a
+  partial working tree can remain.
+- The Hub offers development auth for loopback demos, OIDC bearer-token
+  verification, and WorkOS browser sign-in with `sorrel login` for an
+  operator-provisioned, invite-only Hub. That hosted setup is not verified with
+  real teams yet. Do not expose any Hub to an untrusted network.
 - Hub "Mark as merged" only records a decision; it does not merge files.
 - Git import does not detect arbitrary credentials in history. Audit before
   uploading anything.

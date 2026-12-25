@@ -7,14 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
 ### Changed
 
-- Accept legacy jobs alongside named workflows, preserve shell/env/secret declarations, and support authorized host-resolved local secret injection with redacted results and dependency failure stopping.
+- Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
+- Stop container workflows after a failed step ([#92](https://github.com/MGRAFF2006/sorrel/pull/92)).
+- Declare and verify Rust 1.92 as the minimum toolchain ([#154](https://github.com/MGRAFF2006/sorrel/pull/154)).
+- Redact inherited secret-like environment values from workflow logs ([#157](https://github.com/MGRAFF2006/sorrel/pull/157)).
+- Keep Rust workspace checks compatible with stable Clippy ([#158](https://github.com/MGRAFF2006/sorrel/pull/158)).
+- Follow and cancel runs, and see proposals and their checks from the terminal ([#225](https://github.com/MGRAFF2006/sorrel/pull/225)).
 
 ### Fixed
 
-- Include workflow job secret references and required secret capabilities in converted bundles so valid secret workflows reach the permission gate.
-- Preserve trailing newlines and CRLF line endings while redacting process output and logged commands.
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -44,5 +52,7 @@ Initial alpha release.
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

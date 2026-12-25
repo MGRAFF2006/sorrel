@@ -1,17 +1,15 @@
 # Sorrel architecture
 
-Last updated: 2026-10-15
+Last updated: 2026-12-25
 
-This document describes the alpha architecture and explicitly labeled current
-source additions. Those additions require a source build; the published
-`v0.1.0-alpha.2` artifacts do not include them.
+This document describes the architecture of `v0.1.0-alpha.3`.
 Long-term product research lives in
 [`AGENT_NATIVE_VERSION_CONTROL_REPORT.md`](../AGENT_NATIVE_VERSION_CONTROL_REPORT.md);
 it is design background, not a statement that every described feature ships.
 
 ## System boundary
 
-Current source adds a WorkOS browser session boundary around Hub: hosted AuthKit
+Hub has a WorkOS browser session boundary: hosted AuthKit
 login → browser-bound callback with PKCE → SDK-sealed HttpOnly cookie → verified
 Core principal → existing Core policy checks. The browser host forwards cookies,
 origins and redirects without establishing authority itself. Cookie writes
@@ -125,14 +123,14 @@ Unknown format versions fail closed.
 There is no general migration framework yet, so alpha workspaces and Hub data
 must be backed up before upgrading.
 
-### Opt-in isolated lane directories (source builds)
+### Opt-in isolated lane directories
 
 `workspace enable` previews compatibility; `workspace enable --apply` performs
 full metadata/reference preflight and a durable, digested backup of original
 mutable metadata before atomically opting into `sorrel.workspace.shared.v1`.
-Standalone repositories retain v0 without startup conversion. Older CLIs reject
-the shared version and `sorrel.workspace.link.v1` descriptors before recovery or
-mutation. Protocol schemas and immutable object formats remain v0.
+Standalone repositories retain v0 without startup conversion. CLIs from `v0.1.0-alpha.3`
+on reject workspace versions they do not know before recovery or mutation;
+`v0.1.0-alpha.2` does not check and must not be used on such a repository. Protocol schemas and immutable object formats remain v0.
 
 `workspace add <inactive-lane-id> <new-path>` materializes independent native files
 before registering the fixed-lane binding in the common manifest. Roots must not
@@ -158,7 +156,7 @@ before it updates the registration, so an interrupted run leaves either plain
 files or a directory the same command can register. A move is refused if a file
 that a provider path protects would no longer be protected at the new place. There is no security sandbox
 and no SDK linkage. See
-[the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
+[the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories).
 
 ## MCP server
 
@@ -181,8 +179,7 @@ Repeatable `change create --hunk <id>` selectors record single changes within a
 file. An id is a digest of the path, position and lines of a hunk in the current
 diff, so a stale one matches nothing.
 
-Current source adds repeatable `change create --path <relative-path>` selectors
-through Core's additive `materialize_workspace_snapshot_paths`. Literal files
+Repeatable `change create --path <relative-path>` selectors work through Core's additive `materialize_workspace_snapshot_paths`. Literal files
 and directory subtrees overlay HEAD while every unselected recorded entry stays
 unchanged. Working files are untouched; unselected edits stay dirty for a later
 full recording, and unvisited stat-cache entries are dropped. Explicit ignored,
@@ -327,10 +324,9 @@ itself. The canonical conformance manifest is vendored into Core, CLI, Hub,
 Runners, and Vault; checksum and behavior tests keep implementations aligned.
 
 Hub development auth accepts an acting-principal header only on loopback or
-under an explicit insecure-demo override. OIDC bearer verification and WorkOS
-adapter seams exist in the released alpha. Current source adds the WorkOS
-browser flow described above; live provider and deployment validation remain
-launch gates.
+under an explicit insecure-demo override. OIDC bearer verification and the WorkOS
+browser flow described above are the other modes; live provider and deployment
+validation remain launch gates.
 
 Secret values are not Sorrel objects. Protocol, CLI, Vault, Runners, Hub, and UI
 carry `SecretRef` handles and policy/audit metadata. The CLI integrates upstream

@@ -4,16 +4,48 @@ All notable changes to `sorrel-core` are documented in this file.
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
+### Added
+
+- Add opt-in fixed-lane isolated working directories with backed-up format enablement ([#170](https://github.com/MGRAFF2006/sorrel/pull/170)).
+
+### Changed
+
+- Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
+- Protect Git export branches from unintended overwrites ([#104](https://github.com/MGRAFF2006/sorrel/pull/104)).
+- Enforce path restrictions in Core authorization and delegation ([#108](https://github.com/MGRAFF2006/sorrel/pull/108)).
+- Require previous authority for empty policy changes ([#109](https://github.com/MGRAFF2006/sorrel/pull/109)).
+- Evaluate Hub permissions through the packaged Rust Core adapter ([#111](https://github.com/MGRAFF2006/sorrel/pull/111)).
+- Detect changed files before reusing stat-cache blobs ([#127](https://github.com/MGRAFF2006/sorrel/pull/127)).
+- Declare and verify Rust 1.92 as the minimum toolchain ([#154](https://github.com/MGRAFF2006/sorrel/pull/154)).
+- Keep Rust workspace checks compatible with stable Clippy ([#158](https://github.com/MGRAFF2006/sorrel/pull/158)).
+- Explain workspace path selection without writing repository state ([#159](https://github.com/MGRAFF2006/sorrel/pull/159)).
+- Persist Unix object and metadata directories before publishing references ([#161](https://github.com/MGRAFF2006/sorrel/pull/161)).
+- Protect worktrees before restore, Git import, and Hub pull ([#162](https://github.com/MGRAFF2006/sorrel/pull/162)).
+- Record selected files and directories without committing unrelated edits ([#169](https://github.com/MGRAFF2006/sorrel/pull/169)).
+- Publish proposal candidates only after independent approval and trusted tests ([#172](https://github.com/MGRAFF2006/sorrel/pull/172)).
+- Restore green CI: Rust 1.100 clippy lint and Expo SDK 57 patch drift ([#180](https://github.com/MGRAFF2006/sorrel/pull/180)).
+- Preserve private file permissions when restoring snapshots ([#181](https://github.com/MGRAFF2006/sorrel/pull/181)).
+- Git export and first git sync no longer overwrite existing working-tree files ([#183](https://github.com/MGRAFF2006/sorrel/pull/183)).
+- A failed first `sorrel git import` no longer leaves a half-created workspace ([#195](https://github.com/MGRAFF2006/sorrel/pull/195)).
+- Make Git export, sync and merge recovery keep work and state consistent ([#220](https://github.com/MGRAFF2006/sorrel/pull/220)).
+- Report why Hub's Core bridge failed instead of a lease conflict ([#221](https://github.com/MGRAFF2006/sorrel/pull/221)).
+- Keep required CI independent of live services and test order ([#222](https://github.com/MGRAFF2006/sorrel/pull/222)).
+- Undo interrupted commands, remove and move linked workspaces, and record single hunks ([#223](https://github.com/MGRAFF2006/sorrel/pull/223)).
+- Offer Sorrel to agents over MCP, with previews, integrity checks, tested snapshots and handoffs ([#224](https://github.com/MGRAFF2006/sorrel/pull/224)).
+- Follow and cancel runs, and see proposals and their checks from the terminal ([#225](https://github.com/MGRAFF2006/sorrel/pull/225)).
+- Stack lanes for review, and hand out and take back parts of a project as slices ([#227](https://github.com/MGRAFF2006/sorrel/pull/227)).
+
 ### Fixed
 
-- Add shared workspace snapshot selection with nested Git/Sorrel ignore rules, protected dotenv-provider files, and tracked-file preservation.
-
-- Reject malformed Unicode and non-hexadecimal object IDs without panicking at text boundaries.
-- Preserve distinct paths when Git imports reuse identical subtrees under different directories.
-- Isolate concurrent object-store writes so identical objects cannot share or truncate a temporary file.
-- Merge adjacent text edits independently and preserve executable mode changes when the other side edits content, including binary files.
-- Reject file/directory merge collisions instead of silently dropping files.
-- Expose the tentative merged working snapshot so hosts can apply clean changes alongside unresolved conflicts.
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
+- Reject snapshot writes into version-control metadata ([#86](https://github.com/MGRAFF2006/sorrel/pull/86)).
+- Reject corrupt objects during deduplicated writes ([#93](https://github.com/MGRAFF2006/sorrel/pull/93)).
+- Prevent delegation from bypassing effective Core restrictions ([#112](https://github.com/MGRAFF2006/sorrel/pull/112)).
+- Fix Hub integration of default submissions and keep executable modes on Windows ([#230](https://github.com/MGRAFF2006/sorrel/pull/230)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -61,5 +93,7 @@ object-store expectations.
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

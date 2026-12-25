@@ -27,22 +27,24 @@ test('landing page exposes its primary navigation and theme controls', async () 
   assert.match(html, /href="\.\/docs\/index\.html"/);
 });
 
-test('landing page separates alpha, source-only, and future capabilities', async () => {
+test('landing page separates alpha and future capabilities', async () => {
   const html = await readFile(resolve(ROOT, 'index.html'), 'utf8');
   assert.match(html, /id="model"/);
   assert.match(html, /id="architecture"/);
   assert.match(html, /class="lane-map"/);
   assert.match(html, /<h3><span><\/span>In the alpha<\/h3>/);
-  assert.match(html, /<h3><span><\/span>In source builds<\/h3>/);
+  assert.match(html, /<h3><span><\/span>New in this alpha<\/h3>/);
   assert.match(html, /<h3><span><\/span>Not yet<\/h3>/);
   assert.match(html, /hosted pilot is invite-only/);
 });
 
-// Top-level commands of the published v0.1.0-alpha.2 CLI (`sorrel --help`).
+// Top-level commands of the published v0.1.0-alpha.3 CLI (`sorrel --help`).
 // The release is immutable, so commands labelled Alpha must come from this set.
 const ALPHA_COMMANDS = new Set([
   'init', 'status', 'diff', 'log', 'change', 'lane', 'stack', 'slice', 'workflow',
   'policy', 'grant', 'secret', 'env', 'run', 'remote', 'push', 'pull', 'merge', 'git',
+  'operation', 'checkpoint', 'undo', 'workspace', 'handoff', 'mcp', 'doctor', 'proposal',
+  'login', 'logout', 'auth',
 ]);
 
 function sorrelCommands(text) {
@@ -59,17 +61,11 @@ test('commands labelled Alpha exist in the published alpha CLI', async () => {
       assert.ok(ALPHA_COMMANDS.has(name), `${command} is labelled Alpha but is not an alpha command`);
     }
   }
-  // Source-only commands must not be presented as alpha features.
-  for (const [, command, availability] of tagged) {
-    if (/^sorrel (workspace|checkpoint|undo|operation)\b/.test(command)) {
-      assert.equal(availability, 'source', `${command} must be labelled Source`);
-    }
-  }
 
   const quickstart = /<div class="terminal-card"[\s\S]*?<pre[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1];
   assert.ok(quickstart, 'missing quickstart terminal');
   const text = quickstart.replace(/<[^>]+>/g, '');
-  assert.match(text, /releases\/download\/v0\.1\.0-alpha\.2\/sorrel-cli-installer\.sh/);
+  assert.match(text, /releases\/download\/v0\.1\.0-alpha\.3\/sorrel-cli-installer\.sh/);
   const used = sorrelCommands(text);
   assert.ok(used.length > 0);
   for (const name of used) assert.ok(ALPHA_COMMANDS.has(name), `quickstart uses non-alpha command ${name}`);
@@ -124,7 +120,7 @@ test('every authored documentation page loads shared code and sidebar enhancemen
 
   for (const htmlFile of htmlFiles) {
     const html = await readFile(htmlFile, 'utf8');
-    assert.match(html, /src="\.\/docs\.js\?v=0\.1\.0-alpha\.2"/);
+    assert.match(html, /src="\.\/docs\.js\?v=0\.1\.0-alpha\.3"/);
   }
 });
 

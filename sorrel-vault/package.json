@@ -1,6 +1,6 @@
 {
   "name": "@sorrel/vault",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": false,
   "description": "Sorrel secrets specification draft and local development vault prototype.",
   "type": "module",
