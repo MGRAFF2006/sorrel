@@ -21,3 +21,4 @@ hosting = "github"
 install-updater = false
 # Build everything once in this pull request; reverted before it is merged
 pr-run-mode = "upload"
+allow-dirty = ["ci"]
