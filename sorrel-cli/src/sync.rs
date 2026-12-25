@@ -365,8 +365,26 @@ pub fn push(
         None => SyncClient::new(remote)?,
     };
 
+    let uploaded = upload_snapshot_delta(&client, store, ref_name, local_snapshot_id)?;
+    client.advance_ref(ref_name, local_snapshot_id, false)?;
+
+    Ok(PushResult {
+        remote: remote_name.to_owned(),
+        ref_name: ref_name.to_owned(),
+        snapshot: local_snapshot_id.to_hex(),
+        uploaded,
+    })
+}
+
+/// Uploads snapshot objects using a remote ref as a read-only transfer baseline.
+pub fn upload_snapshot_delta(
+    client: &SyncClient,
+    store: &FileObjectStore,
+    baseline_ref: &str,
+    local_snapshot_id: &ObjectId,
+) -> io::Result<usize> {
     let refs = client.list_refs()?;
-    let remote_snapshot = ref_snapshot_hex(&refs, ref_name);
+    let remote_snapshot = ref_snapshot_hex(&refs, baseline_ref);
 
     let remote_have_id: Option<ObjectId> = match remote_snapshot.as_deref() {
         Some(hex) if !hex.is_empty() => Some(parse_object_id(hex)?),
@@ -402,16 +420,7 @@ pub fn push(
         }
     }
 
-    let uploaded = upload_object_ids(&client, store, &upload_ids)?;
-
-    client.advance_ref(ref_name, local_snapshot_id, false)?;
-
-    Ok(PushResult {
-        remote: remote_name.to_owned(),
-        ref_name: ref_name.to_owned(),
-        snapshot: local_snapshot_id.to_hex(),
-        uploaded,
-    })
+    upload_object_ids(client, store, &upload_ids)
 }
 
 /// Uploads an immutable comparison baseline without advancing or creating any ref.

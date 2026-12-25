@@ -513,8 +513,11 @@ sorrel pull origin   # downloads objects and restores the working tree
 
 ### Submit a lane for review
 
-`lane submit` uploads the active lane and opens a review proposal; a
-source-built CLI also uploads the target lane tip so Hub can compare the two.
+`lane submit` uploads the active lane and opens a review proposal. The alpha
+CLI moves remote `HEAD` to the proposed snapshot before review, so use a
+disposable repository. The current source CLI also uploads the target lane tip
+for comparison and leaves remote refs unchanged. Other checkouts still pull
+the last published snapshot by default.
 Without `--project-id` it creates or reuses a Hub project named after the
 repository id.
 
@@ -536,8 +539,9 @@ that project under **Projects**:
 - **Published `v0.1.0-alpha.2`:** open the project's **Reviews** tab. The alpha
   CLI records only the lane's snapshot, so there is no before/after comparison.
 
-Integrate the files locally with
-`sorrel merge "$LANE"`; Hub's “Mark as merged” only records the decision.
+After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
+to integrate locally and publish the result for other checkouts to pull.
+Hub's “Mark as merged” only records the decision.
 Without `jq`, copy the lane id from `sorrel lane list`.
 
 ### Hosted Hubs and authentication
