@@ -12,7 +12,7 @@ Node.js toolchain is required. Contributors can instead build from source with
 `cargo build -p sorrel-cli` from the monorepo root.
 
 Selecting lanes by name (`lane switch agent/feature`, `merge agent/feature` in
-sections 6–7) needs `v0.1.0-alpha.3` or later.
+sections 6–7) needs `v0.1.0-alpha.4` or later.
 
 ## 1. Initialize a repository
 

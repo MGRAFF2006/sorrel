@@ -766,7 +766,7 @@ for operator inspection. It is never silently adopted or overwritten.
 
 The enabled common manifest uses `sorrel.workspace.shared.v1`; linked manifests
 use `sorrel.workspace.link.v1`. These are local workspace formats, not protocol or
-object versions. CLIs from `v0.1.0-alpha.3` on reject versions they do not know
+object versions. CLIs from `v0.1.0-alpha.4` on reject versions they do not know
 before command side effects or recovery. **`v0.1.0-alpha.2` does not check the
 version and can write to an enabled repository: update every client first.** Standalone repositories keep `sorrel.protocol.v0` and existing behavior.
 To restore the pre-enable backup, stop all clients, preserve linked work

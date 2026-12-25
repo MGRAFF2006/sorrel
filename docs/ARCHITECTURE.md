@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-25
 
-This document describes the architecture of `v0.1.0-alpha.3`.
+This document describes the architecture of `v0.1.0-alpha.4`.
 Long-term product research lives in
 [`AGENT_NATIVE_VERSION_CONTROL_REPORT.md`](../AGENT_NATIVE_VERSION_CONTROL_REPORT.md);
 it is design background, not a statement that every described feature ships.
@@ -128,7 +128,7 @@ must be backed up before upgrading.
 `workspace enable` previews compatibility; `workspace enable --apply` performs
 full metadata/reference preflight and a durable, digested backup of original
 mutable metadata before atomically opting into `sorrel.workspace.shared.v1`.
-Standalone repositories retain v0 without startup conversion. CLIs from `v0.1.0-alpha.3`
+Standalone repositories retain v0 without startup conversion. CLIs from `v0.1.0-alpha.4`
 on reject workspace versions they do not know before recovery or mutation;
 `v0.1.0-alpha.2` does not check and must not be used on such a repository. Protocol schemas and immutable object formats remain v0.
 

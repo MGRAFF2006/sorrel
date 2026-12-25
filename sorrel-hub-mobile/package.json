@@ -1,6 +1,6 @@
 {
   "name": "sorrel-hub-mobile",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "private": true,
   "description": "Native iOS, iPadOS, and Android companion for Sorrel Hub.",
   "license": "MIT OR Apache-2.0",

@@ -4,7 +4,7 @@
 
 No changes yet.
 
-## [0.1.0-alpha.3] - 2026-12-25
+## [0.1.0-alpha.4] - 2026-12-25
 
 ### Changed
 
@@ -43,5 +43,5 @@ No package-specific changes.
 
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
-[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4

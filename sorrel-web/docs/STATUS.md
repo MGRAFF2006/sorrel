@@ -13,10 +13,10 @@ stack, see [GETTING_STARTED.md](GETTING_STARTED.md). The forward plan is
 ### Latest release
 
 The latest release is
-[`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+[`v0.1.0-alpha.4`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4)
 (2026-12-25), a developer preview.
 
-| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.3` |
+| Capability | `v0.1.0-alpha.2` | `v0.1.0-alpha.4` |
 | --- | :---: | :---: |
 | Local history, lanes, stacks, three-way merge | ✓ | ✓ |
 | Git import, export, colocated sync | ✓ | ✓ first import (without `--force`), Hub pull and restore protect unfinished work |
@@ -44,7 +44,7 @@ Before the release the repository gate ran on Linux x64. The macOS, Windows and
 Linux ARM64 builds and the desktop installers are built by the release workflow
 but were not run.
 
-### What `v0.1.0-alpha.3` adds
+### What `v0.1.0-alpha.4` adds
 
 **Recovery.** A durable operation log records every HEAD and lane-pointer
 transition. Named checkpoints point at recorded snapshots; `checkpoint restore`
@@ -154,7 +154,7 @@ not establish market demand; validate a complete workflow with design partners.
 
 ### Published alpha baseline
 
-[`v0.1.0-alpha.3`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+[`v0.1.0-alpha.4`](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4)
 has a **working local VCS loop** (init → change → lanes → merge → push/pull) on
 a content-addressed engine, **Git import/export and colocated sync**, a
 hostable Hub API with a writable web UI, and downloadable CLI installers. Its

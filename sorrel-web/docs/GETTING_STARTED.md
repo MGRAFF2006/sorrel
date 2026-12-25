@@ -17,23 +17,23 @@ Pick a path:
   [build from source](#build-from-source-or-run-the-development-hub).
 - **Operate the invite-only hosted pilot:** [hosted pilot from current source](#hosted-pilot-from-current-source).
 
-The published `v0.1.0-alpha.3` is a developer preview. Use disposable checkouts.
+The published `v0.1.0-alpha.4` is a developer preview. Use disposable checkouts.
 
 ## Install the CLI
 
-The [`v0.1.0-alpha.3` release](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3)
+The [`v0.1.0-alpha.4` release](https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.4)
 provides binaries for Linux, macOS and Windows on x64 and ARM64. Only the Linux
 x64 build was run; the macOS, Windows and Linux ARM64 builds are untested.
 
 ```sh
 # Linux and macOS
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.sh | sh
+  https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.4/sorrel-cli-installer.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.3/sorrel-cli-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/MGRAFF2006/sorrel/releases/download/v0.1.0-alpha.4/sorrel-cli-installer.ps1 | iex"
 ```
 
 The installers select the correct archive, verify its SHA-256 checksum, install
@@ -115,7 +115,7 @@ containers report healthy; if a port is taken, startup fails, so stop rather
 than pushing to whatever is listening. The separate project name
 `sorrel-demo-hub` keeps it from reconfiguring or stopping another Sorrel stack
 on the same machine. `SORREL_HUB_LOCAL_DEMO=1` is needed from
-`v0.1.0-alpha.3` on; the `v0.1.0-alpha.2` file does
+`v0.1.0-alpha.4` on; the `v0.1.0-alpha.2` file does
 not pass it through and works without it. The stack persists Hub state in the `hub-data` volume and explicitly
 provisions broad local demo grants. Use these flags only for an isolated demo.
 Without demo mode, private API reads and writes require a verified session and

@@ -19,3 +19,9 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# dist 0.32.0 asks for macos-14, which GitHub no longer offers, and builds for
+# Windows ARM64 in a container with an older Rust than Sorrel needs
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-latest"
+aarch64-pc-windows-msvc = "windows-11-arm"

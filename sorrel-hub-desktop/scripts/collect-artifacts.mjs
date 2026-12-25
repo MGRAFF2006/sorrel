@@ -11,7 +11,8 @@ import {
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const BUNDLE_SUFFIXES = ['.AppImage', '.app.tar.gz', '.deb', '.dmg', '.exe', '.msi', '.rpm'];
+// Not `.app.tar.gz`: it has the same name on both Macs, and the `.dmg` has the app.
+const BUNDLE_SUFFIXES = ['.AppImage', '.deb', '.dmg', '.exe', '.rpm'];
 
 export async function collectArtifacts(sourceDirectory, outputDirectory) {
   const entries = await readdir(sourceDirectory, { recursive: true, withFileTypes: true });
@@ -27,7 +28,8 @@ export async function collectArtifacts(sourceDirectory, outputDirectory) {
   await mkdir(outputDirectory, { recursive: true });
   const names = new Set();
   for (const source of sources) {
-    const name = basename(source);
+    // GitHub changes spaces in the names of release files, but not in the checksums.
+    const name = basename(source).replaceAll(' ', '-');
     if (names.has(name)) throw new Error(`duplicate desktop bundle name: ${name}`);
     names.add(name);
 
