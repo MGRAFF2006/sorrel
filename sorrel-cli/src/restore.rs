@@ -285,6 +285,9 @@ pub fn transition(
             return Err(would_overwrite(path));
         }
     }
+    for (path, content) in files {
+        refuse_read_only(path, content)?;
+    }
     let mut blobs = BTreeMap::new();
     for (path, content) in files {
         blobs.insert(path.clone(), engine(write_blob(store, content))?.id);
@@ -382,6 +385,23 @@ fn would_overwrite(path: &Path) -> io::Error {
     ))
 }
 
+/// Replacing a file would work, but someone meant it to stay as it is.
+fn refuse_read_only(path: &Path, content: &[u8]) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.permissions().readonly()
+                && fs::read(path)? != content =>
+        {
+            Err(io::Error::other(format!(
+                "restore target is read-only: {}",
+                repo::display_path(path)
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A checked restore. Making the plan changes nothing.
 struct Restore {
     target: ObjectId,
@@ -467,7 +487,7 @@ impl Restore {
                 }
             }
         }
-        for path in target_files.keys() {
+        for (path, content) in &target_files {
             match fs::symlink_metadata(path) {
                 Ok(metadata) if metadata.is_dir() => {
                     validate_directory_replacement(path, &removed, &current_paths)?;
@@ -489,6 +509,7 @@ impl Restore {
                     }
                     #[cfg(not(unix))]
                     let _ = metadata;
+                    refuse_read_only(path, content)?;
                 }
                 Err(error)
                     if matches!(
