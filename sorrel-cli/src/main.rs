@@ -1558,8 +1558,12 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         if !paths.is_empty() {
             // Together with hunks, all is checked before anything is stored.
             snapshot = match &hunks {
-                Some((preview, _)) => {
-                    record_paths(preview, &base_id, paths, &mut stat_cache, options.clone())?
+                Some((preview, hunks)) => {
+                    // A secret configuration decides about the files of `paths` too.
+                    let configs = sorrel_core::PROVIDER_CONFIGS.iter().map(PathBuf::from);
+                    let configs = configs.filter(|name| hunks.whole.contains(name));
+                    let paths: Vec<_> = paths.iter().cloned().chain(configs).collect();
+                    record_paths(preview, &base_id, &paths, &mut stat_cache, options.clone())?
                 }
                 None => record_paths(&store, &base_id, paths, &mut stat_cache, options.clone())?,
             };
@@ -1666,26 +1670,25 @@ fn recorded_secret(error: SnapshotError, advice: &str) -> io::Error {
     }
 }
 
-/// Stores files that a restore of `target` is about to replace, unless `target`
-/// names them as secrets. Those stay out of the store and must not be deleted.
-fn store_replaced_files(
-    preview: &StatusPreview,
-    store: &FileObjectStore,
-    current: &ObjectId,
+/// Refuses if a forced restore of `target` would delete a file of `previous` that
+/// `target` names as a secret. Unrecorded contents would not come back.
+fn keep_secrets_of(
+    store: &impl ObjectStore,
+    previous: &ObjectId,
     target: &ObjectId,
 ) -> io::Result<()> {
-    let files = to_io(read_snapshot_files(preview, current))?
+    let files = snapshot_modes(store, previous)?
         .into_keys()
+        .filter(|path| fs::symlink_metadata(path).is_ok())
         .collect();
     sorrel_core::validate_copied_paths_secrets(
-        preview,
+        store,
         ".",
         target,
         &files,
         &repo::registry_dir(repo::SECRETS_DIR),
     )
-    .map_err(|error| recorded_secret(error, "move it away or restore that configuration first"))?;
-    to_io(sorrel_core::copy_snapshot(preview, store, current))
+    .map_err(|error| recorded_secret(error, "move it away or restore that configuration first"))
 }
 
 fn record_paths(
@@ -2862,11 +2865,16 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         {
             return Err(io::Error::other(GIT_WORKTREE_DIFFERS));
         }
-        store_replaced_files(&preview, &store, &current.id, &imported.head_snapshot)?;
+        keep_secrets_of(&preview, &current.id, &imported.head_snapshot)?;
+        to_io(sorrel_core::copy_snapshot(&preview, &store, &current.id))?;
         preview.close()?;
         current.id
     } else {
-        head_snapshot_id(&head)?.unwrap_or(imported.empty_base_snapshot)
+        let previous = head_snapshot_id(&head)?.unwrap_or(imported.empty_base_snapshot);
+        if args.force {
+            keep_secrets_of(&store, &previous, &imported.head_snapshot)?;
+        }
+        previous
     };
     let prepared = repo::prepare_head_transition(
         &repo::Head {
@@ -3325,7 +3333,10 @@ fn git_sync_finish_pull(
                 "working tree has uncommitted changes; commit or discard them, or pass --force",
             ));
         }
-        store_replaced_files(&preview, store, &current, &target)?;
+        if !clean {
+            keep_secrets_of(&preview, &current, &target)?;
+        }
+        to_io(sorrel_core::copy_snapshot(&preview, store, &current))?;
         preview.close()?;
         return restore::switch(store, "git sync", &current, &target, prepared);
     }

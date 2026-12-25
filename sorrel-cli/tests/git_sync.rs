@@ -129,6 +129,32 @@ fn force_does_not_delete_a_secret_that_git_names() {
     kept(&["git", "sync", ".", "--force"]);
 }
 
+/// The same if the file was recorded before it became a secret.
+#[test]
+fn force_does_not_delete_a_recorded_file_that_became_a_secret() {
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    sorrel_json(root, &["init", "--json"]);
+    std::fs::write(root.join(".env.dev.example"), "TOKEN=\n").unwrap();
+    sorrel_json(root, &["change", "create", "-m", "template", "--json"]);
+    std::fs::write(
+        root.join("secretspec.toml"),
+        "provider = 'dotenv:.env.dev.example'\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".env.dev.example"), "TOKEN=REAL_SECRET\n").unwrap();
+    git(root, &["init", "-b", "main"]);
+    git(root, &["add", "secretspec.toml"]);
+    git(root, &["commit", "-m", "names a secret"]);
+    let error = sorrel_error(root, &["git", "import", ".", "--force"]);
+    assert!(error.contains(".env.dev.example is a secret"), "{error}");
+    // The two histories are unrelated, so this only sets the one of Git aside.
+    let synced = sorrel_json(root, &["git", "sync", ".", "--force", "--json"]);
+    assert_eq!(synced["status"], "diverged");
+    let kept = std::fs::read_to_string(root.join(".env.dev.example")).unwrap();
+    assert_eq!(kept, "TOKEN=REAL_SECRET\n");
+}
+
 #[test]
 fn sync_pushes_new_snapshots_to_git() {
     let temp = TempDir::new().expect("temp");

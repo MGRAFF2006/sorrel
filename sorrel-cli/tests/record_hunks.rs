@@ -360,3 +360,28 @@ fn a_part_of_the_configuration_is_checked_with_the_files_it_names() {
     assert!(!sorrel_core::ObjectStore::has(&store, &id).unwrap());
     json(root, &["change", "create", "-m", "x", "--hunk", &path]);
 }
+
+#[test]
+fn the_whole_configuration_selected_by_hunk_decides_like_its_path() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    json(root, &["init"]);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/settings.txt"), "SECRET\n").unwrap();
+    fs::write(
+        root.join("secretspec.toml"),
+        "provider = 'dotenv:src/settings.txt'\n",
+    )
+    .unwrap();
+    json(root, &["change", "create", "-m", "base"]);
+    fs::remove_file(root.join("secretspec.toml")).unwrap();
+    fs::write(root.join("src/settings.txt"), "template\n").unwrap();
+    let removal = id_of(root, "secretspec.toml", "provider");
+    json(
+        root,
+        &[
+            "change", "create", "-m", "x", "--hunk", &removal, "--path", "src",
+        ],
+    );
+    assert!(hunks(root).is_empty());
+}
