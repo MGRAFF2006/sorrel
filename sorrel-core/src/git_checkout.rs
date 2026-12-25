@@ -100,7 +100,15 @@ pub(crate) fn refuse_branch_in_use(repo: &git2::Repository, refname: &str) -> Gi
                 Err(error) => Err(io_error(git_dir.join(name).display().to_string())(error)),
             }
         };
-        if !is_own && !(bare && *git_dir == common) {
+        let is_checkout = !(bare && *git_dir == common);
+        // The old form of a symbolic HEAD. libgit2 reads it as detached, so an
+        // export would not update the index even of its own checkout.
+        if let (true, Ok(target)) = (is_checkout, fs::read_link(git_dir.join("HEAD"))) {
+            if resolve_ref_name(repo, &target.to_string_lossy())? == refname {
+                return Err(in_use(git_dir, "checked out through a symbolic link"));
+            }
+        }
+        if !is_own && is_checkout {
             if let Some(target) = read("HEAD")?.strip_prefix("ref:") {
                 if resolve_ref_name(repo, target.trim())? == refname {
                     return Err(in_use(git_dir, "checked out"));

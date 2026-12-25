@@ -2369,7 +2369,16 @@ fn refuse_pending_merge_at_destination(git_path: &Path) -> io::Result<()> {
     // The path itself too: Git may not be initialized there yet.
     let checkout = to_io(git_checkout_root(git_path))?;
     for root in std::iter::once(git_path).chain(checkout.as_deref()) {
-        if repo::merge_in_progress_at(root) {
+        let pending = repo::merge_in_progress_at(root).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot tell whether a merge is in progress in {}: {error}",
+                    root.display()
+                ),
+            )
+        })?;
+        if pending {
             return Err(io::Error::other(format!(
                 "a merge is in progress in {}; finish it there with `sorrel merge --continue` or `sorrel merge --abort` before exporting to it",
                 root.display()

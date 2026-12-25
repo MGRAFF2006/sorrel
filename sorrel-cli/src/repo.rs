@@ -948,13 +948,24 @@ pub fn merge_state_path() -> PathBuf {
 /// MERGE_STATE path counts, so a damaged one cannot be bypassed.
 #[must_use]
 pub fn merge_in_progress() -> bool {
-    merge_in_progress_at(Path::new("."))
+    // An unreadable workspace fails elsewhere; until then assume the worst.
+    merge_in_progress_at(Path::new(".")).unwrap_or(true)
 }
 
-/// Like [`merge_in_progress`], for the workspace rooted at `root`.
-#[must_use]
-pub fn merge_in_progress_at(root: &Path) -> bool {
-    fs::symlink_metadata(root.join(merge_state_path())).is_ok()
+/// Like [`merge_in_progress`], for the workspace rooted at `root`, if any.
+pub fn merge_in_progress_at(root: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(root.join(merge_state_path())) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// On-disk record for an in-progress conflicted merge.
