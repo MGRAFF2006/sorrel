@@ -93,8 +93,8 @@ aborting would delete.
 `status`, `diff`, and `change create` honor nested `.gitignore` and
 `.sorrelignore` rules. Ordinary files already tracked at HEAD remain tracked even
 when ignored later. `.env`, `.env.*`, and configured local dotenv-provider paths
-are protected before contents enter the object store; `.env.example` remains an
-ordinary file. Ignore negation cannot reinclude protected secret files.
+are protected before contents enter the object store; `.env.example` and
+`.env.<name>.example` remain ordinary files unless configured as a provider. Ignore negation cannot reinclude protected secret files.
 
 Record literal paths with repeatable `--path` selectors:
 

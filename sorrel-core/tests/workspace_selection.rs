@@ -31,7 +31,10 @@ fn filters_secrets_and_nested_ignore_rules_before_storing_blobs_or_using_cache()
     for (path, value) in [
         (".env", "SENSITIVE_DEFAULT"),
         ("src/.env.production", "SENSITIVE_NESTED"),
+        ("src/.env.example.local", "SENSITIVE_AFTER_EXAMPLE"),
+        ("src/.env.examples", "SENSITIVE_PLURAL"),
         (".env.example", "TOKEN=replace-me"),
+        ("src/.env.production.example", "TOKEN=replace-me-too"),
         ("private.txt", "PRIVATE_IGNORED"),
         ("build/output", "BUILD_IGNORED"),
         ("src/delete.tmp", "TEMP_IGNORED"),
@@ -79,6 +82,7 @@ fn filters_secrets_and_nested_ignore_rules_before_storing_blobs_or_using_cache()
             ".sorrelignore",
             ".env.example",
             "keep.tmp",
+            "src/.env.production.example",
             "src/.gitignore",
             "src/.sorrelignore",
             "src/local.txt",
@@ -90,6 +94,8 @@ fn filters_secrets_and_nested_ignore_rules_before_storing_blobs_or_using_cache()
     for value in [
         "SENSITIVE_DEFAULT",
         "SENSITIVE_NESTED",
+        "SENSITIVE_AFTER_EXAMPLE",
+        "SENSITIVE_PLURAL",
         "PRIVATE_IGNORED",
         "BUILD_IGNORED",
         "TEMP_IGNORED",
@@ -237,9 +243,14 @@ fn protects_absolute_encoded_and_example_provider_paths() {
     write(root.path(), "private/encoded file", "ENCODED_SECRET");
     write(root.path(), "private/absolute", "ABSOLUTE_SECRET");
     write(root.path(), ".env.example", "EXAMPLE_IS_CONFIGURED_SECRET");
+    write(
+        root.path(),
+        ".env.dev.example",
+        "NAMED_EXAMPLE_IS_CONFIGURED_SECRET",
+    );
     let absolute = root.path().join("private/absolute");
     write(root.path(), "sorrel.secrets.yml", &format!(
-        "secretRefs:\n  - provider: 'DOTENV://private/encoded%20file?option=true#fragment'\n  - uri: 'dotenv:{}'\n  - provider: 'dotenv:.env.example'\n", absolute.display(),
+        "secretRefs:\n  - provider: 'DOTENV://private/encoded%20file?option=true#fragment'\n  - uri: 'dotenv:{}'\n  - provider: 'dotenv:.env.example'\n  - provider: 'dotenv:.env.dev.example'\n", absolute.display(),
     ));
     let snapshot = materialize_workspace_snapshot(
         &store,
@@ -250,13 +261,19 @@ fn protects_absolute_encoded_and_example_provider_paths() {
     )
     .unwrap();
     let files = read_snapshot_files(&store, &snapshot.id).unwrap();
-    for path in ["private/encoded file", "private/absolute", ".env.example"] {
+    for path in [
+        "private/encoded file",
+        "private/absolute",
+        ".env.example",
+        ".env.dev.example",
+    ] {
         assert!(!files.contains_key(Path::new(path)));
     }
     for value in [
         "ENCODED_SECRET",
         "ABSOLUTE_SECRET",
         "EXAMPLE_IS_CONFIGURED_SECRET",
+        "NAMED_EXAMPLE_IS_CONFIGURED_SECRET",
     ] {
         assert!(!store.has(&blob_id(value)).unwrap());
     }

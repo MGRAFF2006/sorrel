@@ -648,6 +648,34 @@ mod tests {
     }
 
     #[test]
+    fn imports_example_environment_files_unless_the_commit_configures_them() {
+        let git_dir = make_linear_repo();
+        let import = |store: &InMemoryObjectStore| {
+            git_import(store, GitImportOptions::new(git_dir.path(), "repo_git_env"))
+        };
+        std::fs::create_dir(git_dir.path().join("examples")).unwrap();
+        std::fs::write(git_dir.path().join("examples/.env.dev.example"), "A=b\n").unwrap();
+        git(git_dir.path(), &["add", "-f", "."]);
+        git(git_dir.path(), &["commit", "-m", "example"]);
+        let store = InMemoryObjectStore::new();
+        let head = import(&store).unwrap().head_snapshot;
+        let files = crate::read_snapshot_files(&store, &head).unwrap();
+        assert!(files.contains_key(Path::new("examples/.env.dev.example")));
+
+        std::fs::write(
+            git_dir.path().join("secretspec.toml"),
+            "provider = 'dotenv:examples/.env.dev.example'\n",
+        )
+        .unwrap();
+        git(git_dir.path(), &["add", "-f", "."]);
+        git(git_dir.path(), &["commit", "-m", "it holds secrets now"]);
+        let store = InMemoryObjectStore::new();
+        let error = import(&store).unwrap_err().to_string();
+        assert!(error.contains("examples/.env.dev.example"), "{error}");
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
     fn limit_imports_newest_n_commits() {
         let git_dir = make_linear_repo();
         let store = InMemoryObjectStore::new();

@@ -194,8 +194,9 @@ Omitting selectors keeps full-workspace behavior. Selective recording rejects a
 pending merge and does not bypass recovery's dirty-work guard. There is no staging
 area.
 
-Files named `.env` or `.env.*` are always protected, except `.env.example`, which
-follows ordinary ignore rules unless explicitly configured as a secret source.
+Files named `.env` or `.env.*` are always protected, except `.env.example` and
+`.env.<name>.example`, which follow ordinary ignore rules unless explicitly
+configured as a secret source. Git import applies the same rule to all history.
 Configured `dotenv:` / `dotenv://` file paths in `sorrel.secrets.yml`,
 `.sorrel/secrets/*.json`, and `secretspec.toml`, plus Vault's declared local import
 files, are also protected. Protection includes case variants and canonical
