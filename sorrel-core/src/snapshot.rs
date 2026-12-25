@@ -1356,26 +1356,31 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
         ))
 }
 
-/// Whether someone else than a new file or directory at `path` would let in has
-/// access to the one that is there, or could have by its permissions.
+/// Names whom the permissions of the file or directory at `path` are for, unless
+/// a new one there would let in the same.
 #[cfg(unix)]
-pub(crate) fn has_other_access(path: &Path) -> io::Result<bool> {
+pub(crate) fn special_access(path: &Path) -> io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)?;
-    let owner = rustix::process::geteuid().as_raw();
-    Ok(
-        (metadata.uid(), metadata.gid()) != (owner, group_from(path)?)
-            || extended_attributes(path)?
-                .keys()
-                .any(|name| name.starts_with(b"system.posix_acl_"))
-            || extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..]),
-    )
+    let belongs_to = (metadata.uid(), metadata.gid());
+    let lists: Vec<_> = extended_attributes(path)?
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(b"system.posix_acl_"))
+        .collect();
+    if belongs_to == (rustix::process::geteuid().as_raw(), group_from(path)?)
+        && lists.is_empty()
+        && !extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..])
+    {
+        return Ok(None);
+    }
+    let access = format!("{belongs_to:?} {lists:?}");
+    Ok(Some(ObjectId::for_bytes(access.as_bytes()).to_hex()))
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-pub(crate) fn has_other_access(_: &Path) -> io::Result<bool> {
-    Ok(false)
+pub(crate) fn special_access(_: &Path) -> io::Result<Option<String>> {
+    Ok(None)
 }
 
 /// The group of what is created at `path`.

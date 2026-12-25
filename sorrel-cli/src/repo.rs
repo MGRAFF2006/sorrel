@@ -662,6 +662,12 @@ fn recover_shared_metadata_transaction(common: &Path) -> io::Result<()> {
             "journal workspace identity disagrees with registration",
         ));
     }
+    if !layout.binding.root.exists() {
+        return Err(io::Error::other(format!(
+            "a command that was recording work in {} was interrupted, and the directory is gone; if you moved it, move it back and run `sorrel status` there first",
+            display_path(&layout.binding.root)
+        )));
+    }
     crate::workspace::validate_link(&layout)?;
     let local = layout.binding.root.join(SORREL_DIR);
     let digest = if layout.id == "default" {

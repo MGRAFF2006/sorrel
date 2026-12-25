@@ -420,6 +420,10 @@ fn common_lock_replays_interrupted_cross_root_publication_before_another_workspa
     let expected = interrupted_record(&f);
     let main_before = head(&f.main);
     let journal = read(f.common().join("metadata-transaction.json"));
+    let elsewhere = f.other.with_file_name("elsewhere");
+    fs::rename(&f.other, &elsewhere).unwrap();
+    fail(&f.main, &["change", "create", "-m", "x"], "move it back");
+    fs::rename(&elsewhere, &f.other).unwrap();
     // First publication already renamed: replay must accept its exact digest/history and finish the rest.
     let entry = &journal["entries"][0];
     fs::rename(

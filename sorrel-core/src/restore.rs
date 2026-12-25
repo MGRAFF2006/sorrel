@@ -6,9 +6,9 @@
 //! kept.
 
 use crate::snapshot::{
-    blob_id, file_mode, has_other_access, parse_object_id, read_blob, read_snapshot, read_tree,
-    replace_file_with_mode, safe_target_path, EntryMode, EntryType, FileMode, SnapshotError,
-    SnapshotResult,
+    blob_id, file_mode, parse_object_id, read_blob, read_snapshot, read_tree,
+    replace_file_with_mode, safe_target_path, special_access, EntryMode, EntryType, FileMode,
+    SnapshotError, SnapshotResult,
 };
 use crate::{ObjectId, ObjectStore};
 use serde::{Deserialize, Serialize};
@@ -87,15 +87,15 @@ pub enum Original {
         /// Permission bits, with those that new entries inherit from.
         mode: u32,
         /// See [`Original::File`].
-        shared: bool,
+        access: Option<String>,
     },
     /// A regular file.
     File {
         /// Permission bits.
         mode: u32,
-        /// It has another owner or group than a new one would, or an access
-        /// list. For a new one the same permission bits would let in others.
-        shared: bool,
+        /// Identifies its owner, group and access list if a new one would have
+        /// others. The same permission bits would then let in other people.
+        access: Option<String>,
         /// Object id of its content as a blob.
         blob: String,
         /// The content is not in the object store but in the `saved` directory,
@@ -160,7 +160,7 @@ pub fn record_originals(
                 }
                 Original::File {
                     mode: permission_bits(&target)?,
-                    shared: is_shared(&target)?,
+                    access: access(&target)?,
                     blob: id.to_hex(),
                     saved: !recorded,
                 }
@@ -182,12 +182,12 @@ fn directory(path: &Path) -> SnapshotResult<Original> {
     };
     Ok(Original::Directory {
         mode,
-        shared: is_shared(path)?,
+        access: access(path)?,
     })
 }
 
-fn is_shared(path: &Path) -> SnapshotResult<bool> {
-    has_other_access(path).map_err(|source| SnapshotError::io(path, source))
+fn access(path: &Path) -> SnapshotResult<Option<String>> {
+    special_access(path).map_err(|source| SnapshotError::io(path, source))
 }
 
 /// Directories that exist once `new` and `extra` are written.
@@ -208,6 +208,26 @@ fn permission_bits(path: &Path) -> SnapshotResult<u32> {
     use std::os::unix::fs::PermissionsExt;
     let metadata = fs::symlink_metadata(path).map_err(|source| SnapshotError::io(path, source))?;
     Ok(metadata.permissions().mode() & 0o777)
+}
+
+/// Whether a file at `path` has other hard links.
+fn has_other_names(path: &Path) -> SnapshotResult<bool> {
+    #[cfg(unix)]
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {
+            return Ok(std::os::unix::fs::MetadataExt::nlink(&metadata) > 1)
+        }
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(source) => return Err(SnapshotError::io(path, source)),
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(false)
 }
 
 #[cfg(not(unix))]
@@ -312,22 +332,27 @@ pub fn undo_restore(
     // Those that let in others than before, who could read what is put there.
     let mut opened: Vec<&Path> = Vec::new();
     for (path, original) in originals {
-        if let Original::Directory { mode, shared } = original {
+        if let Original::Directory {
+            mode,
+            access: special,
+        } = original
+        {
             match look(root, path)? {
                 Found::Directory => {
                     let target = safe_target_path(root, path)?;
                     if permission_bits(&target)? & !mode & 0o077 != 0
-                        || *shared && !is_shared(&target)?
+                        || access(&target)? != *special
                     {
                         opened.push(path);
                     }
                 }
                 Found::Missing => {
                     create_private_dir(&safe_target_path(root, path)?)?;
-                    if *shared {
+                    if special.is_some() {
                         restricted.push(path.clone());
                     }
-                    recreated.push((path, if *shared { mode & 0o700 } else { *mode }));
+                    let mask = if special.is_some() { 0o700 } else { 0o7777 };
+                    recreated.push((path, mode & mask));
                 }
                 Found::File(_) | Found::Blocked | Found::Other => {
                     kept.insert(path.clone());
@@ -338,7 +363,7 @@ pub fn undo_restore(
     for (path, original) in originals {
         let Original::File {
             mode,
-            shared,
+            access: special,
             blob,
             saved: is_saved,
         } = original
@@ -350,17 +375,18 @@ pub fn undo_restore(
         // A restore keeps who may read and write a file. If that is different
         // now, someone changed it since, or created another file with the same
         // content. Neither may open the original to more people.
-        let (mut bits, lost_access) = match &found {
-            Found::File(_) => {
-                let target = safe_target_path(root, path)?;
-                (
-                    mode & (permission_bits(&target)? | 0o111),
-                    *shared && !is_shared(&target)?,
-                )
-            }
-            _ => (*mode, *shared),
+        let target = safe_target_path(root, path)?;
+        let is_there = matches!(&found, Found::File(current) if blob_id(current) == id);
+        let linked = !is_there && has_other_names(&target)?;
+        let (mut bits, special_now) = match &found {
+            Found::File(_) => (
+                mode & (permission_bits(&target)? | 0o111),
+                if linked { None } else { access(&target)? },
+            ),
+            _ => (*mode, None),
         };
-        let private = lost_access || opened.iter().any(|directory| path.starts_with(directory));
+        let opened = opened.iter().any(|directory| path.starts_with(directory));
+        let private = !is_there && (opened || special_now != *special);
         if private {
             bits &= 0o700;
         }
@@ -384,7 +410,10 @@ pub fn undo_restore(
         } else {
             read_blob(store, &id)?.content
         };
-        let target = safe_target_path(root, path)?;
+        if linked {
+            // Its other names, perhaps a backup made since, keep the content.
+            fs::remove_file(&target).map_err(|source| SnapshotError::io(&target, source))?;
+        }
         replace_file_with_mode(&target, &content, FileMode::Exact(bits), scratch)?;
         if private {
             restricted.push(path.clone());
@@ -592,10 +621,18 @@ mod tests {
         let store = InMemoryObjectStore::new();
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
-        put(root, &[("again", "new")]);
+        put(root, &[("again", "new"), ("other", "new")]);
         let to = snapshot(&store, root);
-        put(root, &[("plain", "old"), ("team", "old"), ("again", "old")]);
-        for path in ["plain", "team", "again"] {
+        put(
+            root,
+            &[
+                ("plain", "old"),
+                ("team", "old"),
+                ("again", "old"),
+                ("other", "old"),
+            ],
+        );
+        for path in ["plain", "team", "again", "other"] {
             fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o640)).unwrap();
         }
         let from = snapshot(&store, root);
@@ -615,7 +652,7 @@ mod tests {
         }
         let name = "system.posix_acl_access";
         // Not every filesystem has them.
-        for path in ["team", "again"] {
+        for path in ["team", "again", "other"] {
             if lsetxattr(root.join(path), name, &list, XattrFlags::empty()).is_err() {
                 return;
             }
@@ -623,18 +660,48 @@ mod tests {
         let extra = BTreeMap::new();
         let from = (&from, &from);
         let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
-        for path in ["plain", "team", "again"] {
+        for path in ["plain", "team", "again", "other"] {
             fs::remove_file(root.join(path)).unwrap();
         }
-        // Someone else's new file has no access list.
-        put(root, &[("again", "new")]);
+        // The new files have no access list, or one for somebody else.
+        put(root, &[("again", "new"), ("other", "new")]);
+        let named = list.windows(4).position(|id| id == 12345u32.to_le_bytes());
+        list[named.unwrap()] ^= 1;
+        lsetxattr(root.join("other"), name, &list, XattrFlags::empty()).unwrap();
         let (saved, scratch) = (saved.path(), saved.path());
         let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
-        assert_eq!(undone.restricted, ["again", "team"].map(PathBuf::from));
-        assert_eq!(fs::read(root.join("again")).unwrap(), b"old");
-        assert_eq!(permission_bits(&root.join("again")).unwrap(), 0o600);
+        assert_eq!(
+            undone.restricted,
+            ["again", "other", "team"].map(PathBuf::from)
+        );
+        for path in ["again", "other"] {
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"old");
+            assert_eq!(permission_bits(&root.join(path)).unwrap(), 0o600);
+        }
         assert_eq!(permission_bits(&root.join("plain")).unwrap(), 0o640);
         assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_linked_backup_keeps_its_content() {
+        let store = InMemoryObjectStore::new();
+        let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = tree.path();
+        put(root, &[("file", "new")]);
+        let to = snapshot(&store, root);
+        put(root, &[("file", "old")]);
+        let from = snapshot(&store, root);
+        let extra = BTreeMap::new();
+        let from = (&from, &from);
+        let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
+        put(root, &[("file", "new")]);
+        let backup = saved.path().join("backup");
+        fs::hard_link(root.join("file"), &backup).unwrap();
+        let (saved, scratch) = (saved.path(), saved.path());
+        undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"old");
+        assert_eq!(fs::read(backup).unwrap(), b"new");
     }
 
     #[cfg(unix)]
