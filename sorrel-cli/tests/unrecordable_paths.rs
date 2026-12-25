@@ -53,12 +53,13 @@ fn status_and_diff_name_paths_that_cannot_be_recorded() {
     let dir = workspace();
     let root = dir.path();
     std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
-    let mut expected = vec![json!({ "path": "link", "reason": "symbolic-link" })];
+    let mut expected =
+        vec![json!({ "path": "link", "escapedPath": "link", "reason": "symbolic-link" })];
     let invalid = write_invalid_name(root);
     if invalid {
         expected.insert(
             0,
-            json!({ "path": "bad\u{fffd}.txt", "reason": "invalid-name" }),
+            json!({ "path": "bad\u{fffd}.txt", "escapedPath": r"bad\xFF.txt", "reason": "invalid-name" }),
         );
     }
 

@@ -215,37 +215,33 @@ pub fn validate_workspace_snapshot_secrets(
 /// removes files of the tentative `snapshot`. The merge may have changed the
 /// provider configuration, so what `recorded`, the snapshot to return to, names
 /// as protected counts as well. `conflicted` holds the content with conflict
-/// markers the merge wrote; only a configuration that is still exactly that may
-/// be unparseable, since any other could hide a protected file. Only files that
-/// exist can be lost; the others do not matter.
+/// markers the merge wrote. Only a configuration that is still exactly that may
+/// be unparseable, since any other could hide a protected file; what both
+/// sides, `recorded` and `incoming`, name counts then. Only files that exist can
+/// be lost; the others do not matter.
 pub fn validate_workspace_snapshot_secrets_during_merge(
     store: &impl ObjectStore,
     root: impl AsRef<Path>,
     snapshot: &ObjectId,
     secret_registry: &Path,
     recorded: &ObjectId,
+    incoming: &ObjectId,
     conflicted: &BTreeMap<PathBuf, Vec<u8>>,
 ) -> SnapshotResult<()> {
     let root = root.as_ref();
     let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
     let mut selection = WorkspaceSelection::empty(&root);
-    let recorded = read_tree(store, &read_snapshot(store, recorded)?.root_tree.id)?;
     for name in PROVIDER_CONFIGS {
         if let Some(bytes) = read_optional(&root.join(name))? {
             match parse_provider_config(&root.join(name), &bytes) {
                 Ok(config) => selection.protect_providers(Path::new(name), &config)?,
-                Err(_) if conflicted.get(Path::new(name)) == Some(&bytes) => {}
+                Err(_) if conflicted.get(Path::new(name)) == Some(&bytes) => {
+                    selection.add_recorded_provider_config(store, incoming, name)?;
+                }
                 Err(error) => return Err(error),
             }
         }
-        let entry = recorded
-            .entries
-            .iter()
-            .find(|entry| entry.entry_type == EntryType::File && entry.path == Path::new(name));
-        if let Some(entry) = entry {
-            let blob = crate::read_blob(store, &entry.object.id)?;
-            selection.add_provider_config(Path::new(name), &blob.content)?;
-        }
+        selection.add_recorded_provider_config(store, recorded, name)?;
     }
     selection.load_provider_registry(secret_registry)?;
     let tree = read_snapshot(store, snapshot)?.root_tree.id;
@@ -678,6 +674,27 @@ impl WorkspaceSelection {
         self.protect_providers(path, &config)
     }
 
+    /// Adds the configuration `name` that `snapshot` records, if any.
+    fn add_recorded_provider_config(
+        &mut self,
+        store: &impl ObjectStore,
+        snapshot: &ObjectId,
+        name: &str,
+    ) -> SnapshotResult<()> {
+        let tree = read_tree(store, &read_snapshot(store, snapshot)?.root_tree.id)?;
+        let entry = tree
+            .entries
+            .iter()
+            .find(|entry| entry.entry_type == EntryType::File && entry.path == Path::new(name));
+        match entry {
+            Some(entry) => {
+                let blob = crate::read_blob(store, &entry.object.id)?;
+                self.add_provider_config(Path::new(name), &blob.content)
+            }
+            None => Ok(()),
+        }
+    }
+
     fn protect_providers(&mut self, path: &Path, config: &Value) -> SnapshotResult<()> {
         let file = self.root.join(path);
         self.json_providers(config)?;
@@ -850,5 +867,47 @@ fn config_error(path: &Path, message: impl std::fmt::Display) -> SnapshotError {
     SnapshotError::WorkspaceConfiguration {
         path: path.to_owned(),
         message: message.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{materialize_snapshot, InMemoryObjectStore, SnapshotOptions};
+
+    /// Two clean text merges can record a configuration that does not parse.
+    /// Deleting it on the other side leaves it in place without markers.
+    #[test]
+    fn an_incoming_configuration_that_cannot_be_read_stops_an_abort() {
+        let store = InMemoryObjectStore::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let snapshot = || {
+            materialize_snapshot(&store, root, SnapshotOptions::new("repo"))
+                .unwrap()
+                .id
+        };
+        let recorded = snapshot();
+        let broken = b"[project]\nname = \"a\"\nname = \"b\"\n".to_vec();
+        fs::write(root.join("secretspec.toml"), &broken).unwrap();
+        let incoming = snapshot();
+        let conflicted = BTreeMap::from([(PathBuf::from("secretspec.toml"), broken)]);
+        let check = || {
+            validate_workspace_snapshot_secrets_during_merge(
+                &store,
+                root,
+                &incoming,
+                &root.join("no-registry"),
+                &recorded,
+                &incoming,
+                &conflicted,
+            )
+        };
+        assert!(matches!(
+            check(),
+            Err(SnapshotError::WorkspaceConfiguration { .. })
+        ));
+        fs::remove_file(root.join("secretspec.toml")).unwrap();
+        check().unwrap();
     }
 }

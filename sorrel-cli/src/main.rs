@@ -2858,7 +2858,7 @@ fn park_git_lane(
         let id = id.as_str();
         let entry = lanes
             .iter()
-            .find(|lane| field(lane, "id", id))
+            .find(|lane| field(lane, "id", id) && field(lane, "name", &name))
             .ok_or_else(|| io::Error::other(format!("lane {name:?} has no record")))?;
         let head = repo::load_lane_head(id)?
             .map(|hex| to_io(parse_object_id_hex(&hex)))
@@ -3016,7 +3016,7 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     let head_snapshot =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
-    let (merge_snapshot, left_in_place, conflicted) = match plan_merge_abort(
+    let (merge_snapshot, left_in_place, incoming, conflicted) = match plan_merge_abort(
         &store,
         &head_snapshot,
     )? {
@@ -3045,8 +3045,9 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         AbortPlan::Restore {
             from,
             left_in_place,
+            incoming,
             conflicted,
-        } => (from, left_in_place, conflicted),
+        } => (from, left_in_place, incoming, conflicted),
     };
     // Removing merge-added paths must not delete a file that is now a
     // protected secret provider.
@@ -3056,6 +3057,7 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
         &merge_snapshot,
         &repo::registry_dir(repo::SECRETS_DIR),
         &head_snapshot,
+        &incoming,
         &conflicted,
     )
     .map_err(|error| match error {
@@ -3113,6 +3115,7 @@ enum AbortPlan {
     Restore {
         from: ObjectId,
         left_in_place: Vec<String>,
+        incoming: ObjectId,
         /// What the merge wrote for conflicted paths.
         conflicted: restore::Contents,
     },
@@ -3182,6 +3185,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
         return Ok(AbortPlan::Restore {
             from: working,
             left_in_place: Vec::new(),
+            incoming: theirs,
             conflicted,
         });
     }
@@ -3248,6 +3252,7 @@ fn plan_merge_abort(store: &FileObjectStore, head_snapshot: &ObjectId) -> io::Re
     Ok(AbortPlan::Restore {
         from: *head_snapshot,
         left_in_place,
+        incoming: theirs,
         conflicted,
     })
 }
@@ -4538,13 +4543,16 @@ fn display_paths(paths: &[String]) -> String {
 }
 
 /// Paths of the working tree that no snapshot can hold, for `status` and
-/// `diff`. JSON keeps the name as text, which is lossy when it is not Unicode.
+/// `diff`. JSON has the name as text, which is lossy when it is not Unicode, and
+/// with the escapes of the human output, which tell all names apart.
 fn unrecordable_json(paths: &[UnrecordablePath]) -> Value {
     paths
         .iter()
         .map(|entry| {
+            let escaped = format!("{:?}", entry.path);
             json!({
                 "path": entry.path.to_string_lossy(),
+                "escapedPath": escaped.get(1..escaped.len() - 1),
                 "reason": match entry.reason {
                     UnrecordableReason::InvalidName => "invalid-name",
                     UnrecordableReason::SymbolicLink => "symbolic-link",
