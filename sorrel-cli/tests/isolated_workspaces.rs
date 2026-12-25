@@ -1467,6 +1467,19 @@ fn a_move_that_would_expose_a_secret_is_refused() {
         args[3],
     ];
     fail(&f.main, &args, "inside another Sorrel workspace");
+    #[cfg(target_os = "linux")]
+    {
+        let odd = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+        let odd = f.other.with_file_name(odd);
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(&f.main)
+            .args(["workspace", "move", &f.lane])
+            .arg(&odd)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && !odd.exists() && f.other.exists());
+    }
     // A link to the place is not the place.
     #[cfg(unix)]
     {

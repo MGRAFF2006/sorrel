@@ -491,7 +491,12 @@ fn new_root(destination: &Path) -> io::Result<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(fs::canonicalize(parent)?.join(name))
+    let root = fs::canonicalize(parent)?.join(name);
+    // The registration is JSON.
+    if root.to_str().is_none() {
+        return Err(invalid("destination must be valid UTF-8"));
+    }
+    Ok(root)
 }
 fn overlaps(workspaces: &BTreeMap<String, Binding>, root: &Path) -> bool {
     workspaces
@@ -666,7 +671,7 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
             )
         })?;
     }
-    let left: Vec<_> = left.iter().map(|name| repo::display_path(name)).collect();
+    let left: Vec<_> = left.iter().map(|name| name.to_string_lossy()).collect();
     Ok(
         json!({"command":"workspace remove","mocked":false,"status":"removed",
         "workspaceId":target.id,"lane":target.binding.lane,"path":root,"wasMissing":missing,

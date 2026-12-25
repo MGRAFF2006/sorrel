@@ -1213,7 +1213,9 @@ fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotR
 }
 
 /// Gives `path` this content in one step, through a temporary file in
-/// `scratch`. A file that already has it is not written. An existing file keeps
+/// `scratch`. If that file would have another owner, group or access list than
+/// one written in place, it is written in place instead, which is not one step.
+/// A file that already has the content is not written. An existing file keeps
 /// its read and write permissions; `mode` decides about execution, `None` keeps
 /// that too.
 pub fn replace_file(
@@ -1286,10 +1288,17 @@ pub(crate) fn replace_file_with_mode(
     })()
     .map_err(|source| SnapshotError::io(&temporary, source))
     .and_then(|file| set_file_mode(&file, &temporary, mode));
-    let replaced = written.and_then(|()| match fs::rename(&temporary, path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
-        Err(source) => Err(SnapshotError::io(path, source)),
+    let replaced = written.and_then(|()| {
+        if !same_access(&temporary, path, existing.as_ref())
+            .map_err(|source| SnapshotError::io(path, source))?
+        {
+            return Ok(false);
+        }
+        match fs::rename(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
+            Err(source) => Err(SnapshotError::io(path, source)),
+        }
     });
     if !matches!(replaced, Ok(true)) {
         let _ = fs::remove_file(&temporary);
@@ -1299,6 +1308,67 @@ pub(crate) fn replace_file_with_mode(
     } else {
         write_restored_file(path, content, mode)
     }
+}
+
+/// Whether `temporary` moved to `path` would belong to the same owner and group
+/// and have the same access list as `existing`, or as a file created there.
+#[cfg(unix)]
+fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let new = fs::symlink_metadata(temporary)?;
+    let attributes = extended_attributes(temporary)?;
+    if let Some(old) = existing {
+        return Ok((old.uid(), old.gid()) == (new.uid(), new.gid())
+            && extended_attributes(path)? == attributes);
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = fs::metadata(parent)?;
+    // On Linux only a set-group-id directory hands on its group.
+    let hands_on_group = !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0;
+    let has = |attributes: &BTreeMap<Vec<u8>, Vec<u8>>, name: &str| {
+        attributes.contains_key(name.as_bytes())
+    };
+    Ok((!hands_on_group || directory.gid() == new.gid())
+        && !has(&attributes, "system.posix_acl_access")
+        && !has(&extended_attributes(parent)?, "system.posix_acl_default"))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn same_access(_: &Path, _: &Path, _: Option<&fs::Metadata>) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Includes POSIX access lists on Linux.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extended_attributes(path: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    use rustix::{fs::lgetxattr, fs::llistxattr, io::Errno};
+    // The sizes the Linux kernel allows.
+    let mut buffer = vec![0; 64 * 1024];
+    let length = match llistxattr(path, &mut buffer) {
+        Ok(length) => length,
+        Err(Errno::NOTSUP) => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let names = buffer[..length].to_vec();
+    let mut found = BTreeMap::new();
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let length = lgetxattr(path, name, &mut buffer)?;
+        found.insert(name.to_vec(), buffer[..length].to_vec());
+    }
+    Ok(found)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[allow(clippy::unnecessary_wraps)]
+fn extended_attributes(_: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    Ok(BTreeMap::new())
 }
 
 /// Sets the permissions of an open file unless it already has them.
@@ -1586,6 +1656,26 @@ impl StoredPrincipal {
 mod tests {
     use super::*;
     use crate::InMemoryObjectStore;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_a_file_keeps_its_extended_attributes() {
+        use rustix::fs::{lgetxattr, lsetxattr, XattrFlags};
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in(dir.path()).unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "old").unwrap();
+        // Not every filesystem has them.
+        if lsetxattr(&path, "user.tag", b"kept", XattrFlags::empty()).is_err() {
+            return;
+        }
+        replace_file(&path, b"new", None, scratch.path()).unwrap();
+        let mut value = [0; 8];
+        let length = lgetxattr(&path, "user.tag", &mut value).unwrap();
+        assert_eq!(&value[..length], b"kept");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn stores_and_reads_blob() {
