@@ -19,7 +19,7 @@ ledgers. They duplicate the changelog and become stale.
 
 ## Alpha scope
 
-`v0.1.0-alpha.2` is an installable developer preview. Core, CLI, protocol, and
+`v0.1.0-alpha.3` is an installable developer preview. Core, CLI, protocol, and
 the Git bridge are the primary supported surface. Hub server images are
 hostable, but the service remains development-only without a production
 AuthAdapter and network controls; vault, runners, slices, agents, and SDKs are
@@ -66,7 +66,7 @@ will publish:
 docker build --tag sorrel-hub:smoke --file sorrel-hub/Dockerfile .
 docker build --tag sorrel-hub-web:smoke --file sorrel-hub-web/Dockerfile .
 ./scripts/smoke-server-images.sh
-SORREL_VERSION=0.1.0-alpha.2 \
+SORREL_VERSION=0.1.0-alpha.3 \
   docker compose --file deploy/sorrel-server.compose.yml config --quiet
 ```
 
@@ -84,8 +84,7 @@ WorkOS application configuration and the intended HTTPS hostname:
   counters, proposals and comments. A forged acting-principal header cannot
   substitute for a hosted identity. Test scoped CLI upload through `/api`.
 - A new invitee finds the provisioned project without policy-file editing.
-  Verify the empty-access state and clearly document current manual CLI token
-  provisioning; automatic CLI login is still an onboarding gap.
+  Verify the empty-access state and `sorrel login` from a terminal.
 - Restart API/web and confirm metadata, objects, refs and valid cookie sessions
   persist. Preserve the cookie password in the operator's secret manager.
 - With Hub stopped, back up the entire `hub-data` volume, operator grants and
@@ -140,15 +139,15 @@ After checks pass on `main`:
 4. Confirm the release note extraction:
 
    ```sh
-   npm run release:notes -- v0.1.0-alpha.2
+   npm run release:notes -- v0.1.0-alpha.3
    ```
 
 5. Commit and merge the release candidate to `main`.
 6. Create an annotated tag and push it:
 
    ```sh
-   git tag -a v0.1.0-alpha.2 -m "Sorrel v0.1.0-alpha.2"
-   git push origin v0.1.0-alpha.2
+   git tag -a v0.1.0-alpha.3 -m "Sorrel v0.1.0-alpha.3"
+   git push origin v0.1.0-alpha.3
    ```
 
 7. The tag starts `.github/workflows/release.yml` and

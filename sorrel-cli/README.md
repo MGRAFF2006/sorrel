@@ -736,12 +736,12 @@ cargo clippy --bin sorrel -- -D warnings
 cargo fmt --all -- --check
 ```
 
-## Isolated lane directories (source builds only)
+## Isolated lane directories
 
 Two agents can edit ordinary independent directories on different fixed lanes,
 sharing one repository identity, immutable object store and authoritative lane
 heads. This is filesystem separation for cooperative clients, not a security
-sandbox. Published alpha binaries do not include these commands.
+sandbox.
 
 ```sh
 # In an existing standalone workspace; create the inactive lane first.

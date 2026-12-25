@@ -2166,7 +2166,7 @@ checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
 
 [[package]]
 name = "sorrel-cli"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "sorrel-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "blake3",
  "git2",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "sorrel-runners"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "rustix",
  "serde",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "sorrel-sdk"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "sorrel-core",
  "tempfile",

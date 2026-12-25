@@ -4,15 +4,12 @@ This document covers pushing and pulling Sorrel snapshots over the HTTP sync
 transport against [`sorrel-hub`](../sorrel-hub/).
 For the local-only persistent workflow, see [`DEMO.md`](DEMO.md).
 
-In current source, `sorrel lane submit` uploads the recorded source and target
+`sorrel lane submit` uploads the recorded source and target
 snapshots, including diverged target history, for Hub review. It leaves all
 remote refs unchanged. A second checkout pulling `origin/HEAD` still gets the
 last published snapshot. If nobody has pushed yet, there is no default ref to
 pull. With `--no-push`, both snapshots must already be available remotely for
 comparison. In JSON, `pushed` indicates whether the upload step ran.
-
-The published `v0.1.0-alpha.2` CLI advances remote `HEAD` to the proposed tip
-before opening the review. Use a disposable Hub repository with that release.
 
 The Hub's “Mark as merged” action updates review metadata; use the local merge
 command to integrate file contents.
@@ -218,8 +215,7 @@ echo "test plan" > tests.txt &&
 with `--target-lane`). Open the Hub UI started in step 1
 ([http://127.0.0.1:5180](http://127.0.0.1:5180)), choose the project under
 **Projects**, and open the proposal from its **Work** board to compare the
-recorded snapshots. (The published `v0.1.0-alpha.2` UI lists it under the
-project's **Reviews** tab instead, without a comparison.) Without `jq`, copy the
+recorded snapshots. Without `jq`, copy the
 lane id from `"$SORREL" lane list`.
 
 After review, merge on `lane_main` and explicitly publish the result for other
@@ -239,7 +235,7 @@ On another machine (or a fresh directory with `sorrel init` + the same remote):
 # Pulled origin/HEAD to <snapshot> (N object(s))
 ```
 
-Current source refuses pull while a merge is pending or the worktree is dirty.
+Pull is refused while a merge is pending or the worktree is dirty.
 It downloads and verifies the snapshot closure, requires a fast-forward (or an
 empty initial workspace), and restores files before publishing the new HEAD.
 Diverged history is preserved and rejected; pull does not merge it automatically.

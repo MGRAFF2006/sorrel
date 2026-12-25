@@ -13,8 +13,8 @@ including reproduction steps, affected versions, and expected impact.
 
 ## Alpha deployment boundary
 
-Current source includes an invite-only WorkOS browser-login deployment path.
-The published alpha does not. Live identity-provider, two-team access, restart,
+The alpha includes an invite-only WorkOS browser-login deployment path. It is not
+verified on a live pilot yet: identity-provider, two-team access, restart,
 and disaster-recovery validation must pass before public hosting; see
 [the hosted setup](docs/GETTING_STARTED.md#hosted-pilot-from-current-source).
 Core grants remain authoritative after sign-in. General migrations, quotas,

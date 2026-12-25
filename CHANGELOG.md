@@ -13,6 +13,41 @@ No changes yet.
 
 ## [0.1.0-alpha.3] - 2026-12-25
 
+Third developer preview. It covers the loop from handing work to an agent to
+undoing it: separate lane directories, checkpoints and undo, selected recording,
+stacked lanes, slices, tested snapshots and handoffs, MCP tools for agents, and a
+Hub that integrates a reviewed proposal only after an approval and trusted tests.
+
+### What was and was not tested
+
+- The full repository gate ran on Linux x64. **Nothing was run on macOS, Windows
+  or Linux ARM64**: those CLI builds and all desktop installers come from the
+  release workflow without having been started.
+- **The hosted pilot is not verified yet.** Sign-in by one operator worked;
+  session refresh and revocation, separation of two teams, CLI upload, gated
+  integration and recovery of real data have not been tried on the live Hub. Do
+  not expose a Hub to an untrusted network.
+
+### Before you upgrade
+
+- Back up `.sorrel/` and Hub data. Formats are still `v0`, without a general
+  migration path.
+- `sorrel lane create` needs `--name`.
+- Turning on separate lane directories (`sorrel workspace enable --apply`) is
+  permanent for a repository, and older CLIs then refuse it.
+- A local demo Hub also needs `SORREL_HUB_LOCAL_DEMO=1`, and the Hub web server
+  listens on loopback unless `HOST` is set.
+- Hub bearer tokens must carry an expiry and the Hub's audience.
+
+### Known limitations
+
+- Desktop installers are not signed or notarized. The mobile app is built from
+  source only.
+- Git import refuses history that contains example files such as
+  `.env.production.example`
+  ([#229](https://github.com/MGRAFF2006/sorrel/issues/229)).
+- Path claims are advisory, and separate lane directories are not a sandbox.
+
 ### Added
 
 - Ship desktop apps and Windows ARM64 releases ([#76](https://github.com/MGRAFF2006/sorrel/pull/76)).

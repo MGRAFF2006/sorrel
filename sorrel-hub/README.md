@@ -20,9 +20,8 @@ the protocol `Principal` shape, policies reference protocol `Policy` and
 `AgentPolicy` objects, and Core grants, policy decisions, and audit events are
 kept as external references.
 
-The `v0.1.0-alpha.2` server has development, WorkOS, and OIDC AuthAdapter seams,
-but production session/login integration is incomplete in that release. Current
-source adds SDK-sealed WorkOS browser sessions and an invite-only hosting path;
+The server has development, WorkOS, and OIDC AuthAdapters, SDK-sealed WorkOS
+browser sessions and an invite-only hosting path;
 see the browser login and operator provisioning settings below.
 Live credentialed deployment remains a launch gate. The alpha also
 omits merge queue behavior, hosted compute, and secret values. Two further
@@ -149,8 +148,7 @@ array of strings). Expiry retains the existing 60-second clock-skew allowance.
 Tokens without expiry are rejected.
 
 These adapters authenticate a principal; authorization still requires trusted
-Core grant references. The published alpha has bearer-only adapters. In current
-source, configure `SORREL_HUB_PUBLIC_URL` and `WORKOS_COOKIE_PASSWORD` alongside
+Core grant references. For browser sign-in, configure `SORREL_HUB_PUBLIC_URL` and `WORKOS_COOKIE_PASSWORD` alongside
 WorkOS credentials for `/auth/login`, `/auth/callback`, and POST `/auth/logout`.
 The official AuthKit SDK owns sealing, verification and refresh. Public origins
 must use HTTPS; cookie writes require a matching Origin. `/session` exposes only
