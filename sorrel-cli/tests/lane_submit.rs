@@ -496,6 +496,17 @@ fn proposal_shows_review_state_and_work_that_is_not_submitted() {
     assert!(human.contains("README.md:1"), "{human}");
     assert!(human.contains("Why? Closed"), "{human}");
     assert!(human.contains("not what was submitted"), "{human}");
+    // Not the proposals of all repositories.
+    sorrel(path, true)
+        .args(["remote", "add", "nowhere", hub.url(), "--repo-id", ""])
+        .assert()
+        .success();
+    let refused = sorrel(path, true)
+        .args(["proposal", "list", "--remote", "nowhere"])
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&refused.get_output().stderr).into_owned();
+    assert!(error.contains("must name one repository"), "{error}");
 
     for (id, reason) in [
         ("prop_none", "404"),

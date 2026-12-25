@@ -48,12 +48,15 @@ mod unix {
         waiting: usize,
         /// Requests since there was none.
         count: usize,
+        /// How often there was none.
+        round: usize,
     }
 
     static STATE: Mutex<State> = Mutex::new(State {
         listening: false,
         waiting: 0,
         count: 0,
+        round: 0,
     });
 
     fn state() -> MutexGuard<'static, State> {
@@ -75,6 +78,7 @@ mod unix {
             }
             if state.waiting == 0 {
                 state.count = 0;
+                state.round += 1;
             }
             state.waiting += 1;
             Ok(Self { counts: true })
@@ -104,7 +108,7 @@ mod unix {
     /// Handlers cannot be removed again, so there is one listener for good.
     fn listen() -> io::Result<()> {
         let mut wanted = vec![SIGINT, SIGQUIT, SIGTERM];
-        if !hangup_is_ignored()? {
+        if !hangup_is_ignored() {
             wanted.push(SIGHUP);
         }
         let mut signals = iterator::Signals::new(wanted)?;
@@ -112,15 +116,16 @@ mod unix {
             for signal in signals.forever() {
                 let mut state = state();
                 state.count += 1;
-                let (waiting, count) = (state.waiting, state.count);
+                let (waiting, count, round) = (state.waiting, state.count, state.round);
                 drop(state);
                 if waiting == 0 {
                     let _ = low_level::emulate_default_handler(signal);
                 } else if count == 2 {
-                    thread::spawn(|| {
+                    thread::spawn(move || {
                         thread::sleep(PATIENCE);
                         // Unless the run has ended and its host goes on.
-                        if self::state().waiting > 0 {
+                        let state = self::state();
+                        if state.waiting > 0 && state.round == round {
                             std::process::exit(130);
                         }
                     });
@@ -132,13 +137,13 @@ mod unix {
 
     /// Whether this runs under `nohup`, whose purpose a handler would defeat. A
     /// child inherits that, and survives the signal then.
-    fn hangup_is_ignored() -> io::Result<bool> {
+    fn hangup_is_ignored() -> bool {
         let status = Command::new("sh")
             .args(["-c", "kill -s HUP $$"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()?;
-        Ok(status.success())
+            .status();
+        status.is_ok_and(|status| status.success())
     }
 }

@@ -153,7 +153,9 @@ pub fn lane_submit_with_target_snapshot(
 
 /// Proposals of the remote's repository, of one source lane if given.
 pub fn proposals(remote: &Remote, source_lane: Option<&str>) -> io::Result<Vec<Value>> {
-    let mut query = vec![("syncRepoId", remote.repo_id.as_str())];
+    // The Hub takes an empty filter for none.
+    let repo_id = crate::sync::logical_repo_id(&remote.repo_id)?;
+    let mut query = vec![("syncRepoId", repo_id.as_str())];
     query.extend(source_lane.map(|lane| ("sourceLane", lane)));
     match read(remote, &["admin", "proposals"], &query, &[])? {
         Answer::Data(Value::Array(proposals)) => Ok(proposals),
@@ -163,10 +165,11 @@ pub fn proposals(remote: &Remote, source_lane: Option<&str>) -> io::Result<Vec<V
 
 /// One proposal of the remote's repository, with its comments.
 pub fn proposal(remote: &Remote, id: &str) -> io::Result<Value> {
+    let repo_id = crate::sync::logical_repo_id(&remote.repo_id)?;
     let query = [("include", "comments")];
     match read(remote, &["admin", "proposals", id], &query, &[])? {
         // The id could name one of another repository on the same Hub.
-        Answer::Data(proposal) if proposal["syncRepoId"] == remote.repo_id.as_str() => Ok(proposal),
+        Answer::Data(proposal) if proposal["syncRepoId"] == repo_id.as_str() => Ok(proposal),
         _ => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("the Hub has no proposal {id:?} of this repository"),

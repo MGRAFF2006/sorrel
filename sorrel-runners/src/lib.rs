@@ -1520,6 +1520,18 @@ impl Redactor {
         }
     }
 
+    /// How many bytes at the end of `text` are the beginning of a hidden text.
+    /// Up to three can be a coincidence and tell little.
+    fn begun(&self, text: &[u8]) -> usize {
+        let longest = |hidden: &str| {
+            (4..hidden.len())
+                .rev()
+                .find(|length| text.ends_with(&hidden.as_bytes()[..*length]))
+        };
+        let begun = self.hidden.iter().filter_map(|(hidden, _)| longest(hidden));
+        begun.max().unwrap_or(0)
+    }
+
     /// How much of `lines`, which are whole, can be redacted now with the same
     /// result as later: up to where a text of several lines may have begun.
     fn ready(&self, lines: &str) -> usize {

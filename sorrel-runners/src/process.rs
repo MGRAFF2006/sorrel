@@ -27,6 +27,12 @@ pub trait Observer {
         false
     }
 
+    /// Whether it may ever ask for that. Processes are then in groups of their
+    /// own, and do not get signals like that of Ctrl-C with the host any more.
+    fn can_cancel(&self) -> bool {
+        true
+    }
+
     /// Asked while they stop. After `true` they are killed without waiting.
     fn is_impatient(&mut self) -> bool {
         false
@@ -38,6 +44,10 @@ pub struct Unobserved;
 
 impl Observer for Unobserved {
     fn output(&mut self, _: OutputStream, _: &str) {}
+
+    fn can_cancel(&self) -> bool {
+        false
+    }
 }
 
 /// Redacted output of a finished process.
@@ -79,7 +89,9 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    Groups::prepare(command);
+    if observer.can_cancel() {
+        Groups::prepare(command);
+    }
     if observer.is_cancelled() {
         groups.end(observer);
         let output = Output {
@@ -90,7 +102,9 @@ pub(crate) fn run(
         return Ok((output, true));
     }
     let mut child = command.spawn()?;
-    groups.add(&child);
+    if observer.can_cancel() {
+        groups.add(&child);
+    }
     let (sender, pieces) = mpsc::channel();
     // Not joined: a process that left the group can keep a pipe open for ever.
     read_in_background(child.stdout.take(), OutputStream::Stdout, sender.clone());
@@ -155,6 +169,21 @@ pub(crate) fn run(
             _ => {}
         }
     };
+    // What was read already, unless something out of reach goes on writing.
+    let began = Instant::now();
+    while let Ok((stream, bytes)) = pieces.try_recv() {
+        match stream {
+            OutputStream::Stdout => stdout.push(&bytes, redactor, observer),
+            OutputStream::Stderr => stderr.push(&bytes, redactor, observer),
+        }
+        if began.elapsed() >= Duration::from_secs(1) {
+            break;
+        }
+    }
+    if stopping.is_some() {
+        stdout.hide_unfinished(redactor);
+        stderr.hide_unfinished(redactor);
+    }
     stdout.finish(redactor, observer);
     stderr.finish(redactor, observer);
     let output = Output {
@@ -225,6 +254,25 @@ impl Stream {
         self.take(end);
         let ready = redactor.ready(&self.held);
         self.pass_on(ready, redactor, observer);
+    }
+
+    /// The output of a stopped process can end inside of a text to hide, which is
+    /// not recognized then. Call before `finish`.
+    fn hide_unfinished(&mut self, redactor: &Redactor) {
+        let rest = &self.all[self.taken..];
+        let held = [self.held.as_bytes(), rest].concat();
+        let begun = redactor.begun(&held);
+        if begun == 0 {
+            return;
+        }
+        let mask = redactor.metadata.mask.as_bytes();
+        self.all.truncate(self.all.len() - begun);
+        self.all.extend_from_slice(mask);
+        self.held.clear();
+        self.taken = self.all.len();
+        let shown = &held[..held.len() - begun];
+        self.held.push_str(&String::from_utf8_lossy(shown));
+        self.held.push_str(&redactor.metadata.mask);
     }
 
     fn finish(&mut self, redactor: &Redactor, observer: &mut dyn Observer) {
@@ -411,6 +459,27 @@ mod tests {
             assert!(pieces.0.iter().all(|piece| piece.ends_with('\n')));
             stream.finish(&redactor, &mut pieces);
             assert_eq!(pieces.0.concat(), whole, "{size}");
+        }
+        // Wherever a stopped process ends, no part of the secret is shown.
+        let begun = "MY_TOKEN=1234567890\nx";
+        for end in 1..secret.len() {
+            let text = format!("{begun}{}", &secret[..end]);
+            for size in 1..text.len() {
+                let mut stream = Stream::new(OutputStream::Stdout);
+                let mut pieces = Pieces::default();
+                for bytes in text.as_bytes().chunks(size) {
+                    stream.push(bytes, &redactor, &mut pieces);
+                }
+                stream.hide_unfinished(&redactor);
+                stream.finish(&redactor, &mut pieces);
+                let shown = pieces.0.concat();
+                assert_eq!(
+                    redactor.redact(std::str::from_utf8(&stream.all).unwrap()),
+                    shown
+                );
+                let rest = shown.split_once("\nx").unwrap().1;
+                assert_eq!(rest == redactor.metadata.mask, end >= 4, "{shown}");
+            }
         }
         // What cannot be part of a secret does not wait for the end.
         let mut stream = Stream::new(OutputStream::Stdout);

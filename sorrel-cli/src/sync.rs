@@ -250,6 +250,11 @@ pub(crate) fn hub_base_and_token(remote_url: &str) -> io::Result<(String, Option
 /// cannot be a single segment (empty, `.`, `..`, control characters or broken
 /// encoding) are refused before any request carries a token.
 fn repo_path_segment(repo_id: &str) -> io::Result<String> {
+    Ok(encode_path_segment(&logical_repo_id(repo_id)?))
+}
+
+/// The id the Hub knows a remote's repository by, however the remote spells it.
+pub(crate) fn logical_repo_id(repo_id: &str) -> io::Result<String> {
     let invalid = |reason: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -266,7 +271,7 @@ fn repo_path_segment(repo_id: &str) -> io::Result<String> {
     if logical.chars().any(char::is_control) {
         return Err(invalid("it contains control characters"));
     }
-    Ok(encode_path_segment(&logical))
+    Ok(logical)
 }
 
 /// Validate a ref name against the Hub grammar: `/`-separated segments that
