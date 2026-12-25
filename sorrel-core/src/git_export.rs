@@ -8,6 +8,7 @@
 //! Together with incremental [`crate::git_import`] (seeded `known_commits`)
 //! this powers the CLI's colocated Git mirror (`sorrel git sync`).
 
+use crate::git_checkout::{refuse_branch_in_use, resolve_ref_name, LockedIndex};
 use crate::{
     collect_ancestors, read_blob, read_snapshot, read_tree, ObjectId, ObjectKind, ObjectStore,
     ObjectStoreError, Principal, Snapshot, SnapshotError, Tree, TreeEntry,
@@ -88,6 +89,73 @@ pub enum GitExportError {
         /// Number of index entries present before export.
         entries: usize,
     },
+
+    /// Staged content sits at paths the export changes in a checked-out branch.
+    #[error(
+        "the Git index {} has staged content the export would replace: {}; commit or unstage it in Git first (`git reset` keeps the files)",
+        index.display(),
+        paths.join(", ")
+    )]
+    StagedConflict {
+        /// Index file of the checkout.
+        index: PathBuf,
+        /// Paths relative to the working tree.
+        paths: Vec<String>,
+    },
+
+    /// The checked-out branch's index is in a form export cannot rewrite.
+    #[error("cannot update the Git index {}: {detail}; export to a branch that is not checked out, or change that first", index.display())]
+    UnsupportedIndex {
+        /// Index file of the checkout.
+        index: PathBuf,
+        /// What makes it unsupported.
+        detail: String,
+    },
+
+    /// Another process holds the index lock of the destination checkout.
+    #[error("{} exists: another Git command is using this checkout, or one was interrupted; wait for it, or remove the file if no Git command is running, then try again", lock.display())]
+    IndexLocked {
+        /// Path of the existing lock file.
+        lock: PathBuf,
+    },
+
+    /// Another worktree, or an operation in progress, depends on the branch.
+    #[error("Git branch '{branch}' is {how} in {}; finish that or switch it to another branch first (`git worktree prune` forgets deleted worktrees)", checkout.display())]
+    BranchInUse {
+        /// Destination branch name.
+        branch: String,
+        /// How the branch is used, for example `checked out`.
+        how: String,
+        /// The checkout that uses it.
+        checkout: PathBuf,
+    },
+
+    /// The checkout that has the branch checked out is in the middle of an
+    /// operation such as a merge.
+    #[error("a Git operation ({operation}) is in progress in {}; finish or abort it first", checkout.display())]
+    OperationInProgress {
+        /// The operation Git reports.
+        operation: String,
+        /// The checkout.
+        checkout: PathBuf,
+    },
+
+    /// No branch was named and the destination has none checked out.
+    #[error("cannot tell which branch to use: {detail}; pass --branch")]
+    NoCurrentBranch {
+        /// Why there is no default.
+        detail: String,
+    },
+
+    /// Filesystem failure.
+    #[error("{context}: {source}")]
+    Io {
+        /// What failed.
+        context: String,
+        /// Underlying error.
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Options controlling a one-way Sorrel → Git export.
@@ -165,6 +233,22 @@ pub fn git_export_with_force(
     options: GitExportOptions,
     force: bool,
 ) -> GitExportResult<ExportResult> {
+    git_export_recorded(store, options, force, |_| Ok(()))
+}
+
+/// Exports history, calling `record` with the finished result immediately
+/// before the destination branch moves.
+///
+/// Persist the snapshot ↔ commit map in `record`. Every commit it names already
+/// exists in the destination, so the map stays true if the export stops there,
+/// and a branch that did move is always recognized by a later sync. An error
+/// from `record` leaves the branch, HEAD and index unchanged.
+pub fn git_export_recorded(
+    store: &impl ObjectStore,
+    options: GitExportOptions,
+    force: bool,
+    record: impl FnOnce(&ExportResult) -> io::Result<()>,
+) -> GitExportResult<ExportResult> {
     let repo = open_or_init_repository(&options.git_path, options.init_if_missing)?;
     let ordered = topological_ancestors(store, options.tip_snapshot)?;
 
@@ -234,51 +318,147 @@ pub fn git_export_with_force(
             detail: "tip snapshot missing from export map".to_owned(),
         })?;
 
-    update_branch(&repo, &options.branch, &head_git_sha, force)?;
-
-    Ok(ExportResult {
+    let result = ExportResult {
         commits,
         head_git_sha,
         snapshot_to_git,
         branch: options.branch,
-    })
+    };
+    update_branch(&repo, &result, force, || {
+        record(&result).map_err(|source| GitExportError::Io {
+            context: "could not record the export".to_owned(),
+            source,
+        })
+    })?;
+    Ok(result)
+}
+
+/// Opens the repository at exactly `path`, or `None` when there is none. A
+/// plain directory inside another checkout is not a repository.
+fn open_repository(path: &Path) -> GitExportResult<Option<git2::Repository>> {
+    match git2::Repository::open(path) {
+        Ok(repo) => Ok(Some(repo)),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The branch checked out in the Git repository at `path` (for a bare
+/// repository, the one its HEAD names), or `main` when there is no repository
+/// yet. A detached HEAD is an error.
+pub fn git_current_branch(path: &Path) -> GitExportResult<String> {
+    let Some(repo) = open_repository(path)? else {
+        return Ok("main".to_owned());
+    };
+    let refname = resolve_ref_name(&repo, "HEAD")?;
+    match refname.strip_prefix("refs/heads/") {
+        Some(branch) => Ok(branch.to_owned()),
+        None => Err(GitExportError::NoCurrentBranch {
+            detail: if refname == "HEAD" {
+                format!("HEAD is detached in {}", path.display())
+            } else {
+                format!("HEAD in {} is {refname}", path.display())
+            },
+        }),
+    }
+}
+
+/// The commit `branch` points at in the Git repository at exactly `path`, or
+/// `None` when the repository or branch does not exist.
+pub fn git_branch_tip(path: &Path, branch: &str) -> GitExportResult<Option<String>> {
+    let Some(repo) = open_repository(path)? else {
+        return Ok(None);
+    };
+    let refname = resolve_ref_name(&repo, &format!("refs/heads/{branch}"))?;
+    Ok(branch_commit(&repo, &refname)?.map(|id| id.to_string()))
+}
+
+/// The working tree of the Git repository at exactly `path`, or `None` when
+/// there is no repository or it is bare.
+pub fn git_checkout_root(path: &Path) -> GitExportResult<Option<PathBuf>> {
+    Ok(open_repository(path)?.and_then(|repo| repo.workdir().map(Path::to_owned)))
+}
+
+fn branch_commit(repo: &git2::Repository, refname: &str) -> GitExportResult<Option<git2::Oid>> {
+    match repo.find_reference(refname) {
+        Ok(reference) => Ok(Some(reference.peel_to_commit()?.id())),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn head_is_unborn(repo: &git2::Repository) -> GitExportResult<bool> {
+    match repo.head() {
+        Ok(_) => Ok(false),
+        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn open_or_init_repository(
-    path: &std::path::Path,
+    path: &Path,
     init_if_missing: bool,
 ) -> GitExportResult<git2::Repository> {
-    match git2::Repository::open(path) {
-        Ok(repo) => Ok(repo),
-        Err(_) if init_if_missing => {
+    match open_repository(path)? {
+        Some(repo) => Ok(repo),
+        None if init_if_missing => {
             std::fs::create_dir_all(path).map_err(|err| git2::Error::from_str(&err.to_string()))?;
             // Prefer a non-bare working tree so `git checkout` is usable.
             Ok(git2::Repository::init(path)?)
         }
-        Err(_) => Err(GitExportError::NotARepository {
+        None => Err(GitExportError::NotARepository {
             path: path.display().to_string(),
         }),
     }
 }
 
+/// Moves the exported branch, and the index of the checkout that has it
+/// checked out, to the exported commit. `record` runs once everything that can
+/// be refused has been checked, right before the branch moves.
 fn update_branch(
     repo: &git2::Repository,
-    branch: &str,
-    tip_sha: &str,
+    export: &ExportResult,
     force: bool,
+    record: impl FnOnce() -> GitExportResult<()>,
 ) -> GitExportResult<()> {
-    let oid = git2::Oid::from_str(tip_sha)?;
+    let branch = &export.branch;
+    let oid = git2::Oid::from_str(&export.head_git_sha)?;
     let commit = repo.find_commit(oid)?;
-    let refname = format!("refs/heads/{branch}");
-    // Capture HEAD state before creating the branch: when `init.defaultBranch`
-    // matches the exported branch, HEAD resolves fine right after the ref
-    // exists and the bootstrap checkout below would be skipped.
-    let head_was_unborn = repo.head().is_err();
-    // Plan the first checkout of a non-bare repository before moving any ref,
-    // so a refused export leaves the destination repository unchanged.
-    let bootstrap = match (head_was_unborn, repo.workdir()) {
-        (true, Some(workdir)) => {
-            let entries = repo.index()?.len();
+    let refname = resolve_ref_name(repo, &format!("refs/heads/{branch}"))?;
+    if branch_commit(repo, &refname)? == Some(oid) && !head_is_unborn(repo)? {
+        return record();
+    }
+
+    // From here on no Git command can stage, commit or switch branches in this
+    // checkout, so HEAD and the index read below stay valid until the end.
+    let locked = match repo.workdir() {
+        Some(workdir) => Some((LockedIndex::acquire(repo)?, workdir)),
+        None => None,
+    };
+    refuse_branch_in_use(repo, &refname)?;
+    let head_was_unborn = head_is_unborn(repo)?;
+    let current = branch_commit(repo, &refname)?;
+    if let Some(current) = current {
+        if !force && current != oid && !repo.graph_descendant_of(oid, current)? {
+            return Err(GitExportError::NonFastForward {
+                branch: branch.clone(),
+                current: current.to_string(),
+                exported: export.head_git_sha.clone(),
+            });
+        }
+    }
+
+    let index = match locked {
+        // The first checkout of a non-bare repository. It is planned before
+        // anything is written, so a refused export leaves it unchanged. The
+        // missing files are then written with the exported bytes; existing
+        // paths already hold those bytes, and leaving them alone keeps
+        // checkout filters (for example autocrlf) and mode changes from
+        // rewriting them. A write that fails part-way leaves an unborn
+        // repository: a retry finds the files written so far identical and
+        // creates the rest.
+        Some((index, workdir)) if head_was_unborn => {
+            let entries = index.len()?;
             if entries > 0 {
                 return Err(GitExportError::StagedIndex { entries });
             }
@@ -289,60 +469,87 @@ fn update_branch(
                     paths: plan.conflicts,
                 });
             }
-            Some((workdir, plan.missing))
-        }
-        _ => None,
-    };
-    #[cfg(test)]
-    if let Some(hook) = AFTER_BOOTSTRAP_PLAN.take() {
-        hook();
-    }
-    let current = match repo.find_reference(&refname) {
-        Ok(reference) => {
-            let current = reference.peel_to_commit()?.id();
-            if !force && current != oid && !repo.graph_descendant_of(oid, current)? {
-                return Err(GitExportError::NonFastForward {
-                    branch: branch.to_owned(),
-                    current: current.to_string(),
-                    exported: tip_sha.to_owned(),
-                });
+            #[cfg(test)]
+            if let Some(hook) = AFTER_BOOTSTRAP_PLAN.take() {
+                hook();
             }
-            Some(current)
-        }
-        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    // Write only the files that do not exist yet, with the exported bytes.
-    // Existing paths already hold those bytes; leaving them alone keeps
-    // checkout filters (for example autocrlf) and mode changes from rewriting
-    // them, and nothing outside the exported tree is touched. The files are
-    // written before the branch, HEAD and index change, so a write that fails
-    // part-way leaves an unborn repository: a retry finds the files written
-    // so far identical and creates the rest.
-    if let Some((workdir, missing)) = &bootstrap {
-        for file in missing {
-            write_missing_file(repo, workdir, file)?;
-        }
-    }
-    match current {
-        // Refuse a concurrent Git writer that moved the tip after validation.
-        Some(current) => {
-            repo.reference_matching(&refname, oid, true, current, "sorrel git export")?;
-        }
-        None => {
-            repo.reference(&refname, oid, false, "sorrel git export")?;
-        }
-    }
-    // Point HEAD at the branch when this is a fresh repo with no HEAD target yet.
-    if head_was_unborn {
-        repo.set_head(&refname)?;
-        if bootstrap.is_some() {
+            for file in &plan.missing {
+                write_missing_file(repo, workdir, file)?;
+            }
             // Align the index with the checked-out tree; otherwise a fresh
             // colocated repo is left with an empty index and the next `git
             // commit` would silently delete every exported file.
-            let mut index = repo.index()?;
-            index.read_tree(&commit.tree()?)?;
-            index.write()?;
+            index.stage(repo, None, &commit.tree()?)?;
+            Some(index)
+        }
+        Some((index, workdir)) if resolve_ref_name(repo, "HEAD")? == refname => {
+            let state = repo.state();
+            if state != git2::RepositoryState::Clean {
+                return Err(GitExportError::OperationInProgress {
+                    operation: format!("{state:?}").to_lowercase(),
+                    checkout: workdir.to_owned(),
+                });
+            }
+            let old = match current {
+                Some(current) => Some(repo.find_commit(current)?.tree()?),
+                None => None,
+            };
+            index.stage(repo, old.as_ref(), &commit.tree()?)?;
+            Some(index)
+        }
+        // This checkout is on another branch; its index does not change. Keep
+        // the lock until the ref has moved so it cannot switch to the branch.
+        Some((index, _)) => {
+            record()?;
+            move_branch(repo, &refname, current, oid)?;
+            drop(index);
+            return Ok(());
+        }
+        None => None,
+    };
+
+    record()?;
+    if head_was_unborn {
+        // Naming an unborn branch changes nothing until the branch exists.
+        repo.set_head(&refname)?;
+    }
+    move_branch(repo, &refname, current, oid)?;
+    let Some(index) = index else { return Ok(()) };
+    index.publish().map_err(|error| {
+        // Put the branch back so the export can simply be run again.
+        let undone = match current {
+            Some(current) => move_branch(repo, &refname, Some(oid), current),
+            None => repo
+                .find_reference(&refname)
+                .and_then(|mut reference| reference.delete())
+                .map_err(Into::into),
+        };
+        match undone {
+            Ok(()) => error,
+            Err(undo_error) => GitExportError::Io {
+                context: format!(
+                    "Git branch '{branch}' moved to {oid} but its checkout's index did not ({error}), and moving the branch back failed; run `git reset` there"
+                ),
+                source: io::Error::other(undo_error.to_string()),
+            },
+        }
+    })
+}
+
+/// Moves `refname` from `current` to `target`, refusing when a concurrent Git
+/// writer changed it since `current` was read.
+fn move_branch(
+    repo: &git2::Repository,
+    refname: &str,
+    current: Option<git2::Oid>,
+    target: git2::Oid,
+) -> GitExportResult<()> {
+    match current {
+        Some(current) => {
+            repo.reference_matching(refname, target, true, current, "sorrel git export")?;
+        }
+        None => {
+            repo.reference(refname, target, false, "sorrel git export")?;
         }
     }
     Ok(())
@@ -1323,6 +1530,127 @@ mod tests {
             .permissions()
             .mode();
         assert_ne!(mode & 0o100, 0, "owner execute bit is set: {mode:o}");
+    }
+
+    #[test]
+    fn a_failed_index_update_moves_the_branch_back() {
+        let store = InMemoryObjectStore::new();
+        let tip = make_sorrel_history(&store);
+        let older = crate::read_snapshot(&store, &tip).unwrap().parents[0].id;
+        for first in [true, false] {
+            let dest = TempDir::new().unwrap();
+            let repo = git2::Repository::init(dest.path()).unwrap();
+            let mut options = GitExportOptions::new(dest.path(), tip);
+            if !first {
+                let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
+                options.snapshot_to_git = export.snapshot_to_git;
+            }
+            let before = repo.refname_to_id("refs/heads/main").ok();
+            let index = dest.path().join(".git/index");
+            let saved = std::fs::read(&index).ok();
+
+            // A directory at the index path makes the final rename fail.
+            git_export_recorded(&store, options.clone(), false, |_| {
+                let _ = std::fs::remove_file(&index);
+                std::fs::create_dir(&index)
+            })
+            .unwrap_err();
+
+            assert_eq!(repo.refname_to_id("refs/heads/main").ok(), before);
+            assert!(!dest.path().join(".git/index.lock").exists());
+            std::fs::remove_dir(&index).unwrap();
+            if let Some(saved) = saved {
+                std::fs::write(&index, saved).unwrap();
+            }
+            git_export(&store, options).expect("retry");
+            if !first {
+                std::fs::write(dest.path().join("a.txt"), b"two\n").unwrap();
+            }
+            let repo = git2::Repository::open(dest.path()).unwrap();
+            assert!(repo.statuses(None).unwrap().is_empty(), "first: {first}");
+        }
+    }
+
+    #[test]
+    fn a_branch_moved_during_the_export_is_not_overwritten() {
+        let store = InMemoryObjectStore::new();
+        let tip = make_sorrel_history(&store);
+        let older = crate::read_snapshot(&store, &tip).unwrap().parents[0].id;
+        let dest = TempDir::new().unwrap();
+        let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
+        let mut options = GitExportOptions::new(dest.path(), tip);
+        options.snapshot_to_git = export.snapshot_to_git;
+        let index = dest.path().join(".git/index");
+        let staged = std::fs::read(&index).unwrap();
+
+        git_export_recorded(&store, options, false, |_| {
+            // Git's own index writers are locked out; a bare ref update is not.
+            let add = Command::new("git")
+                .args(["add", "."])
+                .current_dir(dest.path())
+                .output()?;
+            assert!(!add.status.success(), "the index is locked");
+            let tree = Command::new("git")
+                .args([
+                    "commit-tree",
+                    "-p",
+                    "HEAD",
+                    "-m",
+                    "concurrent",
+                    "HEAD^{tree}",
+                ])
+                .current_dir(dest.path())
+                .env("GIT_AUTHOR_NAME", "Other")
+                .env("GIT_AUTHOR_EMAIL", "other@example.com")
+                .env("GIT_COMMITTER_NAME", "Other")
+                .env("GIT_COMMITTER_EMAIL", "other@example.com")
+                .output()?;
+            let commit = String::from_utf8(tree.stdout).unwrap();
+            git(
+                dest.path(),
+                &["update-ref", "refs/heads/main", commit.trim()],
+            );
+            Ok(())
+        })
+        .unwrap_err();
+
+        let repo = git2::Repository::open(dest.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.message().unwrap().trim(), "concurrent");
+        assert_eq!(std::fs::read(&index).unwrap(), staged);
+    }
+
+    #[test]
+    fn unusual_indexes_are_refused_or_kept() {
+        let store = InMemoryObjectStore::new();
+        let tip = make_sorrel_history(&store);
+        let older = crate::read_snapshot(&store, &tip).unwrap().parents[0].id;
+        let dest = TempDir::new().unwrap();
+        let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
+        let mut options = GitExportOptions::new(dest.path(), tip);
+        options.snapshot_to_git = export.snapshot_to_git;
+
+        git(dest.path(), &["config", "core.sparseCheckout", "true"]);
+        assert!(matches!(
+            git_export(&store, options.clone()),
+            Err(GitExportError::UnsupportedIndex { .. })
+        ));
+        git(dest.path(), &["config", "core.sparseCheckout", "false"]);
+        std::fs::write(dest.path().join(".git/MERGE_HEAD"), &export.head_git_sha).unwrap();
+        assert!(matches!(
+            git_export(&store, options.clone()),
+            Err(GitExportError::OperationInProgress { .. })
+        ));
+        std::fs::remove_file(dest.path().join(".git/MERGE_HEAD")).unwrap();
+
+        git(dest.path(), &["update-index", "--skip-worktree", "a.txt"]);
+        git_export(&store, options).unwrap();
+        let flags = Command::new("git")
+            .args(["ls-files", "-v"])
+            .current_dir(dest.path())
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&flags.stdout), "S a.txt\n");
     }
 
     #[test]

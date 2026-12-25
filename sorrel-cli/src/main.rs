@@ -12,15 +12,16 @@ use cli_policy::{
 use serde_json::{json, Value};
 use sorrel_core::merge3::{merge3, MergeOutcome};
 use sorrel_core::{
-    create_change, create_lane, create_stack, git_export, git_export_with_force, git_import,
-    is_descendant, materialize_workspace_snapshot_with_registry, merge_base,
-    merge_snapshots_with_worktree, parse_object_id_hex, read_conflict, read_merge_result,
-    read_snapshot, read_snapshot_files, read_stack, read_tree, restore_snapshot_to_directory,
-    snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets, write_snapshot,
-    write_tree, ChangeOptions, ConflictType, EntryMode, FileObjectStore, GitExportOptions,
-    GitImportOptions, ImportResult, ImportedCommit, LaneOptions, MergeOptions, ObjectId,
-    ObjectKind, ObjectRef, ObjectStore, ObjectStoreError, ObjectStoreResult, PathChangeKind,
-    Principal, SnapshotOptions, StackOptions, StatCache, Visibility,
+    create_change, create_lane, create_stack, git_branch_tip, git_checkout_root,
+    git_current_branch, git_export_recorded, git_import, is_descendant,
+    materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
+    parse_object_id_hex, read_conflict, read_merge_result, read_snapshot, read_snapshot_files,
+    read_stack, read_tree, restore_snapshot_to_directory, snapshot_diff, validate_snapshot_restore,
+    validate_workspace_snapshot_secrets, write_snapshot, write_tree, ChangeOptions, ConflictType,
+    EntryMode, ExportResult, FileObjectStore, GitExportOptions, GitImportOptions, ImportResult,
+    ImportedCommit, LaneOptions, MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore,
+    ObjectStoreError, ObjectStoreResult, PathChangeKind, Principal, SnapshotOptions, StackOptions,
+    StatCache, Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
@@ -219,9 +220,10 @@ struct GitSyncArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Git branch to keep in sync.
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Git branch to keep in sync (default: the branch checked out in that
+    /// repository, or `main` when it does not exist yet).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Restore the working tree even when it has uncommitted changes.
     #[arg(long)]
@@ -234,9 +236,10 @@ struct GitExportArgs {
     #[arg(default_value = ".")]
     path: PathBuf,
 
-    /// Branch to update (created if missing).
-    #[arg(long, default_value = "main")]
-    branch: String,
+    /// Branch to update, created if missing (default: the branch checked out
+    /// in that repository, or `main` when it does not exist yet).
+    #[arg(long)]
+    branch: Option<String>,
 
     /// Snapshot id to export (defaults to HEAD).
     #[arg(long)]
@@ -2300,40 +2303,18 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
         }
     }
 
+    refuse_pending_merge_at_destination(&git_path)?;
     let mut options = GitExportOptions::new(&git_path, tip);
-    options.branch = args.branch;
+    options.branch = git_branch_or_current(&git_path, args.branch)?;
     options.snapshot_to_git = snapshot_to_git;
 
-    let exported = to_io(git_export_with_force(&store, options, args.force))?;
+    let exported = to_io(git_export_recorded(
+        &store,
+        options,
+        args.force,
+        write_git_export_map,
+    ))?;
     let created = exported.commits.iter().filter(|c| c.created).count();
-
-    let commits_json: Vec<Value> = exported
-        .commits
-        .iter()
-        .map(|c| {
-            json!({
-                "gitSha": c.git_sha,
-                "snapshot": c.snapshot_id.to_hex(),
-                "message": c.message,
-                "created": c.created,
-            })
-        })
-        .collect();
-
-    let git_to_snapshot: serde_json::Map<String, Value> = exported
-        .snapshot_to_git
-        .iter()
-        .map(|(id, sha)| (sha.clone(), Value::String(id.to_hex())))
-        .collect();
-
-    let map_value = json!({
-        "schemaVersion": PROTOCOL_VERSION,
-        "kind": "GitExportMap",
-        "branch": exported.branch,
-        "commits": commits_json,
-        "gitToSnapshot": git_to_snapshot,
-    });
-    repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
 
     Ok(CommandOutput {
         json: json!({
@@ -2366,6 +2347,60 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     })
 }
 
+/// Replaces `.sorrel/git-map.json` with the commits of a finished export.
+fn write_git_export_map(exported: &ExportResult) -> io::Result<()> {
+    let commits_json: Vec<Value> = exported
+        .commits
+        .iter()
+        .map(|c| {
+            json!({
+                "gitSha": c.git_sha,
+                "snapshot": c.snapshot_id.to_hex(),
+                "message": c.message,
+                "created": c.created,
+            })
+        })
+        .collect();
+
+    let git_to_snapshot: serde_json::Map<String, Value> = exported
+        .snapshot_to_git
+        .iter()
+        .map(|(id, sha)| (sha.clone(), Value::String(id.to_hex())))
+        .collect();
+
+    let map_value = json!({
+        "schemaVersion": PROTOCOL_VERSION,
+        "kind": "GitExportMap",
+        "branch": exported.branch,
+        "commits": commits_json,
+        "gitToSnapshot": git_to_snapshot,
+    });
+    repo::write_json_atomic(&repo::git_map_path(), &map_value)
+}
+
+/// The branch given with `--branch`, or the one checked out at `git_path`.
+fn git_branch_or_current(git_path: &Path, branch: Option<String>) -> io::Result<String> {
+    match branch {
+        Some(branch) => Ok(branch),
+        None => to_io(git_current_branch(git_path)),
+    }
+}
+
+/// Refuses to export into another Sorrel workspace that has a pending merge:
+/// a first Git checkout there writes files a resolution may have deleted.
+fn refuse_pending_merge_at_destination(git_path: &Path) -> io::Result<()> {
+    let Some(root) = to_io(git_checkout_root(git_path))? else {
+        return Ok(());
+    };
+    if repo::merge_in_progress_at(&root) {
+        return Err(io::Error::other(format!(
+            "a merge is in progress in {}; finish it there with `sorrel merge --continue` or `sorrel merge --abort` before exporting to it",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Bidirectional fast-forward sync between the workspace and a mirrored Git
 /// branch (colocated `.git` or a separate mirror directory).
 ///
@@ -2386,24 +2421,23 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         head,
     } = open_repo()?;
     refuse_during_pending_merge("syncing with Git")?;
+    let branch = git_branch_or_current(&git_path, args.branch)?;
+    let git_tip = to_io(git_branch_tip(&git_path, &branch))?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
 
     let sha_map = load_git_sha_map()?;
-    let git_tip = git_branch_tip(&git_path, &args.branch);
 
     match (git_tip.as_deref(), head_id) {
         (None, None) => Err(io::Error::other(
             "nothing to sync: the Git branch does not exist and Sorrel HEAD is unborn",
         )),
         // Sorrel has history, the Git branch does not exist yet → bootstrap/push.
-        (None, Some(tip)) => {
-            git_sync_push(&store, &repo_id, &git_path, &args.branch, tip, &sha_map)
-        }
+        (None, Some(tip)) => git_sync_push(&store, &repo_id, &git_path, &branch, tip, &sha_map),
         // Git has history, Sorrel HEAD is unborn → pull everything.
         (Some(tip_sha), None) => {
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             git_sync_finish_pull(
                 &store,
                 &repo_id,
@@ -2415,7 +2449,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             Ok(git_sync_pulled_output(
                 &repo_id,
                 &git_path,
-                &args.branch,
+                &branch,
                 tip_sha,
                 &imported.head_snapshot.to_hex(),
                 &imported.commits,
@@ -2431,13 +2465,13 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                             "status": "up-to-date",
                             "repoId": repo_id,
                             "gitPath": git_path,
-                            "branch": args.branch,
+                            "branch": branch,
                             "headSnapshot": { "kind": "Snapshot", "id": head_snapshot.to_hex() },
                             "headGitSha": tip_sha,
                         }),
                         human: format!(
                             "Git mirror up to date (branch '{}' at {})",
-                            args.branch,
+                            branch,
                             &tip_sha[..12.min(tip_sha.len())]
                         ),
                     });
@@ -2448,7 +2482,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                         &store,
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         head_snapshot,
                         &sha_map,
                     );
@@ -2470,17 +2504,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                     return Ok(git_sync_pulled_output(
                         &repo_id,
                         &git_path,
-                        &args.branch,
+                        &branch,
                         tip_sha,
                         &mapped.to_hex(),
                         &[],
                     ));
                 }
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &mapped)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &mapped)?;
                 return Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &mapped,
                     &lane_id,
@@ -2490,8 +2524,8 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             }
 
             // The Git tip is unmapped → Git gained new commits; import them.
-            let imported = git_sync_import(&store, &repo_id, &git_path, &args.branch, &sha_map)?;
-            write_git_sync_map(&args.branch, &imported.git_to_snapshot)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             let theirs = imported.head_snapshot;
             if to_io(is_descendant(&store, head_snapshot, theirs))?
                 || snapshot_is_empty_root(&store, &head_snapshot)?
@@ -2507,17 +2541,17 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
                 Ok(git_sync_pulled_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     tip_sha,
                     &theirs.to_hex(),
                     &imported.commits,
                 ))
             } else {
-                let (lane_id, lane_name) = park_git_lane(&store, &args.branch, &theirs)?;
+                let (lane_id, lane_name) = park_git_lane(&store, &branch, &theirs)?;
                 Ok(git_sync_diverged_output(
                     &repo_id,
                     &git_path,
-                    &args.branch,
+                    &branch,
                     &head_snapshot,
                     &theirs,
                     &lane_id,
@@ -2614,23 +2648,17 @@ fn git_sync_push(
 ) -> io::Result<CommandOutput> {
     let snapshot_to_git: std::collections::BTreeMap<ObjectId, String> =
         sha_map.iter().map(|(sha, id)| (*id, sha.clone())).collect();
+    refuse_pending_merge_at_destination(git_path)?;
     let mut options = GitExportOptions::new(git_path, tip);
     options.branch = branch.to_owned();
     options.snapshot_to_git = snapshot_to_git;
-    let exported = to_io(git_export(store, options))?;
-
-    let mut merged = sha_map.clone();
-    for (id, sha) in &exported.snapshot_to_git {
-        merged.insert(sha.clone(), *id);
-    }
-    write_git_sync_map(branch, &merged)?;
-
-    // Colocated checkouts keep the synced branch checked out; refresh the Git
-    // index so `git status` stays clean after the ref moved (worktree already
-    // matches the exported content).
-    if git_checked_out_branch(git_path).as_deref() == Some(branch) {
-        git_reset_index(git_path, &exported.head_git_sha);
-    }
+    let exported = to_io(git_export_recorded(store, options, false, |exported| {
+        let mut merged = sha_map.clone();
+        for (id, sha) in &exported.snapshot_to_git {
+            merged.insert(sha.clone(), *id);
+        }
+        write_git_sync_map(branch, &merged)
+    }))?;
 
     let created = exported.commits.iter().filter(|c| c.created).count();
     let sha = exported.head_git_sha.clone();
@@ -2834,54 +2862,6 @@ fn write_git_sync_map(
         "gitToSnapshot": git_to_snapshot,
     });
     repo::write_json_atomic(&repo::git_map_path(), &value)
-}
-
-/// Resolves the full SHA of `refs/heads/<branch>`, or `None` when the branch
-/// (or repository) does not exist.
-fn git_branch_tip(git_path: &Path, branch: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
-        .current_dir(git_path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if sha.is_empty() {
-        None
-    } else {
-        Some(sha)
-    }
-}
-
-/// Returns the branch checked out at `git_path`, if HEAD is a symbolic ref.
-fn git_checked_out_branch(git_path: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
-        .current_dir(git_path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
-    }
-}
-
-/// Best-effort `git reset --mixed <sha>` to refresh a colocated index after the
-/// checked-out branch ref moved (the worktree already matches the new commit).
-fn git_reset_index(git_path: &Path, sha: &str) {
-    let _ = std::process::Command::new("git")
-        .args(["reset", "--quiet", "--mixed", sha])
-        .current_dir(git_path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 fn merge_output(args: MergeArgs) -> io::Result<CommandOutput> {

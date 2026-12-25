@@ -948,7 +948,13 @@ pub fn merge_state_path() -> PathBuf {
 /// MERGE_STATE path counts, so a damaged one cannot be bypassed.
 #[must_use]
 pub fn merge_in_progress() -> bool {
-    fs::symlink_metadata(merge_state_path()).is_ok()
+    merge_in_progress_at(Path::new("."))
+}
+
+/// Like [`merge_in_progress`], for the workspace rooted at `root`.
+#[must_use]
+pub fn merge_in_progress_at(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(merge_state_path())).is_ok()
 }
 
 /// On-disk record for an in-progress conflicted merge.

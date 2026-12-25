@@ -5,6 +5,7 @@ pub mod change;
 pub mod conflict;
 pub mod dag;
 pub mod durability;
+mod git_checkout;
 pub mod git_export;
 pub mod git_import;
 pub mod history;
@@ -37,8 +38,9 @@ pub use conflict::{
 };
 pub use dag::{DagError, DagResult};
 pub use git_export::{
-    git_export, git_export_with_force, ExportResult, ExportedCommit, GitExportError,
-    GitExportOptions, GitExportResult,
+    git_branch_tip, git_checkout_root, git_current_branch, git_export, git_export_recorded,
+    git_export_with_force, ExportResult, ExportedCommit, GitExportError, GitExportOptions,
+    GitExportResult,
 };
 pub use git_import::{
     git_import, git_worktree_differs_from_ref, validate_git_import, GitImportError,

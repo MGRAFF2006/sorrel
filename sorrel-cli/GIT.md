@@ -65,14 +65,14 @@ What happens:
 
 1. Walks Sorrel snapshot ancestors of the tip (parents before children)
 2. Writes Git trees/commits for snapshots not already in `git-map.json`
-3. Updates the named branch and refreshes `.sorrel/git-map.json`
+3. Writes `.sorrel/git-map.json`, then moves the branch
 4. Reuses mapped SHAs on subsequent exports (idempotent)
 
 Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Branch to update (default `main`) |
+| `--branch <name>` | Branch to update (default: the branch checked out in the destination, or `main` for a new repository) |
 | `--snapshot <id>` | Snapshot tip (default HEAD) |
 | `--force` | Allow a non-fast-forward update of the destination branch |
 | `--json` | Structured output |
@@ -105,6 +105,34 @@ the file being written is removed. Fix the cause and export again to finish the
 checkout. One incomplete file can remain if the export process is killed while
 writing, or if removing it fails (the error then names the file); move it aside
 before exporting again.
+
+### Updating a branch that is checked out
+
+If the exported branch is checked out at the destination, its Git index moves
+with it, so `git status` does not show the export reversed as staged changes.
+Working-tree files are not changed: in a colocated checkout they already have
+the exported contents; in a separate mirror, run `git restore .` to update them.
+
+- Paths the export does not change keep whatever you staged. Staged content at
+  a path the export changes must already equal the old or the exported version;
+  otherwise the export stops and names the paths. `git reset` unstages them and
+  keeps the files.
+- The export holds Git's `index.lock` while it works. It stops if the lock
+  already exists, during a merge, rebase or similar operation in that checkout,
+  and in a sparse checkout.
+- It also stops if another worktree has the branch checked out or is rebasing
+  or bisecting it, as Git's own branch commands do.
+
+If any of these stop the export, the branch, index and mapping stay unchanged.
+The mapping is written just before the branch moves, so an export interrupted
+after that point is completed by running it again. If the process is killed
+between moving the branch and replacing the index, `index.lock` remains, as
+with an interrupted `git commit`: remove it and run `git reset`.
+
+The destination is always the repository at the given path. Parent directories
+and `GIT_DIR`-style environment variables are ignored. A detached `HEAD` has no
+default branch; pass `--branch`. Exporting into another Sorrel workspace is
+refused while that workspace has a pending merge.
 
 ## Colocated sync
 
@@ -142,14 +170,14 @@ Notes:
   history, and a fresh (empty) Sorrel workspace adopts the Git history.
 - Pulling refuses to overwrite uncommitted working-tree changes unless
   `--force` is passed.
-- In a colocated checkout the Git index is refreshed after a push so
-  `git status` stays clean.
+- A push follows the same rules as export for a
+  [checked-out branch](#updating-a-branch-that-is-checked-out).
 
 Flags:
 
 | Flag | Meaning |
 | --- | --- |
-| `--branch <name>` | Git branch to keep in sync (default `main`) |
+| `--branch <name>` | Git branch to keep in sync (default: the branch checked out in the mirror, or `main` for a new repository) |
 | `--force` | Restore the working tree even when it has uncommitted changes |
 | `--json` | Structured output (`status`: `up-to-date` / `pulled` / `pushed` / `diverged`) |
 
