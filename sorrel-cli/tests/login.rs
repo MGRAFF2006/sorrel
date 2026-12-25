@@ -503,6 +503,23 @@ fn logout_keeps_a_credential_saved_while_it_revoked() {
 }
 
 #[test]
+fn logout_does_not_take_a_refusal_for_a_revocation() {
+    // As after a change of the sign-in mode, which can be changed back.
+    let (hub, _requests) = recording_server();
+    let temp = TempDir::new().unwrap();
+    let config = temp.path().join("config");
+    seed_credentials(&config, &[(&hub, "srl_cli_a")]);
+    let output = sorrel(temp.path(), &config)
+        .args(["logout", &hub, "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(json_of(&output)["removed"], true);
+    assert_eq!(json_of(&output)["revoked"], false);
+    assert!(stored_hubs(&config).is_empty());
+}
+
+#[test]
 fn stored_tokens_are_only_sent_inside_their_hub_path() {
     let (server, requests) = recording_server();
     let hub_a = format!("{server}/hub-a");

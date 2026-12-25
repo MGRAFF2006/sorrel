@@ -78,7 +78,7 @@ checks paths and objects before deleting files. Regression coverage is in
 [`sync.rs`](../sorrel-cli/tests/sync.rs), and
 [`workos-browser.test.js`](../sorrel-hub/test/workos-browser.test.js).
 
-**Hosted sign-in.** After `v0.1.0-alpha.3`, `main` adds sign-in by a personal
+**Hosted sign-in.** After `v0.1.0-alpha.4`, `main` adds sign-in by a personal
 invitation link (`SORREL_HUB_AUTH=invite`): no identity provider, no passwords and
 no e-mail. An [end-to-end test](../tests/e2e/invite-login.mjs) runs two teams through
 upload, review, a trusted check, integration, expiry, sign-out and a restart.

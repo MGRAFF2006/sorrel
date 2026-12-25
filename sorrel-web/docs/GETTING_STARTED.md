@@ -675,9 +675,9 @@ untrusted network. See [`SECURITY.md`](https://github.com/MGRAFF2006/sorrel/blob
 
 For such a Hub, run `sorrel login <hub-url>` first;
 `sorrel auth status` shows where you are signed in, and `sorrel logout` removes
-the stored token and asks the Hub to revoke it. If the Hub is unreachable,
-logout still removes the local copy and reports `revoked: false`; revoke the
-token from your Hub profile page in that case. For a bearer token from another
+the stored token and asks the Hub to revoke it. If the Hub is unreachable
+or refuses the token, logout still removes the local copy and reports `revoked: false`; if your
+Hub profile page still offers to revoke the token, do it there. For a bearer token from another
 provider, set `SORREL_HUB_TOKEN`.
 
 ## Run the mobile Hub companion

@@ -273,14 +273,15 @@ fn principal_ref(principal: &Value) -> String {
     }
 }
 
-/// Revoke `token` on `hub`. Ok(true) when the Hub no longer accepts it.
+/// Revoke `token` on `hub`. Ok(true) when the Hub says that it is revoked.
 fn revoke_on_hub(hub: &str, token: &str) -> io::Result<bool> {
     let request = agent()
         .delete(&format!("{hub}/auth/cli/tokens/current"))
         .set("Authorization", &format!("Bearer {token}"));
     let (status, _) = send(request, None)?;
-    // 401: already revoked or expired, so it is unusable either way.
-    Ok(status == 200 || status == 401)
+    // 401 is no confirmation: a Hub that changed its sign-in mode refuses the
+    // token now and accepts it again when it changes back.
+    Ok(status == 200)
 }
 
 /// `sorrel logout [<hub-url>]`.
@@ -331,8 +332,8 @@ pub fn logout(args: LogoutArgs) -> io::Result<CommandOutput> {
         format!("Signed out of {hub}; the token was revoked.")
     } else {
         format!(
-            "Removed the stored token for {hub}, but the Hub did not confirm revocation; revoke token {} on your Hub profile.",
-            credential.token_id
+            "Removed the stored token for {hub}, but the Hub did not confirm revocation; if your Hub profile still offers to revoke \"{}\", do it there.",
+            credential.label
         )
     };
     Ok(CommandOutput {

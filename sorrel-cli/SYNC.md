@@ -61,9 +61,9 @@ hosted web UI that is its `/api` URL.
 - `sorrel auth status` shows each Hub, principal, label and expiry (never the
   token). `sorrel logout [<hub-url>]` removes the token locally and asks the
   Hub to revoke it; without a URL it signs out of the only stored Hub. If the
-  Hub cannot be reached, logout still succeeds locally and reports
-  `revoked: false`; revoke the token from your Hub profile page then. All three
-  commands accept `--json`.
+  Hub cannot be reached or refuses the token, logout still succeeds locally and reports
+  `revoked: false`; if your Hub profile page still offers to revoke the token,
+  do it there. All three commands accept `--json`.
 - Signing in never grants access: Core grants on the Hub still decide what the
   token may do, and CLI tokens cannot administer policies or approve and
   integrate proposals. Review and revoke tokens on your Hub profile page.
