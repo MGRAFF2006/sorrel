@@ -451,6 +451,13 @@ fn archive_metadata(common: &Path, source: &Path, note: &str) -> io::Result<Path
     for path in files {
         let bytes = fs::read(source.join(&path))?;
         let destination = staging.join("metadata").join(&path);
+        if destination.try_exists()? {
+            return Err(io::Error::other(format!(
+                "{} differs from another name only in case, and the filesystem of {} cannot keep both; rename one of them first",
+                repo::display_path(&source.join(&path)),
+                repo::display_path(common)
+            )));
+        }
         repo::write_bytes_atomic(&destination, &bytes)?;
         hashes.insert(path, sorrel_core::ObjectId::for_bytes(&bytes).to_hex());
     }

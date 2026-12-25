@@ -355,7 +355,8 @@ pub fn undo_restore(
                 }
                 Found::Missing => {
                     let target = safe_target_path(root, path)?;
-                    let same_access = new_has_access(&target, recorded)?;
+                    let same_access = !opened.iter().any(|above| path.starts_with(above))
+                        && new_has_access(&target, recorded)?;
                     create_private_dir(&target)?;
                     if !same_access {
                         restricted.push(path.clone());
@@ -741,18 +742,26 @@ mod tests {
         let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let root = tree.path();
         let to = snapshot(&store, root);
-        put(root, &[("file", "old")]);
-        fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o644)).unwrap();
-        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        put(root, &[("file", "old"), ("inner/file", "old")]);
+        let set =
+            |path, mode| fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode));
+        set("file", 0o644).unwrap();
+        set("inner", 0o777).unwrap();
+        set("", 0o700).unwrap();
         let from = snapshot(&store, root);
         let extra = BTreeMap::new();
         let from = (&from, &from);
         let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
         fs::remove_file(root.join("file")).unwrap();
-        fs::set_permissions(root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(root.join("inner")).unwrap();
+        set("", 0o755).unwrap();
         let (saved, scratch) = (saved.path(), saved.path());
         let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
-        assert_eq!(undone.restricted, [PathBuf::from("file")]);
+        assert_eq!(
+            undone.restricted,
+            ["inner", "file", "inner/file"].map(PathBuf::from)
+        );
+        assert_eq!(permission_bits(&root.join("inner")).unwrap(), 0o700);
         assert_eq!(permission_bits(&root.join("file")).unwrap(), 0o600);
         assert_eq!(permission_bits(root).unwrap(), 0o755);
     }
@@ -824,7 +833,10 @@ mod tests {
         }
         let (saved, scratch) = (saved.path(), saved.path());
         let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
-        assert_eq!(undone.restricted, [PathBuf::from("closed/deep/file")]);
+        assert_eq!(
+            undone.restricted,
+            ["closed/deep", "closed/deep/file"].map(PathBuf::from)
+        );
         let bits = |path| permission_bits(&root.join(path)).unwrap();
         assert_eq!(bits("closed/deep/file"), 0o600);
         assert_eq!(bits("open/file"), 0o644);
