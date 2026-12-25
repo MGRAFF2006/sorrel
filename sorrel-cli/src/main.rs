@@ -1526,7 +1526,7 @@ fn select_hunks(
     base_id: &ObjectId,
     ids: &[String],
 ) -> io::Result<SelectedHunks> {
-    let (current, unrecordable) = preview_worktree(preview, repo_id, None, &[], None)?;
+    let (current, _) = preview_worktree(preview, repo_id, None, &[], None)?;
     let base_files = to_io(read_snapshot_files(preview, base_id))?;
     let current_files = to_io(read_snapshot_files(preview, &current))?;
     let base_paths = to_io(validate_snapshot_restore(preview, base_id))?;
@@ -1574,14 +1574,18 @@ fn select_hunks(
                 "{name} is part of a file that became a directory or the other way round; select the replaced path with --path",
             )));
         }
-        // Shown as a deletion, but there is something.
-        if let Some(entry) = unrecordable.iter().find(|entry| {
-            entry.path.starts_with(&change.path) || change.path.starts_with(&entry.path)
-        }) {
-            return Err(io::Error::other(format!(
-                "{name} cannot be recorded, because {} is there and a snapshot cannot hold it",
-                repo::display_path(&entry.path)
-            )));
+        if !current_files.contains_key(&change.path) {
+            // The comparison leaves out what no snapshot can hold.
+            let blocked = change.path.ancestors().find(|path| {
+                fs::symlink_metadata(Path::new(".").join(path))
+                    .is_ok_and(|entry| *path == change.path || !entry.is_dir())
+            });
+            if let Some(entry) = blocked {
+                return Err(io::Error::other(format!(
+                    "{name} is not simply deleted: {} is there and a snapshot cannot hold it",
+                    repo::display_path(entry)
+                )));
+            }
         }
         if selected.len() == hunks.len() {
             found.whole.insert(change.path);

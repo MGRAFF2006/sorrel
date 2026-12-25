@@ -185,6 +185,37 @@ fn the_next_command_undoes_a_half_finished_switch_and_keeps_new_edits() {
     assert!(!root.join(".sorrel/restore-saved").exists());
     assert!(!root.join(".sorrel/restore-tmp").exists());
 
+    // An older Sorrel recorded what the interrupted command left.
+    let saved = |root: &Path| {
+        fs::read_dir(root.join(".sorrel/recovered"))
+            .unwrap()
+            .count()
+    };
+    let count = saved(root);
+    put(root, "changed.txt", "never recorded\n");
+    leave_record(root, &main, &other);
+    put(root, "changed.txt", "other\n");
+    let record = root.join(".sorrel/RESTORE_STATE");
+    fs::rename(&record, root.join(".sorrel/aside")).unwrap();
+    fs::rename(
+        root.join(".sorrel/restore-saved"),
+        root.join(".sorrel/saved-aside"),
+    )
+    .unwrap();
+    ok(root, &["change", "create", "-m", "by an older version"]);
+    fs::rename(root.join(".sorrel/aside"), &record).unwrap();
+    fs::rename(
+        root.join(".sorrel/saved-aside"),
+        root.join(".sorrel/restore-saved"),
+    )
+    .unwrap();
+    let output = sorrel(root, &["status"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not recorded"));
+    assert_eq!(read(root, "changed.txt"), "other\n");
+    assert_eq!(saved(root), count + 1);
+    ok(root, &["undo"]);
+
     // Clearing up does not follow links.
     #[cfg(unix)]
     {

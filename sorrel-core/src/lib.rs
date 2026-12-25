@@ -91,5 +91,5 @@ pub use workspace::{
     materialize_workspace_snapshot_with_registry, preview_workspace_snapshot,
     record_selected_paths, secret_provider_paths, validate_workspace_snapshot_secrets,
     validate_workspace_snapshot_secrets_at, validate_workspace_snapshot_secrets_during_merge,
-    WorkspacePathExplanation,
+    WorkspacePathExplanation, PROVIDER_CONFIGS,
 };

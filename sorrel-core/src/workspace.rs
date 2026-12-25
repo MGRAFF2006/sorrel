@@ -572,7 +572,7 @@ fn explain_path(
 }
 
 /// Files at the workspace root that name secret providers.
-const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
+pub const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
 
 pub(crate) struct WorkspaceSelection {
     root: PathBuf,

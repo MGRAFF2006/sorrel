@@ -632,7 +632,7 @@ pub fn remove(selector: &str, delete_ignored: bool) -> io::Result<Value> {
         } else {
             remove_recorded_files(&target, &store)
         }
-        .and_then(|()| finish_removal(root))
+        .and_then(|()| finish_removal(&target))
         .map(|paths| left = paths)
         .map_err(|error| {
             io::Error::new(
@@ -714,7 +714,8 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
-            if stamp(&metadata)? >= started {
+            // The metadata goes last, because it tells whose directory this is.
+            if stamp(&metadata)? >= started || entry.path() == root.join(repo::SORREL_DIR) {
                 continue;
             }
             if metadata.is_dir() {
@@ -742,11 +743,12 @@ fn remove_older(root: &Path, started: Stamp) -> io::Result<()> {
 
 /// Deletes the metadata and, if nothing else is left, `root`. Returns the
 /// top-level names that remain.
-fn finish_removal(root: &Path) -> io::Result<Vec<PathBuf>> {
-    match fs::remove_dir_all(root.join(repo::SORREL_DIR)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+fn finish_removal(target: &Layout) -> io::Result<Vec<PathBuf>> {
+    let root = &target.binding.root;
+    if !is_directory_of(target, root) {
+        return Err(invalid("another directory took its place meanwhile"));
     }
+    fs::remove_dir_all(root.join(repo::SORREL_DIR))?;
     let mut left = fs::read_dir(root)?
         .map(|entry| Ok(PathBuf::from(entry?.file_name())))
         .collect::<io::Result<Vec<_>>>()?;
@@ -784,6 +786,14 @@ fn remove_recorded_files(target: &Layout, store: &sorrel_core::FileObjectStore) 
     Ok(())
 }
 
+/// Whether the directory at `root` belongs to `target`, wherever it is.
+fn is_directory_of(target: &Layout, root: &Path) -> bool {
+    fs::read(root.join(repo::SORREL_DIR).join(repo::MANIFEST_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Link>(&bytes).ok())
+        .is_some_and(|link| link.workspace_id == target.id && link.common_dir == target.common)
+}
+
 /// Moves a linked directory, or registers the place it was already moved to.
 pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     let layout = current().ok_or_else(|| invalid("sharing is disabled"))?;
@@ -800,14 +810,19 @@ pub fn move_to(selector: &str, destination: &Path) -> io::Result<Value> {
     let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
     let moved_by_hand = !exists(old) && exists(&root);
     if moved_by_hand {
-        let link = fs::read(root.join(repo::SORREL_DIR).join(repo::MANIFEST_FILE))
-            .and_then(|bytes| Ok(serde_json::from_slice::<Link>(&bytes)?));
-        if !link
-            .is_ok_and(|link| link.workspace_id == target.id && link.common_dir == layout.common)
-        {
+        if !is_directory_of(&target, &root) {
             return Err(invalid(
                 "the directory at the destination is not that workspace",
             ));
+        }
+        // Where these led before the move is unknown.
+        if let Some(name) = sorrel_core::PROVIDER_CONFIGS
+            .iter()
+            .find(|name| root.join(name).is_symlink())
+        {
+            return Err(io::Error::other(format!(
+                "{name} is a link, so it is not clear which secrets it protected; move the directory back and use this command, or replace the link with the file",
+            )));
         }
     } else {
         validate_link(&target)?;
@@ -991,14 +1006,25 @@ mod tests {
         remove_older(&root, started).unwrap();
         #[cfg(unix)]
         assert!(root.join("build/moved/file").exists() && !root.join("same").exists());
-        assert_eq!(
-            finish_removal(&root).unwrap(),
-            ["build", "edited"].map(PathBuf::from)
-        );
+        assert!(root.join("edited").exists());
 
         fs::remove_dir_all(root.join("build")).unwrap();
         remove_older(&root, stamp_now(temp.path()).unwrap()).unwrap();
-        assert!(finish_removal(&root).unwrap().is_empty());
-        assert!(!root.exists());
+        assert!(fs::read_dir(&root).unwrap().next().is_none());
+
+        // Another repository in its place keeps its metadata.
+        let target = Layout {
+            common: temp.path().to_owned(),
+            binding: Binding {
+                root: root.clone(),
+                lane: "lane_main".to_owned(),
+            },
+            id: "workspace_1".to_owned(),
+            repo_id: "repo_1".to_owned(),
+        };
+        fs::create_dir(root.join(repo::SORREL_DIR)).unwrap();
+        fs::write(root.join(".sorrel/manifest.json"), "{}").unwrap();
+        finish_removal(&target).unwrap_err();
+        assert!(root.join(".sorrel/manifest.json").exists());
     }
 }

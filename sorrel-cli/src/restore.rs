@@ -165,8 +165,21 @@ pub fn recover() -> io::Result<Option<Undone>> {
         End::MergeStarted => repo::merge_in_progress(),
         End::MergeEnded => !repo::merge_in_progress(),
     };
-    // Any other HEAD was published by a command that does not know the record.
-    if committed || head != state.head {
+    if committed {
+        clear().map_err(explain)?;
+        return Ok(None);
+    }
+    // An older Sorrel, which does not know the record, went on from there. What
+    // the files hold now is recorded, but not what they held before.
+    if head != state.head {
+        let paths: Vec<_> = state.originals.keys().cloned().collect();
+        if let Some(saved) = keep_saved(&state.originals, &paths).map_err(explain)? {
+            eprintln!(
+                "note: an interrupted `sorrel {}` had replaced files that were not recorded; their contents are in {}",
+                state.command,
+                repo::display_path(&saved)
+            );
+        }
         clear().map_err(explain)?;
         return Ok(None);
     }

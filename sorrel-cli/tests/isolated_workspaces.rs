@@ -1423,7 +1423,17 @@ fn a_move_that_would_expose_a_secret_is_refused() {
         fail(&f.main, &args, "private.txt is protected");
         fs::rename(&f.other, &moved).unwrap();
         fail(&f.main, &args, "private.txt is protected");
+        // The configuration itself can be such a link.
+        fs::rename(
+            moved.join("sorrel.secrets.yml"),
+            f.main.join("providers.yml"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../gone/providers.yml", moved.join("sorrel.secrets.yml"))
+            .unwrap();
+        fail(&f.main, &args, "is a link");
         fs::rename(&moved, &f.other).unwrap();
+        fs::remove_file(&config).unwrap();
         fs::remove_file(f.other.join("link")).unwrap();
         fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
     }

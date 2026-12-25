@@ -263,4 +263,17 @@ fn a_deletion_is_not_mistaken_for_something_else() {
     fs::remove_file(&file).unwrap();
     std::os::unix::fs::symlink("a.txt", &file).unwrap();
     refused(&deleted, "cannot hold it");
+    fs::remove_file(&file).unwrap();
+
+    // Neither is an ignored link in place of its directory.
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("dir/inner"), "inner\n").unwrap();
+    json(root, &["change", "create", "-m", "dir"]);
+    fs::write(root.join(".gitignore"), "dir\n").unwrap();
+    fs::rename(root.join("dir"), root.join(".sorrel/elsewhere")).unwrap();
+    let deleted = id_of(root, "dir/inner", "inner");
+    std::os::unix::fs::symlink(".sorrel/elsewhere", root.join("dir")).unwrap();
+    refused(&deleted, "cannot hold it");
+    fs::remove_file(root.join("dir")).unwrap();
+    json(root, &["change", "create", "-m", "x", "--hunk", &deleted]);
 }
