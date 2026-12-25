@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{SystemTime, UNIX_EPOCH},
@@ -8,7 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod process;
 pub mod workflow;
+
+pub use process::{Finished, Observer, Unobserved, run_observed};
 
 pub const WORKFLOW_KIND: &str = "Workflow";
 
@@ -770,6 +774,19 @@ impl LocalProcessRunner {
         policy: &dyn CorePermissionEvaluator,
         env: &BTreeMap<String, String>,
     ) -> Result<BundleRunResult> {
+        self.run_observed(bundle, policy, env, &mut Unobserved)
+    }
+
+    /// Like [`Self::run_with_env`]. The observer gets the redacted output as it
+    /// comes and can stop the run: the job that is running then counts as
+    /// terminated, and no other is started.
+    pub fn run_observed(
+        &self,
+        bundle: &JobBundle,
+        policy: &dyn CorePermissionEvaluator,
+        env: &BTreeMap<String, String>,
+        observer: &mut dyn Observer,
+    ) -> Result<BundleRunResult> {
         bundle.validate()?;
         authorize_job_bundle(bundle, &self.capabilities, policy)?;
         for job in &bundle.jobs {
@@ -782,46 +799,13 @@ impl LocalProcessRunner {
             }
         }
         let mut jobs = Vec::with_capacity(bundle.jobs.len());
+        // A job can leave something running for those after it.
+        let mut groups = process::Groups::default();
         for job in &bundle.jobs {
-            let mut result = run_process_job(bundle, job, env)?;
-            let mut secrets: Vec<_> = bundle
-                .jobs
-                .iter()
-                .flat_map(|job| &job.env)
-                .filter_map(|(name, value)| match value {
-                    EnvValue::SecretRef { secret } => Some((name, secret)),
-                    _ => None,
-                })
-                .collect();
-            secrets.sort_by_key(|(name, _)| std::cmp::Reverse(env[*name].len()));
-            for (name, secret) in secrets {
-                let value = &env[name];
-                if value.is_empty() {
-                    continue;
-                }
-                let marker = format!("<sorrel:redacted {}>", secret.id);
-                result.stdout = result.stdout.replace(value, &marker);
-                result.stderr = result.stderr.replace(value, &marker);
-                for record in &mut result.log.records {
-                    match record {
-                        LogRecord::Stream { text, .. } => *text = text.replace(value, &marker),
-                        LogRecord::Started { command, .. } => match command {
-                            CommandSpec::Shell { command, .. } => {
-                                *command = command.replace(value, &marker)
-                            }
-                            CommandSpec::Exec { argv } => {
-                                for arg in argv {
-                                    *arg = arg.replace(value, &marker);
-                                }
-                            }
-                        },
-                        _ => {}
-                    }
-                }
-            }
+            let (result, cancelled) = run_process_job(bundle, job, env, &mut groups, observer)?;
             let failed = result.status != RunStatus::Succeeded;
             jobs.push(result);
-            if failed && bundle.workflow.is_some() {
+            if cancelled || failed && bundle.workflow.is_some() {
                 break;
             }
         }
@@ -954,6 +938,17 @@ pub struct JobRunResult {
     pub redaction: RedactionMetadata,
 }
 
+impl JobRunResult {
+    fn set_status(&mut self, new: RunStatus) {
+        self.status = new;
+        for record in &mut self.log.records {
+            if let LogRecord::Finished { status, .. } = record {
+                *status = new;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunStatus {
@@ -1013,7 +1008,9 @@ fn run_process_job(
     bundle: &JobBundle,
     job: &Job,
     env: &BTreeMap<String, String>,
-) -> Result<JobRunResult> {
+    groups: &mut process::Groups,
+    observer: &mut dyn Observer,
+) -> Result<(JobRunResult, bool)> {
     let (program, args) = job.command.to_program_and_args()?;
     let mut command = Command::new(&program);
     command.args(args);
@@ -1028,13 +1025,17 @@ fn run_process_job(
         .retain(|_, value| !matches!(value, EnvValue::SecretRef { .. }));
     apply_literal_env(&resolved_job, &mut command)?;
 
+    let redactor = Redactor::for_job(bundle, job, env);
     let started_at = unix_millis();
-    let output = command
-        .output()
+    let (output, cancelled) = process::run(&mut command, &redactor, groups, observer)
         .map_err(|source| RunnerError::Spawn { program, source })?;
     let finished_at = unix_millis();
 
-    result_from_output(bundle, job, output, started_at, finished_at)
+    let mut result = result_from_output(job, output, &redactor, started_at, finished_at);
+    if cancelled {
+        result.set_status(RunStatus::Terminated);
+    }
+    Ok((result, cancelled))
 }
 
 fn run_container_job(
@@ -1095,19 +1096,25 @@ fn run_container_job(
         })?;
     let finished_at = unix_millis();
 
-    result_from_output(bundle, job, output, started_at, finished_at)
+    let redactor = Redactor::for_job(bundle, job, &BTreeMap::new());
+    Ok(result_from_output(
+        job,
+        output,
+        &redactor,
+        started_at,
+        finished_at,
+    ))
 }
 
 fn result_from_output(
-    bundle: &JobBundle,
     job: &Job,
     output: Output,
+    redactor: &Redactor,
     started_at: u128,
     finished_at: u128,
-) -> Result<JobRunResult> {
-    let redaction = build_redaction_context(bundle, job);
-    let stdout = redact_text(&String::from_utf8_lossy(&output.stdout), &redaction);
-    let stderr = redact_text(&String::from_utf8_lossy(&output.stderr), &redaction);
+) -> JobRunResult {
+    let stdout = redactor.redact(&String::from_utf8_lossy(&output.stdout));
+    let stderr = redactor.redact(&String::from_utf8_lossy(&output.stderr));
     let exit_code = output.status.code();
     let status = match exit_code {
         Some(0) => RunStatus::Succeeded,
@@ -1118,7 +1125,7 @@ fn result_from_output(
     let mut records = vec![LogRecord::Started {
         time_unix_ms: started_at,
         job_id: job.id.clone(),
-        command: redact_command(&job.command, &redaction),
+        command: redactor.redact_command(&job.command),
     }];
     if !stdout.is_empty() {
         records.push(LogRecord::Stream {
@@ -1143,7 +1150,7 @@ fn result_from_output(
         exit_code,
     });
 
-    Ok(JobRunResult {
+    JobRunResult {
         job_id: job.id.clone(),
         status,
         exit_code,
@@ -1153,8 +1160,8 @@ fn result_from_output(
             format: LOG_ARTIFACT_FORMAT.to_owned(),
             records,
         },
-        redaction: redaction.metadata,
-    })
+        redaction: redactor.metadata.clone(),
+    }
 }
 
 /// Authorizes a bundle via Core before any job command is spawned.
@@ -1395,20 +1402,175 @@ fn build_redaction_context(bundle: &JobBundle, job: &Job) -> RedactionContext {
     }
 }
 
+/// Removes everything from output that must not be shown.
+struct Redactor {
+    metadata: RedactionMetadata,
+    /// Texts with what replaces them.
+    hidden: Vec<(String, String)>,
+    /// Those of several lines, which must not be cut before they are replaced.
+    whole: Vec<String>,
+}
+
+impl Redactor {
+    fn for_job(bundle: &JobBundle, job: &Job, env: &BTreeMap<String, String>) -> Self {
+        let context = build_redaction_context(bundle, job);
+        let refs = bundle.jobs.iter().flat_map(|job| &job.env);
+        let refs = refs.filter_map(|(name, value)| match value {
+            EnvValue::SecretRef { secret } => Some((name, &secret.id)),
+            EnvValue::Literal { .. } => None,
+        });
+        // The host resolved all of them, whether or not the bundle says for what.
+        let secrets = refs
+            .chain(env.keys().map(|name| (name, name)))
+            .filter_map(|(name, id)| Some((env.get(name)?, id)))
+            .map(|(value, id)| (value.clone(), format!("<sorrel:redacted {id}>")))
+            .collect();
+        Self::new(context, secrets)
+    }
+
+    fn inherited(metadata: &RedactionMetadata) -> Self {
+        let context = RedactionContext {
+            metadata: metadata.clone(),
+            terms: inherited_env_terms(metadata),
+        };
+        Self::new(context, Vec::new())
+    }
+
+    fn new(context: RedactionContext, mut hidden: Vec<(String, String)>) -> Self {
+        let RedactionContext { metadata, terms } = context;
+        // `$(cat …)` drops the end of the last line, and replacing it would join
+        // the next line to this one.
+        let trimmed = |text: &str| text.trim_matches(['\r', '\n']).to_owned();
+        for (text, _) in &mut hidden {
+            *text = trimmed(text);
+        }
+        hidden.retain(|(text, _)| !text.is_empty());
+        // After the resolved values, whose markers say more about the same text.
+        let resolved = hidden.len();
+        for term in terms {
+            if term.len() >= metadata.min_secret_length {
+                let mut mask = redact_value(&term, &metadata);
+                // What may be visible of the term can be all of a resolved value.
+                if hidden[..resolved]
+                    .iter()
+                    .any(|(text, _)| mask.contains(text))
+                {
+                    mask.clone_from(&metadata.mask);
+                }
+                hidden.push((trimmed(&term), mask));
+            }
+        }
+        hidden.retain(|(text, _)| !text.is_empty());
+        let several_lines = hidden.iter().filter(|(text, _)| text.contains('\n'));
+        Self {
+            whole: several_lines.map(|(text, _)| text.clone()).collect(),
+            metadata,
+            hidden,
+        }
+    }
+
+    fn redact(&self, text: &str) -> String {
+        // Both kinds are looked for in the original text, because replacing one
+        // could make the other unrecognizable.
+        let mut found: Vec<_> = self
+            .hidden
+            .iter()
+            .flat_map(|(hidden, shown)| {
+                text.match_indices(hidden.as_str())
+                    .map(move |(start, _)| (start..start + hidden.len(), shown.as_str()))
+            })
+            .collect();
+        // Of those that begin together the longest, and the first among equals.
+        found.sort_by_key(|(place, _)| (place.start, std::cmp::Reverse(place.end)));
+        found.dedup_by(|(place, _), (before, _)| {
+            let overlap = place.start < before.end;
+            if overlap {
+                before.end = before.end.max(place.end);
+            }
+            overlap
+        });
+
+        let mut redacted = String::with_capacity(text.len());
+        let mut done = 0;
+        for value in assigned_values(text, &self.metadata) {
+            let before = &found[first_after(&found, value.start - 1)..];
+            let is_inside = before
+                .first()
+                .is_some_and(|(place, _)| place.start < value.start && value.end <= place.end);
+            if !is_inside {
+                redacted.push_str(&replace(text, done..value.start, &found));
+                let shown = replace(text, value.clone(), &found);
+                redacted.push_str(&redact_value(&shown, &self.metadata));
+                done = value.end;
+            }
+        }
+        redacted.push_str(&replace(text, done..text.len(), &found));
+        redacted
+    }
+
+    fn redact_command(&self, command: &CommandSpec) -> CommandSpec {
+        match command {
+            CommandSpec::Shell { shell, command } => CommandSpec::Shell {
+                shell: *shell,
+                command: self.redact(command),
+            },
+            CommandSpec::Exec { argv } => CommandSpec::Exec {
+                argv: argv.iter().map(|argument| self.redact(argument)).collect(),
+            },
+        }
+    }
+
+    /// How many bytes at the end of `text` are the beginning of a hidden text and
+    /// not already in a complete one. Up to three can be a coincidence and tell
+    /// little.
+    fn begun(&self, text: &[u8]) -> usize {
+        let hidden = || self.hidden.iter().map(|(hidden, _)| hidden.as_bytes());
+        let longest = |hidden: &[u8]| {
+            (4..hidden.len())
+                .rev()
+                .find(|length| text.ends_with(&hidden[..*length]))
+        };
+        let Some(begun) = hidden().filter_map(longest).max() else {
+            return 0;
+        };
+        // Taking a part of a complete one away would show the rest of it.
+        let start = text.len() - begun;
+        let complete = hidden().filter_map(|hidden| {
+            let first = (start + 1).saturating_sub(hidden.len());
+            (first..start)
+                .rev()
+                .find(|at| text[*at..].starts_with(hidden))
+                .map(|at| at + hidden.len())
+        });
+        text.len() - complete.max().unwrap_or(start).max(start)
+    }
+
+    /// How much of `lines`, which are whole, can be redacted now with the same
+    /// result as later: up to where a text of several lines may have begun.
+    fn ready(&self, lines: &str) -> usize {
+        let mut end = lines.len();
+        loop {
+            let text = &lines[..end];
+            let begun = self.whole.iter().filter_map(|term| {
+                term.match_indices('\n')
+                    .map(|(at, _)| &term[..=at])
+                    .filter(|part| part.len() < term.len() && text.ends_with(part))
+                    .map(|part| end - part.len())
+                    .min()
+            });
+            let Some(begun) = begun.min() else {
+                return end;
+            };
+            end = text[..begun].rfind('\n').map_or(0, |at| at + 1);
+        }
+    }
+}
+
 /// Redacts captured output using the bundle's inherited environment masking rules.
 /// Values are collected in memory only; they are never added to bundle metadata.
 #[must_use]
 pub fn redact_inherited_env(text: &str, metadata: &RedactionMetadata) -> String {
-    let mut terms = inherited_env_terms(metadata);
-    terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
-    terms.dedup();
-    redact_text(
-        text,
-        &RedactionContext {
-            metadata: metadata.clone(),
-            terms,
-        },
-    )
+    Redactor::inherited(metadata).redact(text)
 }
 
 fn inherited_env_terms(metadata: &RedactionMetadata) -> Vec<String> {
@@ -1424,62 +1586,54 @@ fn inherited_env_terms(metadata: &RedactionMetadata) -> Vec<String> {
         .collect()
 }
 
-fn redact_command(command: &CommandSpec, redaction: &RedactionContext) -> CommandSpec {
-    match command {
-        CommandSpec::Shell { shell, command } => CommandSpec::Shell {
-            shell: *shell,
-            command: redact_text(command, redaction),
-        },
-        CommandSpec::Exec { argv } => CommandSpec::Exec {
-            argv: argv
-                .iter()
-                .map(|argument| redact_text(argument, redaction))
-                .collect(),
-        },
-    }
+/// The index of the first place in `found` that ends after `at`.
+fn first_after(found: &[(Range<usize>, &str)], at: usize) -> usize {
+    found.partition_point(|(place, _)| place.end <= at)
 }
 
-fn redact_text(text: &str, redaction: &RedactionContext) -> String {
-    let mut redacted = text.to_owned();
-
-    for term in &redaction.terms {
-        if term.len() < redaction.metadata.min_secret_length {
-            continue;
+/// A part of `text` with what was found there replaced. What began before the
+/// part was replaced where it began. The places are in order and do not overlap.
+fn replace(text: &str, part: Range<usize>, found: &[(Range<usize>, &str)]) -> String {
+    let mut replaced = String::new();
+    let mut done = part.start;
+    for (place, shown) in &found[first_after(found, part.start)..] {
+        if place.start >= part.end {
+            break;
         }
-        redacted = redacted.replace(term, &redact_value(term, &redaction.metadata));
+        if place.start >= part.start {
+            replaced.push_str(&text[done..place.start]);
+            replaced.push_str(shown);
+        }
+        done = place.end;
     }
-
-    redact_env_assignments(&redacted, &redaction.metadata)
+    if done < part.end {
+        replaced.push_str(&text[done..part.end]);
+    }
+    replaced
 }
 
-fn redact_env_assignments(text: &str, metadata: &RedactionMetadata) -> String {
-    text.split_inclusive('\n')
-        .map(|line| {
-            let (line, ending) = if let Some(content) = line.strip_suffix("\r\n") {
-                (content, "\r\n")
-            } else if let Some(content) = line.strip_suffix('\n') {
-                (content, "\n")
-            } else {
-                (line, "")
-            };
-            let Some((key, value)) = line.split_once('=') else {
-                return format!("{line}{ending}");
-            };
-            if key
+/// Where lines like `API_TOKEN=…` have a value that must not be shown.
+fn assigned_values(text: &str, metadata: &RedactionMetadata) -> Vec<Range<usize>> {
+    let mut values = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let content = match content.strip_suffix('\r') {
+            Some(content) if line.ends_with('\n') => content,
+            _ => content,
+        };
+        if let Some((key, _)) = content.split_once('=')
+            && key
                 .chars()
                 .all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
-                && key
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
-                && should_redact_env_key(key, metadata)
-            {
-                format!("{key}={}{ending}", redact_value(value, metadata))
-            } else {
-                format!("{line}{ending}")
-            }
-        })
-        .collect()
+            && key.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic())
+            && should_redact_env_key(key, metadata)
+        {
+            values.push(start + key.len() + 1..start + content.len());
+        }
+        start += line.len();
+    }
+    values
 }
 
 fn redact_value(value: &str, metadata: &RedactionMetadata) -> String {

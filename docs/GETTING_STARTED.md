@@ -219,7 +219,8 @@ sorrel env info                  # devenv when available, local fallback otherwi
 sorrel workflow run test
 sorrel run list
 sorrel run show <run-id>
-sorrel run logs <run-id>
+sorrel run logs <run-id>         # --follow while it runs
+sorrel run cancel <run-id>
 ```
 
 Resolution, `secret set`, and injection require scoped `secret.read` and/or
@@ -539,6 +540,10 @@ that project under **Projects**:
   board to compare the recorded before and after snapshots.
 - **Published `v0.1.0-alpha.2`:** open the project's **Reviews** tab. The alpha
   CLI records only the lane's snapshot, so there is no before/after comparison.
+
+The source CLI shows the same from the terminal. `sorrel proposal list` lists what
+is still open; `sorrel proposal show <id>` adds review comments, required checks,
+what blocks integration and whether the lane has changed since.
 
 After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.

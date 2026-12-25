@@ -3,14 +3,15 @@ use std::path::{Path, PathBuf};
 use crate::cli_policy::{Grant, PolicyContext, PrincipalId, ResourceScope};
 use crate::cli_runner::{parse_workflow_file_selected, ParsedWorkflow, RunError, WorkflowError};
 use crate::cli_runner::{CorePermissionEvaluator, JobBundle, LocalProcessRunner, RunStatus};
-use crate::env_cmd::{select_backend, try_devenv_run, RunnerBackendKind};
+use crate::env_cmd::{devenv_run, select_backend, RunnerBackendKind};
 use crate::preview;
-use crate::run_log::{self, RunManifest, Tested};
+use crate::run_log::{self, Recorder, RunManifest, Tested};
 use crate::secretspec_bridge::{
     load_secret_handles, redact_text, resolve_handles, secret_policy_context_for, BridgeError,
 };
 use clap::Args;
 use serde_json::{json, Value};
+use sorrel_runners::{Observer, OutputStream};
 
 use crate::CommandOutput;
 
@@ -127,12 +128,27 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
         }
     };
 
-    match run_job_with_backend(&bundle, &evaluator, &secret_env) {
+    let redact = |text: &str| redact_text(text, &secret_env);
+    let backend = backend_for(&bundle, &secret_env);
+    let mut recorder = Recorder::begin(new_run(&workflow, &bundle, backend), &redact);
+    match run_job_with_backend(backend, &bundle, &evaluator, &secret_env, &mut recorder) {
         Ok(mut outcome) => {
+            let stopped = recorder.stopped();
+            if stopped {
+                outcome.status = RunStatus::Cancelled;
+            }
+            // A job that was stopped has no result for any files.
+            let before = before.filter(|_| !stopped);
             let tested = before.and_then(|before| Some(Tested::new(&before, &look_at_files()?)));
-            outcome.stdout = redact_text(&outcome.stdout, &secret_env);
-            outcome.stderr = redact_text(&outcome.stderr, &secret_env);
-            let run_id = match persist_run(&workflow, &bundle, &outcome, tested.clone()) {
+            outcome.stdout = redact(&outcome.stdout);
+            outcome.stderr = redact(&outcome.stderr);
+            let run_id = match recorder.finish(|run| {
+                run.backend.clone_from(&outcome.backend);
+                run.status = outcome.status.as_str().to_owned();
+                run.exit_code = outcome.exit_code;
+                run.injected_secrets.clone_from(&outcome.injected_secrets);
+                run.tested.clone_from(&tested);
+            }) {
                 Ok(id) => id,
                 Err(error) => {
                     let mut json = run_success_json(&workflow, &bundle, &outcome);
@@ -182,19 +198,32 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
             }
             CommandOutput { json, human }
         }
-        Err(RunError::PolicyDenied(denial)) => policy_denial_output(&workflow, &bundle, &denial),
-        Err(RunError::SpawnFailed { message }) => CommandOutput {
+        Err(error) => {
+            recorder.discard();
+            run_error_output(&workflow, &bundle, error)
+        }
+    }
+}
+
+fn run_error_output(
+    workflow: &ParsedWorkflow,
+    bundle: &JobBundle,
+    error: RunError,
+) -> CommandOutput {
+    match error {
+        RunError::PolicyDenied(denial) => policy_denial_output(workflow, bundle, &denial),
+        RunError::SpawnFailed { message } => CommandOutput {
             json: json!({
                 "command": "workflow run",
                 "mocked": false,
                 "status": "failed",
-                "workflow": workflow_summary_json(&workflow),
+                "workflow": workflow_summary_json(workflow),
                 "job": {
                     "name": bundle.job_name,
                     "status": "failed",
                     "command": bundle.command
                 },
-                "bundle": bundle_json(&bundle),
+                "bundle": bundle_json(bundle),
                 "error": {
                     "kind": "spawn_failed",
                     "message": message
@@ -205,18 +234,18 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
                 workflow.id, bundle.job_name
             ),
         },
-        Err(RunError::SecretResolve { message }) => CommandOutput {
+        RunError::SecretResolve { message } => CommandOutput {
             json: json!({
                 "command": "workflow run",
                 "mocked": false,
                 "status": "failed",
-                "workflow": workflow_summary_json(&workflow),
+                "workflow": workflow_summary_json(workflow),
                 "job": {
                     "name": bundle.job_name,
                     "status": "failed",
                     "command": bundle.command
                 },
-                "bundle": bundle_json(&bundle),
+                "bundle": bundle_json(bundle),
                 "error": {
                     "kind": "secret_resolve_failed",
                     "message": message
@@ -230,32 +259,42 @@ pub fn workflow_run_output(args: WorkflowRunJobArgs) -> CommandOutput {
     }
 }
 
-fn run_job_with_backend(
+fn backend_for(
     bundle: &JobBundle,
-    evaluator: &CorePermissionEvaluator<'_>,
     secret_env: &crate::secretspec_bridge::ResolvedSecrets,
-) -> Result<crate::cli_runner::RunOutcome, RunError> {
-    let cwd = std::env::current_dir().map_err(|error| RunError::SpawnFailed {
-        message: error.to_string(),
-    })?;
-
+) -> RunnerBackendKind {
     // Secret env injection into devenv is deferred: when secrets are required we
     // stay on the local runner so values stay in the child env only.
     let simple_job = bundle
         .native
         .as_ref()
         .is_none_or(|native| native.jobs.len() == 1 && native.jobs[0].env.is_empty());
-    if simple_job
-        && secret_env.values.is_empty()
-        && select_backend(&cwd) == RunnerBackendKind::Devenv
-    {
-        match try_devenv_run(&cwd, &bundle.command) {
-            Ok(Some(devenv)) => {
-                let redaction = bundle
-                    .native
-                    .as_ref()
-                    .map(|native| native.redaction.clone())
-                    .unwrap_or_default();
+    if simple_job && secret_env.values.is_empty() {
+        select_backend(Path::new("."))
+    } else {
+        RunnerBackendKind::LocalFallback
+    }
+}
+
+fn run_job_with_backend(
+    backend: RunnerBackendKind,
+    bundle: &JobBundle,
+    evaluator: &CorePermissionEvaluator<'_>,
+    secret_env: &crate::secretspec_bridge::ResolvedSecrets,
+    recorder: &mut Recorder<'_>,
+) -> Result<crate::cli_runner::RunOutcome, RunError> {
+    let cwd = std::env::current_dir().map_err(|error| RunError::SpawnFailed {
+        message: error.to_string(),
+    })?;
+
+    if backend == RunnerBackendKind::Devenv {
+        let redaction = bundle
+            .native
+            .as_ref()
+            .map(|native| native.redaction.clone())
+            .unwrap_or_default();
+        match devenv_run(&cwd, &bundle.command, &redaction, recorder) {
+            Ok(devenv) => {
                 return Ok(crate::cli_runner::RunOutcome {
                     status: if devenv.success {
                         RunStatus::Completed
@@ -263,25 +302,26 @@ fn run_job_with_backend(
                         RunStatus::Failed
                     },
                     exit_code: devenv.exit_code,
-                    stdout: sorrel_runners::redact_inherited_env(&devenv.stdout, &redaction),
-                    stderr: sorrel_runners::redact_inherited_env(&devenv.stderr, &redaction),
+                    stdout: devenv.stdout,
+                    stderr: devenv.stderr,
                     backend: RunnerBackendKind::Devenv.as_str().to_owned(),
                     injected_secrets: vec![],
                 });
             }
-            Ok(None) => {}
             Err(error) => {
                 // Fall through to local with a stderr note via local runner.
-                let mut outcome = LocalProcessRunner.run_with_env(
+                let note = format!(
+                    "devenv backend failed ({error}); used {}\n",
+                    RunnerBackendKind::LocalFallback.as_str()
+                );
+                recorder.output(OutputStream::Stderr, &note);
+                let mut outcome = LocalProcessRunner.run_observed(
                     bundle,
                     evaluator,
                     secret_env.values.clone(),
+                    recorder,
                 )?;
-                outcome.stderr = format!(
-                    "devenv backend failed ({error}); used {}\n{}",
-                    RunnerBackendKind::LocalFallback.as_str(),
-                    outcome.stderr
-                );
+                outcome.stderr.insert_str(0, &note);
                 outcome.backend = RunnerBackendKind::LocalFallback.as_str().to_owned();
                 return Ok(outcome);
             }
@@ -324,7 +364,7 @@ fn run_job_with_backend(
                 .push("secret.inject".to_owned());
         }
     }
-    LocalProcessRunner.run_with_env(&bundle, evaluator, env)
+    LocalProcessRunner.run_observed(&bundle, evaluator, env, recorder)
 }
 
 /// What the job works on. A run without that is worth more than none.
@@ -352,42 +392,27 @@ fn job_digest(bundle: &JobBundle) -> std::io::Result<String> {
     Ok(sorrel_core::ObjectId::for_bytes(&job).to_hex())
 }
 
-fn persist_run(
+fn new_run(
     workflow: &ParsedWorkflow,
     bundle: &JobBundle,
-    outcome: &crate::cli_runner::RunOutcome,
-    tested: Option<Tested>,
-) -> std::io::Result<Option<String>> {
-    if !crate::repo::is_initialized() {
-        return Ok(None);
-    }
-    let id = run_log::new_run_id();
-    let mut manifest = RunManifest {
+    backend: RunnerBackendKind,
+) -> RunManifest {
+    RunManifest {
         schema_version: 1,
-        id: id.clone(),
+        id: run_log::new_run_id(),
         started_at: run_log::now_rfc3339(),
         finished_at: None,
-        backend: outcome.backend.clone(),
+        backend: backend.as_str().to_owned(),
         principal: CLI_AGENT_PRINCIPAL.to_owned(),
         workflow_id: Some(workflow.id.clone()),
         job_name: Some(bundle.job_name.clone()),
         workflow_file: workflow.source_path.as_deref().map(shown_file),
-        job_digest: Some(job_digest(bundle)?),
-        status: outcome.status.as_str().to_owned(),
-        exit_code: outcome.exit_code,
-        injected_secrets: outcome.injected_secrets.clone(),
-        tested,
-    };
-    let dir = run_log::begin_run(&manifest)?;
-    if !outcome.stdout.is_empty() {
-        run_log::append_stream(&dir, "stdout", &outcome.stdout)?;
+        job_digest: job_digest(bundle).ok(),
+        status: run_log::RUNNING.to_owned(),
+        exit_code: None,
+        injected_secrets: Vec::new(),
+        tested: None,
     }
-    if !outcome.stderr.is_empty() {
-        run_log::append_stream(&dir, "stderr", &outcome.stderr)?;
-    }
-    manifest.status = outcome.status.as_str().to_owned();
-    run_log::finish_run(&dir, manifest)?;
-    Ok(Some(id))
 }
 
 fn resolve_job_secrets(
@@ -502,6 +527,9 @@ fn workflow_execution_context(bundle: Option<&JobBundle>) -> Result<PolicyContex
 pub fn exit_code(output: &CommandOutput) -> u8 {
     if matches!(output.json["status"].as_str(), Some("valid" | "completed")) {
         return 0;
+    }
+    if output.json["status"] == "cancelled" {
+        return 130;
     }
     output
         .json

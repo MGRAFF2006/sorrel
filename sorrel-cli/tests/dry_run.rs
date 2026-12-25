@@ -199,3 +199,67 @@ fn a_preview_does_not_repair_missing_lane_heads() {
     assert_eq!(active(&ok(root, &["lane", "list"])), active(&listed));
     assert!(!root.join(".sorrel/heads").exists());
 }
+
+/// Snapshots have empty directories, so these come and go with them.
+#[test]
+fn empty_directories_are_switched_too() {
+    let dir = lanes();
+    let root = dir.path();
+    fs::create_dir_all(root.join("empty/inner")).unwrap();
+    fs::create_dir(root.join("kept")).unwrap();
+    record(root, &[(".gitignore", "ignored\n")]);
+    fs::write(root.join("kept/ignored"), "x").unwrap();
+    let switch = preview(root, &["lane", "switch", "clean"]);
+    assert_eq!(
+        switch["diff"]["deleted"],
+        json!([".gitignore", "empty", "empty/inner", "kept"])
+    );
+    ok(root, &["lane", "switch", "clean"]);
+    assert!(!root.join("empty").exists());
+    assert!(root.join("kept/ignored").exists());
+    fs::remove_dir_all(root.join("kept")).unwrap();
+    // Refused if anything were left.
+    ok(root, &["lane", "switch", "lane_main"]);
+    assert!(root.join("empty/inner").is_dir());
+}
+
+#[test]
+fn merges_keep_empty_directories_that_nobody_removed() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    ok(root, &["init"]);
+    for name in ["kept", "ours", "theirs", "both"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    record(
+        root,
+        &[
+            ("a.txt", "base\n"),
+            ("both/a", "1"),
+            ("both/b", "2"),
+            ("replaced", "file"),
+        ],
+    );
+    ok(root, &["lane", "create", "--name", "other"]);
+    fs::remove_dir(root.join("ours")).unwrap();
+    fs::remove_file(root.join("both/a")).unwrap();
+    record(root, &[("main.txt", "main\n")]);
+    ok(root, &["lane", "switch", "other"]);
+    assert!(root.join("ours").is_dir());
+    fs::remove_dir(root.join("theirs")).unwrap();
+    fs::remove_file(root.join("both/b")).unwrap();
+    fs::create_dir_all(root.join("new/inner")).unwrap();
+    fs::remove_file(root.join("replaced")).unwrap();
+    fs::create_dir(root.join("replaced")).unwrap();
+    record(root, &[("other.txt", "other\n")]);
+    ok(root, &["lane", "switch", "lane_main"]);
+    ok(root, &["merge", "other"]);
+    assert!(root.join("kept").is_dir());
+    assert!(root.join("new/inner").is_dir());
+    assert!(root.join("replaced").is_dir());
+    for gone in ["ours", "theirs", "both"] {
+        assert!(!root.join(gone).exists(), "{gone}");
+    }
+    // Refused if the merge had left anything that is not recorded.
+    ok(root, &["lane", "switch", "other"]);
+}

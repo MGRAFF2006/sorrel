@@ -185,6 +185,13 @@ fn missing_references_are_reported_and_not_made_up() {
     problem("HEAD: is missing");
     fs::write(meta.join("HEAD"), head).unwrap();
 
+    let other = ok(root, &["lane", "create", "--name", "other"]);
+    let id = other["object"]["id"].as_str().unwrap();
+    let lane = meta.join(format!("lanes/{id}.json"));
+    fs::rename(&lane, root.join("saved")).unwrap();
+    problem("has a head, but no record");
+    fs::rename(root.join("saved"), &lane).unwrap();
+
     let lane = meta.join("lanes/lane_main.json");
     fs::rename(&lane, root.join("saved")).unwrap();
     problem("HEAD: names lane lane_main, which has no record");

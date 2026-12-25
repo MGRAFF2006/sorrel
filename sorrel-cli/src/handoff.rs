@@ -276,14 +276,22 @@ impl Handoff {
         };
         section("Paths", self.paths.iter().map(path).collect());
         let run = |run: &Verification| {
-            let job = run.job.as_deref().unwrap_or("?");
+            let mut job = run.job.clone().unwrap_or_else(|| "?".to_owned());
+            // Workflows can have jobs of the same name.
+            let ambiguous = self
+                .verification
+                .iter()
+                .any(|other| other.job == run.job && other.workflow != run.workflow);
+            if let Some(workflow) = run.workflow.as_ref().filter(|_| ambiguous) {
+                job = format!("{workflow}/{job}");
+            }
             let file = run
                 .file
                 .as_deref()
                 .filter(|file| *file != "sorrel.workflow.yml");
             let file = file.map(|file| format!(" ({})", repo::quote_path_for_terminal(file)));
             let file = file.unwrap_or_default();
-            format!("{}{file}  {}  {}", printable(job), run.status, run.run)
+            format!("{}{file}  {}  {}", printable(&job), run.status, run.run)
         };
         let runs: Vec<_> = self.verification.iter().map(run).collect();
         section(
@@ -385,6 +393,9 @@ fn verification() -> io::Result<Vec<Verification>> {
     let mut found = Vec::new();
     // Newest first.
     for run in run_log::testing_head()? {
+        if run.status == "cancelled" {
+            continue;
+        }
         // Only the same job again replaces an earlier result.
         let job = (
             run.workflow_id.clone(),

@@ -2259,7 +2259,7 @@ pub(crate) fn load_head_at(root: &Path) -> io::Result<Option<Head>> {
 
 /// Whether `selector` has the syntax of a lane id the CLI writes: the default
 /// lane's `lane_main`, or a lane object id as 64 lowercase hex characters.
-fn is_lane_id_syntax(selector: &str) -> bool {
+pub(crate) fn is_lane_id_syntax(selector: &str) -> bool {
     selector == DEFAULT_LANE_ID || valid_digest(selector)
 }
 

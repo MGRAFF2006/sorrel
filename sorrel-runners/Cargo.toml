@@ -12,5 +12,9 @@ serde_json = "1.0.150"
 serde_yaml_ng = "0.10.0"
 thiserror = "2.0.18"
 
+[target.'cfg(unix)'.dependencies]
+# Already in the lockfile via tempfile; signals a job with all its processes.
+rustix = { version = "1.1.4", features = ["process"] }
+
 [lints]
 workspace = true

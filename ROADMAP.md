@@ -49,13 +49,13 @@ separate from receipt-backed integration.
 
 ## 4. Give agents a small, useful integration surface
 
-Extend the MCP adapter (`sorrel mcp`), which covers local work, submission and run
-results, with the state of proposals and checks.
+The MCP adapter (`sorrel mcp`) covers local work, submission, run results and the
+state of proposals and checks.
 
-Then add stacked-change append/amend/restack/submit and show affected dependent
+Add stacked-change append/amend/restack/submit and show affected dependent
 reviews. Materialize inspectable context slices pinned to snapshots, reporting
-unresolved imports and exclusions before bidirectional slice sync. Add log
-following, authorized streaming and cancellation.
+unresolved imports and exclusions before bidirectional slice sync. Add
+authorized streaming of run logs to the Hub.
 
 ## 5. Expand into a dependable team product
 

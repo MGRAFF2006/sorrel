@@ -126,15 +126,17 @@ fn merge_snapshots_inner(
     options: &MergeOptions,
     include_worktree: bool,
 ) -> Result<(MergeResult, Option<ObjectId>), MergeError> {
-    let base_files = collect_file_entries(store, base)?;
-    let our_files = collect_file_entries(store, ours)?;
-    let their_files = collect_file_entries(store, theirs)?;
+    let (base_files, base_directories) = collect_entries(store, base)?;
+    let (our_files, our_directories) = collect_entries(store, ours)?;
+    let (their_files, their_directories) = collect_entries(store, theirs)?;
+    let empty_directories =
+        merge_empty_directories(&base_directories, &our_directories, &their_directories);
 
     let our_diff = snapshot_diff(store, base, ours)?;
     let their_diff = snapshot_diff(store, base, theirs)?;
 
     let our_changes = file_change_map(&our_diff.changes, &base_files, &our_files, &their_files);
-    let their_changes = file_change_map(&their_diff.changes, &base_files, &our_files, &their_files);
+    let their_changes = file_change_map(&their_diff.changes, &base_files, &their_files, &our_files);
 
     let mut merged = base_files.clone();
     let mut conflicts: BTreeMap<PathBuf, Conflict> = BTreeMap::new();
@@ -171,7 +173,7 @@ fn merge_snapshots_inner(
     }
 
     let working_snapshot = if conflicts.is_empty() || include_worktree {
-        let root_tree = write_merged_tree(store, &merged)?;
+        let root_tree = write_merged_tree(store, &merged, &empty_directories)?;
         let mut snapshot_options = SnapshotOptions::new(options.repo.clone());
         snapshot_options.parents = vec![
             ObjectRef::new(ObjectKind::Snapshot, *ours),
@@ -215,20 +217,26 @@ fn merge_snapshots_inner(
     Ok((write_merge_result(store, &result)?, working_snapshot))
 }
 
+/// What a side did to the paths that are a file in any of the three snapshots.
+/// To put an empty directory in place of a file is to delete the file.
 fn file_change_map(
     changes: &[crate::PathChange],
     base_files: &BTreeMap<PathBuf, FileEntry>,
-    our_files: &BTreeMap<PathBuf, FileEntry>,
-    their_files: &BTreeMap<PathBuf, FileEntry>,
+    side_files: &BTreeMap<PathBuf, FileEntry>,
+    other_files: &BTreeMap<PathBuf, FileEntry>,
 ) -> BTreeMap<PathBuf, PathChangeKind> {
     changes
         .iter()
-        .filter(|change| {
-            base_files.contains_key(&change.path)
-                || our_files.contains_key(&change.path)
-                || their_files.contains_key(&change.path)
+        .filter_map(|change| {
+            let was_file = base_files.contains_key(&change.path);
+            let is_file = side_files.contains_key(&change.path);
+            let kind = match (was_file, is_file) {
+                (true, false) => PathChangeKind::Deleted,
+                (false, false) if !other_files.contains_key(&change.path) => return None,
+                _ => change.kind,
+            };
+            Some((change.path.clone(), kind))
         })
-        .map(|change| (change.path.clone(), change.kind))
         .collect()
 }
 
@@ -425,25 +433,59 @@ fn merge_file_contents(
 }
 
 /// Flattens a snapshot into `path -> file entry`, walking all trees.
-fn collect_file_entries(
+/// Directories of a snapshot, and whether each is empty.
+type Directories = BTreeMap<PathBuf, bool>;
+
+fn collect_entries(
     store: &impl ObjectStore,
     snapshot_id: &ObjectId,
-) -> Result<BTreeMap<PathBuf, FileEntry>, MergeError> {
+) -> Result<(BTreeMap<PathBuf, FileEntry>, Directories), MergeError> {
     let snapshot = read_snapshot(store, snapshot_id)?;
     let mut files = BTreeMap::new();
-    collect_tree_file_entries(store, snapshot.root_tree.id, &mut files)?;
-    Ok(files)
+    let mut directories = BTreeMap::new();
+    collect_tree_entries(
+        store,
+        snapshot.root_tree.id,
+        Path::new(""),
+        &mut files,
+        &mut directories,
+    )?;
+    Ok((files, directories))
 }
 
-fn collect_tree_file_entries(
+/// Directories to keep although the merge may have no file for them: those that
+/// one side has empty, unless a side removed them or both lost all files.
+fn merge_empty_directories(
+    base: &Directories,
+    ours: &Directories,
+    theirs: &Directories,
+) -> BTreeSet<PathBuf> {
+    ours.iter()
+        .chain(theirs)
+        .filter(|(path, empty)| {
+            let sides = [ours, theirs].map(|side| side.contains_key(*path));
+            **empty && (sides == [true, true] || !base.contains_key(*path))
+        })
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+fn collect_tree_entries(
     store: &impl ObjectStore,
     tree_id: ObjectId,
+    path: &Path,
     files: &mut BTreeMap<PathBuf, FileEntry>,
+    directories: &mut Directories,
 ) -> Result<(), MergeError> {
     let tree = read_tree(store, &tree_id)?;
+    if !path.as_os_str().is_empty() {
+        directories.insert(path.to_path_buf(), tree.entries.is_empty());
+    }
     for entry in tree.entries {
         match entry.entry_type {
-            EntryType::Directory => collect_tree_file_entries(store, entry.object.id, files)?,
+            EntryType::Directory => {
+                collect_tree_entries(store, entry.object.id, &entry.path, files, directories)?;
+            }
             EntryType::File => {
                 files.insert(
                     entry.path,
@@ -466,9 +508,11 @@ enum Node {
 }
 
 /// Rebuilds nested tree objects from a flat merged file map and writes them.
+/// Empty directories give way to files.
 fn write_merged_tree(
     store: &impl ObjectStore,
     files: &BTreeMap<PathBuf, FileEntry>,
+    empty_directories: &BTreeSet<PathBuf>,
 ) -> Result<Tree, MergeError> {
     for path in files.keys() {
         for ancestor in path.ancestors().skip(1) {
@@ -480,31 +524,35 @@ fn write_merged_tree(
         }
     }
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
-    for (path, entry) in files {
-        let components: Vec<String> = path
-            .components()
+    let components = |path: &Path| -> Vec<String> {
+        path.components()
             .filter_map(|component| match component {
                 std::path::Component::Normal(name) => name.to_str().map(str::to_owned),
                 _ => None,
             })
-            .collect();
-        insert_node(&mut root, &components, entry.clone());
+            .collect()
+    };
+    for (path, entry) in files {
+        insert_node(&mut root, &components(path), Node::File(entry.clone()));
+    }
+    for path in empty_directories {
+        insert_node(&mut root, &components(path), Node::Dir(BTreeMap::new()));
     }
     Ok(write_node_tree(store, &root, Path::new(""))?)
 }
 
-fn insert_node(dir: &mut BTreeMap<String, Node>, components: &[String], entry: FileEntry) {
+fn insert_node(dir: &mut BTreeMap<String, Node>, components: &[String], node: Node) {
     match components {
         [] => {}
         [name] => {
-            dir.insert(name.clone(), Node::File(entry));
+            dir.entry(name.clone()).or_insert(node);
         }
         [name, rest @ ..] => {
             let child = dir
                 .entry(name.clone())
                 .or_insert_with(|| Node::Dir(BTreeMap::new()));
             if let Node::Dir(child_dir) = child {
-                insert_node(child_dir, rest, entry);
+                insert_node(child_dir, rest, node);
             }
         }
     }
@@ -567,7 +615,11 @@ mod tests {
     ) -> Snapshot {
         let dir = tempfile::tempdir().unwrap();
         for (name, bytes) in files {
-            write_file(dir.path().join(name), bytes);
+            if name.ends_with('/') {
+                std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            } else {
+                write_file(dir.path().join(name), bytes);
+            }
         }
         let mut options = SnapshotOptions::new("repo");
         options.parents = parents
@@ -775,6 +827,23 @@ mod tests {
         assert!(conflict.sides.base.is_some());
         assert!(conflict.sides.ours.is_some());
         assert_eq!(conflict.sides.theirs, None);
+    }
+
+    #[test]
+    fn a_directory_removed_here_and_made_a_file_there_is_a_conflict() {
+        let store = InMemoryObjectStore::new();
+        let base = snapshot(&store, &[("a.txt", b""), ("d/", b"")], &[]);
+        let gone = snapshot(&store, &[("a.txt", b"")], &[&base]);
+        let file = snapshot(&store, &[("a.txt", b""), ("d", b"file")], &[&base]);
+        for (ours, theirs) in [(&gone, &file), (&file, &gone)] {
+            let result =
+                merge_snapshots(&store, &base.id, &ours.id, &theirs.id, &options()).unwrap();
+            let conflict = read_conflict(&store, &result.conflicts[0]).unwrap();
+            assert_eq!(conflict.path, PathBuf::from("d"));
+            assert_eq!(conflict.conflict_type, ConflictType::ModifyDelete);
+        }
+        let result = merge_snapshots(&store, &base.id, &base.id, &file.id, &options()).unwrap();
+        assert_eq!(result.status, MergeResultStatus::Clean);
     }
 
     #[test]

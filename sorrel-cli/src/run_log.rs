@@ -2,21 +2,34 @@
 //!
 //! Media type: `application/vnd.sorrel.runner.log+jsonl;version=1`
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sorrel_runners::{Observer, OutputStream};
 
 use crate::preview::{self, Contents};
 use crate::repo;
+use crate::signals::Signals;
 use crate::CommandOutput;
 
 pub const LOG_MEDIA_TYPE: &str = "application/vnd.sorrel.runner.log+jsonl;version=1";
 pub const RUNS_DIR: &str = "runs";
+/// Status until the run is finished.
+pub const RUNNING: &str = "running";
+
+const MANIFEST_FILE: &str = "manifest.json";
+const LOG_FILE: &str = "log.jsonl";
+const LOCK_FILE: &str = "lock";
+/// Whoever creates it asks for the end of the run.
+const CANCEL_FILE: &str = "cancel";
+/// How long `run cancel` waits. The job may clean up for a while.
+const CANCEL_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Subcommand)]
 pub enum RunCommand {
@@ -24,13 +37,17 @@ pub enum RunCommand {
     List,
     /// Show run metadata and step summary.
     Show { run_id: String },
-    /// Print run log lines (JSONL).
+    /// Print the log of a run, also of one that is not finished.
     Logs {
-        run_id: String,
-        /// Reserved for streaming support; currently returns an unsupported error.
+        /// The latest run if omitted.
+        run_id: Option<String>,
+        /// Print what is new until the run is finished. With `--json`, one event
+        /// per line.
         #[arg(long)]
         follow: bool,
     },
+    /// Stop a running job and what it started.
+    Cancel { run_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +145,11 @@ pub fn execute(command: RunCommand) -> io::Result<CommandOutput> {
     match command {
         RunCommand::List => list_output(),
         RunCommand::Show { run_id } => show_output(&run_id),
-        RunCommand::Logs { run_id, follow } => logs_output(&run_id, follow),
+        RunCommand::Logs { follow: true, .. } => {
+            unreachable!("following prints events as they come")
+        }
+        RunCommand::Logs { run_id, .. } => logs_output(run_id.as_deref()),
+        RunCommand::Cancel { run_id } => cancel_output(&run_id),
     }
 }
 
@@ -152,17 +173,161 @@ fn sanitize(id: &str) -> String {
         .collect()
 }
 
-/// Create a new run directory and write the started event.
-pub fn begin_run(manifest: &RunManifest) -> io::Result<PathBuf> {
-    if !repo::is_initialized() {
-        return Err(io::Error::other("run `sorrel init` before recording runs"));
+/// Writes a run down while it goes on, and stops it when somebody asks for that.
+pub struct Recorder<'a> {
+    manifest: RunManifest,
+    /// None without a workspace, or if the run could not be recorded.
+    run: Option<Recording>,
+    /// What went wrong first. The job goes on; its result says so in the end.
+    error: Option<io::Error>,
+    redact: &'a dyn Fn(&str) -> String,
+    signals: Signals,
+    stopped: bool,
+}
+
+struct Recording {
+    dir: PathBuf,
+    /// Locked until the run is finished, however that happens.
+    _lock: File,
+}
+
+impl<'a> Recorder<'a> {
+    /// `redact` removes what the runner does not know as secret.
+    pub fn begin(manifest: RunManifest, redact: &'a dyn Fn(&str) -> String) -> Self {
+        let (mut run, mut error) = (None, None);
+        let signals = Signals::expect().unwrap_or_else(|failed| {
+            error = Some(failed);
+            Signals::none()
+        });
+        if repo::is_initialized() {
+            match begin_run(&manifest) {
+                Ok(recording) => run = Some(recording),
+                Err(failed) => error = Some(failed),
+            }
+        }
+        Self {
+            manifest,
+            run,
+            error,
+            redact,
+            signals,
+            stopped: false,
+        }
     }
+
+    /// Whether the job was stopped on request.
+    #[must_use]
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Completes the record. Returns the id of the run if it has one.
+    pub fn finish(self, update: impl FnOnce(&mut RunManifest)) -> io::Result<Option<String>> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let Some(run) = self.run else {
+            return Ok(None);
+        };
+        let mut manifest = self.manifest;
+        update(&mut manifest);
+        let id = manifest.id.clone();
+        finish_run(&run.dir, manifest)?;
+        Ok(Some(id))
+    }
+
+    /// Forgets a run whose job could not be started.
+    pub fn discard(self) {
+        if let Some(Recording { dir, _lock }) = self.run {
+            drop(_lock);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Observer for Recorder<'_> {
+    fn output(&mut self, stream: OutputStream, text: &str) {
+        let (Some(run), None) = (&self.run, &self.error) else {
+            return;
+        };
+        let stream = match stream {
+            OutputStream::Stdout => "stdout",
+            OutputStream::Stderr => "stderr",
+        };
+        self.error = append_stream(&run.dir, stream, &(self.redact)(text)).err();
+    }
+
+    fn is_cancelled(&mut self) -> bool {
+        let asked = |run: &Recording| run.dir.join(CANCEL_FILE).exists();
+        self.stopped =
+            self.stopped || self.signals.count() > 0 || self.run.as_ref().is_some_and(asked);
+        self.stopped
+    }
+
+    fn is_impatient(&mut self) -> bool {
+        self.signals.count() > 1
+    }
+}
+
+/// Whether the process that records the run is still there.
+fn is_running(dir: &Path) -> io::Result<bool> {
+    let lock = match File::open(dir.join(LOCK_FILE)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        lock => lock?,
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// The manifest, with the status `interrupted` if the run ended without a result.
+fn load_run(dir: &Path) -> io::Result<Value> {
+    let read = || -> io::Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(dir.join(MANIFEST_FILE))?)?)
+    };
+    let mut run = read()?;
+    if run["status"] == RUNNING && !is_running(dir)? {
+        // It may have been finished in between.
+        run = read()?;
+        if run["status"] == RUNNING {
+            run["status"] = "interrupted".into();
+        }
+    }
+    Ok(run)
+}
+
+/// The directory of a run, or of the latest.
+fn find_run(run_id: Option<&str>) -> io::Result<PathBuf> {
+    let not_found = |message: String| io::Error::new(io::ErrorKind::NotFound, message);
+    let Some(run_id) = run_id else {
+        let mut latest = None;
+        if runs_dir().is_dir() {
+            for entry in fs::read_dir(runs_dir())? {
+                let dir = entry?.path();
+                if dir.join(MANIFEST_FILE).is_file() {
+                    // Ids are the time in nanoseconds.
+                    latest = latest.max(Some(dir));
+                }
+            }
+        }
+        return latest.ok_or_else(|| not_found("there are no local runs".to_owned()));
+    };
+    let dir = run_dir(run_id);
+    if dir.join(MANIFEST_FILE).is_file() {
+        Ok(dir)
+    } else {
+        Err(not_found(format!("run `{run_id}` not found")))
+    }
+}
+
+/// Create a new run directory and write the started event.
+fn begin_run(manifest: &RunManifest) -> io::Result<Recording> {
     let dir = run_dir(&manifest.id);
     fs::create_dir_all(&dir)?;
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(manifest)?,
-    )?;
+    let lock = File::create(dir.join(LOCK_FILE))?;
+    lock.lock()?;
     append_event(
         &dir,
         &LogEvent::Started {
@@ -173,10 +338,12 @@ pub fn begin_run(manifest: &RunManifest) -> io::Result<PathBuf> {
             job_name: manifest.job_name.clone(),
         },
     )?;
-    Ok(dir)
+    // Last, because it makes the run visible to others.
+    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(manifest)?)?;
+    Ok(Recording { dir, _lock: lock })
 }
 
-pub fn append_stream(dir: &Path, stream: &str, chunk: &str) -> io::Result<()> {
+fn append_stream(dir: &Path, stream: &str, chunk: &str) -> io::Result<()> {
     append_event(
         dir,
         &LogEvent::Stream {
@@ -187,30 +354,27 @@ pub fn append_stream(dir: &Path, stream: &str, chunk: &str) -> io::Result<()> {
     )
 }
 
-pub fn finish_run(dir: &Path, mut manifest: RunManifest) -> io::Result<()> {
+fn finish_run(dir: &Path, mut manifest: RunManifest) -> io::Result<()> {
     let finished_at = now_rfc3339();
+    manifest.finished_at = Some(finished_at.clone());
+    // First, because whoever follows the log stops at the event.
+    repo::write_json_atomic(&dir.join(MANIFEST_FILE), &serde_json::to_value(&manifest)?)?;
     append_event(
         dir,
         &LogEvent::Finished {
-            ts: finished_at.clone(),
+            ts: finished_at,
             status: manifest.status.clone(),
             exit_code: manifest.exit_code,
         },
-    )?;
-    manifest.finished_at = Some(finished_at);
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest)?,
-    )?;
-    Ok(())
+    )
 }
 
 fn append_event(dir: &Path, event: &LogEvent) -> io::Result<()> {
-    let path = dir.join("log.jsonl");
+    let path = dir.join(LOG_FILE);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, event)?;
-    file.write_all(b"\n")?;
-    Ok(())
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    file.write_all(&line)
 }
 
 #[must_use]
@@ -239,7 +403,7 @@ pub fn testing_head() -> io::Result<Vec<RunManifest>> {
     };
     for entry in entries {
         // A run that is being written, or was not finished, proves nothing.
-        let Ok(bytes) = fs::read(entry?.path().join("manifest.json")) else {
+        let Ok(bytes) = fs::read(entry?.path().join(MANIFEST_FILE)) else {
             continue;
         };
         let Ok(run) = serde_json::from_slice::<RunManifest>(&bytes) else {
@@ -263,12 +427,7 @@ fn list_output() -> io::Result<CommandOutput> {
     if dir.is_dir() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
-            let manifest_path = entry.path().join("manifest.json");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let text = fs::read_to_string(manifest_path)?;
-            if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+            if let Ok(mut value) = load_run(&entry.path()) {
                 if let Ok(tested) = Tested::deserialize(&value["tested"]) {
                     let is_head = head_tree.as_deref().is_some_and(|tree| tested.is_of(tree));
                     value["testedHead"] = is_head.into();
@@ -315,14 +474,7 @@ fn list_output() -> io::Result<CommandOutput> {
 }
 
 fn show_output(run_id: &str) -> io::Result<CommandOutput> {
-    let path = run_dir(run_id).join("manifest.json");
-    if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("run `{run_id}` not found"),
-        ));
-    }
-    let manifest: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    let manifest = load_run(&find_run(Some(run_id))?)?;
     Ok(CommandOutput {
         json: json!({
             "command": "run show",
@@ -334,21 +486,71 @@ fn show_output(run_id: &str) -> io::Result<CommandOutput> {
     })
 }
 
-fn logs_output(run_id: &str, follow: bool) -> io::Result<CommandOutput> {
-    if follow {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "run log following is not implemented; omit `--follow` for a one-shot read",
-        ));
+/// Shows the events of a run as they come, until it is finished.
+pub fn follow(
+    run_id: Option<&str>,
+    show: &mut dyn FnMut(&Value) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = find_run(run_id)?;
+    let mut log = BufReader::new(File::open(dir.join(LOG_FILE))?);
+    let mut line = Vec::new();
+    loop {
+        // Asked first, so that nothing written before the end is missed.
+        let running = is_running(&dir)?;
+        while log.read_until(b'\n', &mut line)? > 0 && line.ends_with(b"\n") {
+            let event: Value = serde_json::from_slice(&line)?;
+            line.clear();
+            show(&event)?;
+            if event["type"] == "finished" {
+                return Ok(());
+            }
+        }
+        if !running {
+            return Err(io::Error::other(
+                "the run ended without a result; the process that ran it is gone",
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
     }
+}
 
-    let path = run_dir(run_id).join("log.jsonl");
-    if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("run `{run_id}` log not found"),
-        ));
+fn cancel_output(run_id: &str) -> io::Result<CommandOutput> {
+    let dir = find_run(Some(run_id))?;
+    if !is_running(&dir)? {
+        let status = load_run(&dir)?["status"].clone();
+        return Err(io::Error::other(format!(
+            "run `{run_id}` is not running; it is {}",
+            status.as_str().unwrap_or("finished")
+        )));
     }
+    fs::write(dir.join(CANCEL_FILE), "")?;
+    let deadline = Instant::now() + CANCEL_DEADLINE;
+    while is_running(&dir)? && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let status = match load_run(&dir)?["status"].as_str() {
+        Some(RUNNING) => "cancelling".to_owned(),
+        status => status.unwrap_or_default().to_owned(),
+    };
+    Ok(CommandOutput {
+        human: match status.as_str() {
+            "cancelled" => format!("Cancelled {run_id}"),
+            "cancelling" => format!("Asked {run_id} to stop; it is not finished yet"),
+            other => format!("{run_id} ended before that: {other}"),
+        },
+        json: json!({
+            "command": "run cancel",
+            "mocked": false,
+            "status": status,
+            "runId": run_id,
+        }),
+    })
+}
+
+fn logs_output(run_id: Option<&str>) -> io::Result<CommandOutput> {
+    let dir = find_run(run_id)?;
+    let run = load_run(&dir)?;
+    let path = dir.join(LOG_FILE);
     let file = File::open(&path)?;
     let reader = BufReader::new(file);
     let mut lines = Vec::new();
@@ -371,7 +573,8 @@ fn logs_output(run_id: &str, follow: bool) -> io::Result<CommandOutput> {
             "command": "run logs",
             "mocked": false,
             "mediaType": LOG_MEDIA_TYPE,
-            "runId": run_id,
+            "runId": run["id"],
+            "status": run["status"],
             "follow": false,
             "events": lines
         }),
@@ -379,22 +582,27 @@ fn logs_output(run_id: &str, follow: bool) -> io::Result<CommandOutput> {
     })
 }
 
-fn format_log_line(value: &Value) -> String {
+/// One event for people.
+pub fn format_log_line(value: &Value) -> String {
     match value.get("type").and_then(Value::as_str) {
         Some("started") => format!(
             "started backend={} job={}",
             value.get("backend").and_then(Value::as_str).unwrap_or("?"),
-            value.get("jobName").and_then(Value::as_str).unwrap_or("-")
+            value.get("job_name").and_then(Value::as_str).unwrap_or("-")
         ),
         Some("stream") => format!(
             "[{}] {}",
             value.get("stream").and_then(Value::as_str).unwrap_or("out"),
-            value.get("chunk").and_then(Value::as_str).unwrap_or("")
+            value
+                .get("chunk")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_end_matches('\n')
         ),
         Some("finished") => format!(
-            "finished status={} exit={:?}",
+            "finished status={} exit={}",
             value.get("status").and_then(Value::as_str).unwrap_or("?"),
-            value.get("exitCode")
+            value.get("exit_code").unwrap_or(&Value::Null)
         ),
         _ => value.to_string(),
     }

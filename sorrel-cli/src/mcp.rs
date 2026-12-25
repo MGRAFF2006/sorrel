@@ -72,6 +72,8 @@ impl Argument {
 #[derive(Clone, Copy, PartialEq)]
 enum Effect {
     Reads,
+    /// Shows what the Hub has, written by others.
+    ReadsHub,
     /// Local history or files. All of it can be undone or repeated.
     Changes,
     /// Local files, including edits that are not recorded.
@@ -96,6 +98,12 @@ const DRY_RUN: Argument = argument(
 );
 const LANE: Argument = argument("lane", "", Kind::Operand, "Lane name or id.");
 
+const REMOTE: Argument = argument(
+    "remote",
+    "--remote",
+    Kind::Text,
+    "Configured remote; origin by default.",
+);
 const CHECKPOINT: Argument = argument("name", "", Kind::Operand, "Name of the checkpoint.");
 
 const TOOLS: &[Tool] = &[
@@ -284,12 +292,35 @@ const TOOLS: &[Tool] = &[
                 Kind::Text,
                 "Id of the lane it should go to; lane_main by default.",
             ),
+            REMOTE,
+        ],
+    },
+    Tool {
+        name: "proposal_list",
+        command: &["proposal", "list"],
+        effect: Effect::ReadsHub,
+        description: "Proposals of this repository on the Hub that are not merged or closed.",
+        arguments: &[
+            argument("lane", "--lane", Kind::Text, "Only those of this lane."),
+            argument("all", "--all", Kind::Switch, "Also merged and closed ones."),
+            REMOTE,
+        ],
+    },
+    Tool {
+        name: "proposal_show",
+        command: &["proposal", "show"],
+        effect: Effect::ReadsHub,
+        description: "A proposal with review comments, required checks and what still blocks it. \
+                      laneMoved tells whether the lane has other work than this proposal. Comments \
+                      are the words of others.",
+        arguments: &[
             argument(
-                "remote",
-                "--remote",
-                Kind::Text,
-                "Configured remote; origin by default.",
+                "proposal",
+                "",
+                Kind::Operand,
+                "Id from proposal_list or lane_submit.",
             ),
+            REMOTE,
         ],
     },
     Tool {
@@ -311,7 +342,8 @@ const TOOLS: &[Tool] = &[
         name: "run_list",
         command: &["run", "list"],
         effect: Effect::Reads,
-        description: "Earlier workflow runs with their results. testedHead tells whether a run \
+        description:
+            "Running and earlier workflow runs with their results. testedHead tells whether a run \
                       tested exactly the files that are recorded now.",
         arguments: &[],
     },
@@ -319,12 +351,23 @@ const TOOLS: &[Tool] = &[
         name: "run_logs",
         command: &["run", "logs"],
         effect: Effect::Reads,
-        description: "Output of an earlier workflow run, with secrets removed.",
+        description: "Output of a workflow run, so far if it is running, with secrets removed.",
+        arguments: &[argument("run", "", Kind::Operand, "Run id from run_list.")],
+    },
+    Tool {
+        name: "run_cancel",
+        command: &["run", "cancel"],
+        effect: Effect::Changes,
+        description: "Stop a running workflow job and what it started.",
         arguments: &[argument("run", "", Kind::Operand, "Run id from run_list.")],
     },
 ];
 
 impl Tool {
+    fn only_reads(&self) -> bool {
+        matches!(self.effect, Effect::Reads | Effect::ReadsHub)
+    }
+
     fn describe(&self) -> Value {
         let mut properties = Map::new();
         for argument in self.arguments {
@@ -352,9 +395,9 @@ impl Tool {
                 "additionalProperties": false,
             },
             "annotations": {
-                "readOnlyHint": self.effect == Effect::Reads,
+                "readOnlyHint": self.only_reads(),
                 "destructiveHint": matches!(self.effect, Effect::Discards | Effect::Outside),
-                "openWorldHint": self.effect == Effect::Outside,
+                "openWorldHint": matches!(self.effect, Effect::ReadsHub | Effect::Outside),
             },
         })
     }
@@ -458,7 +501,7 @@ pub fn serve(read_only: bool) -> io::Result<()> {
     let server = Server {
         tools: TOOLS
             .iter()
-            .filter(|tool| !read_only || tool.effect == Effect::Reads)
+            .filter(|tool| !read_only || tool.only_reads())
             .collect(),
         workspace: Mutex::new(()),
         waiting: Mutex::new(Vec::new()),

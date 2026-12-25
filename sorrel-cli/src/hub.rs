@@ -102,7 +102,7 @@ pub fn lane_submit_with_target_snapshot(
     let (base, token) = hub_base_and_token(&remote.url)?;
     let body = json!({
         "projectId": project_id,
-        "syncRepoId": remote.repo_id,
+        "syncRepoId": crate::sync::logical_repo_id(&remote.repo_id)?,
         "title": title,
         "sourceLane": source_lane,
         "targetLane": target_lane,
@@ -151,6 +151,91 @@ pub fn lane_submit_with_target_snapshot(
     })
 }
 
+/// Proposals of the remote's repository, of one source lane if given.
+pub fn proposals(remote: &Remote, source_lane: Option<&str>) -> io::Result<Vec<Value>> {
+    // The Hub takes an empty filter for none.
+    let repo_id = crate::sync::logical_repo_id(&remote.repo_id)?;
+    let mut query = vec![("syncRepoId", repo_id.as_str())];
+    query.extend(source_lane.map(|lane| ("sourceLane", lane)));
+    match read(remote, &["admin", "proposals"], &query, &[])? {
+        Answer::Data(Value::Array(proposals)) => Ok(proposals),
+        _ => Err(io::Error::other("the Hub sent no list of proposals")),
+    }
+}
+
+/// One proposal of the remote's repository, with its comments.
+pub fn proposal(remote: &Remote, id: &str) -> io::Result<Value> {
+    let repo_id = crate::sync::logical_repo_id(&remote.repo_id)?;
+    let query = [("include", "comments")];
+    match read(remote, &["admin", "proposals", id], &query, &[])? {
+        // The id could name one of another repository on the same Hub.
+        Answer::Data(proposal) if proposal["syncRepoId"] == repo_id.as_str() => Ok(proposal),
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("the Hub has no proposal {id:?} of this repository"),
+        )),
+    }
+}
+
+/// Approval, required checks and what blocks integration. A Hub that cannot
+/// tell, by its setup or because the proposal's content is unusable, says why:
+/// `{"state": "unavailable", "message": …}`.
+pub fn proposal_integration(remote: &Remote, id: &str) -> io::Result<Value> {
+    let path = ["admin", "proposals", id, "integration"];
+    Ok(match read(remote, &path, &[], &[409, 503])? {
+        Answer::Data(state) => state,
+        Answer::Refused(reason) => json!({"state": "unavailable", "message": reason}),
+    })
+}
+
+enum Answer {
+    Data(Value),
+    /// One of the statuses the caller expects, with what the Hub said.
+    Refused(String),
+}
+
+/// `data` of a Hub answer. `path` holds one URL segment per item.
+fn read(
+    remote: &Remote,
+    path: &[&str],
+    query: &[(&str, &str)],
+    expected: &[u16],
+) -> io::Result<Answer> {
+    let (base, token) = hub_base_and_token(&remote.url)?;
+    // The URL parser would resolve these instead of asking for them.
+    if path.iter().any(|part| matches!(*part, "" | "." | "..")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a proposal id is needed",
+        ));
+    }
+    let mut url = url::Url::parse(&base).map_err(io::Error::other)?;
+    url.path_segments_mut()
+        .map_err(|()| io::Error::other("the remote's URL cannot be a Hub"))?
+        .pop_if_empty()
+        .extend(path);
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query);
+    }
+    let agent = ureq::AgentBuilder::new().timeout(READ_DEADLINE).build();
+    match apply_hub_authorization(agent.get(url.as_str()), token.as_deref()).call() {
+        Ok(response) => {
+            let mut body: Value = response.into_json()?;
+            Ok(Answer::Data(body["data"].take()))
+        }
+        Err(ureq::Error::Status(status, response)) if expected.contains(&status) => {
+            let reason = read_error_body(response)
+                .and_then(|body| hub_error_message(&body))
+                .unwrap_or_else(|| format!("the Hub answered HTTP {status}"));
+            let reason = printable(&reason, token.as_deref(), ERROR_MESSAGE_MAX_CHARS);
+            Ok(Answer::Refused(reason))
+        }
+        Err(error) => Err(http_error(error, url.as_str(), token.as_deref())),
+    }
+}
+
+/// How long reading proposals may take before the Hub counts as unreachable.
+const READ_DEADLINE: Duration = Duration::from_secs(30);
 /// Upper bound on the error-response bytes read for a diagnostic.
 const ERROR_BODY_MAX_BYTES: u64 = 16 * 1024;
 /// How long a diagnostic waits for an error-response body before reporting

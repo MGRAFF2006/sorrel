@@ -31,6 +31,7 @@ use sorrel_cli::{
     CommandOutput,
 };
 
+use sorrel_cli::run_log::{self, RunCommand};
 use sorrel_cli::workflow_cmd::{self, WorkflowFileArgs, WorkflowRunJobArgs};
 
 const PROTOCOL_VERSION: &str = "sorrel.protocol.v0";
@@ -99,6 +100,11 @@ enum Commands {
     Lane {
         #[command(subcommand)]
         command: LaneCommand,
+    },
+    /// See what became of work that was submitted to the Hub.
+    Proposal {
+        #[command(subcommand)]
+        command: sorrel_cli::proposal::ProposalCommand,
     },
     /// Work with Sorrel Stack objects.
     Stack {
@@ -741,6 +747,26 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
         };
     }
 
+    if let Commands::Run {
+        command: RunCommand::Logs {
+            run_id,
+            follow: true,
+        },
+    } = &cli.command
+    {
+        // Without the lock, which would stop everybody else for as long.
+        return run_log::follow(run_id.as_deref(), &mut |event| {
+            let mut stdout = io::stdout().lock();
+            if cli.json {
+                writeln!(stdout, "{event}")
+            } else {
+                let line = run_log::format_log_line(event);
+                writeln!(stdout, "{}", neutralize_message(&line))
+            }
+        })
+        .map(|()| ExitCode::SUCCESS);
+    }
+
     let is_workflow = matches!(&cli.command, Commands::Workflow { .. });
     // Prints the value itself.
     let reveals_secret = matches!(
@@ -780,6 +806,7 @@ fn only_shows(command: &Commands) -> bool {
         | Commands::Log(_)
         | Commands::Path { .. }
         | Commands::Operation { .. }
+        | Commands::Proposal { .. }
         | Commands::Run { .. } => true,
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
         Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
@@ -883,7 +910,14 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             preflight_first_git_import(args)?;
         }
     }
-    let workspace_lock = if matches!(&command, Commands::Workflow { .. })
+    let cancels = matches!(
+        &command,
+        Commands::Run {
+            command: RunCommand::Cancel { .. }
+        }
+    );
+    let workspace_lock = if cancels
+        || matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
@@ -949,6 +983,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             LaneCommand::Switch(args) => lane_switch_output(args),
             LaneCommand::Submit(args) => lane_submit_output(args),
         },
+        Commands::Proposal { command } => sorrel_cli::proposal::execute(command),
         Commands::Stack { command } => match command {
             StackCommand::Create(args) => stack_create_output(args),
             StackCommand::List => stack_list_output(),

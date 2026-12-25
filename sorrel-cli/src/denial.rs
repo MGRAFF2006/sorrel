@@ -52,7 +52,7 @@ pub fn explain(request: &Request) -> Explanation {
     arguments.extend(request.workflow.map(|workflow| ("workflow", workflow)));
     let mut request_command = "sorrel grant create --request-only --json".to_owned();
     for (name, value) in arguments {
-        request_command.push_str(&format!(" --{name} {}", quoted(value)));
+        request_command.push_str(&format!(" --{name}={}", quoted(value)));
     }
     // An unreadable registry was reported when it mattered.
     let stored = repo::list_registry_entries(repo::GRANTS_DIR).unwrap_or_default();
