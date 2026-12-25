@@ -2,17 +2,20 @@
 
 ## [Unreleased]
 
+No changes yet.
+
+## [0.1.0-alpha.3] - 2026-12-25
+
+### Changed
+
+- Fail redaction when protected secrets cannot be resolved ([#95](https://github.com/MGRAFF2006/sorrel/pull/95)).
+- Mask short resolved secrets without exposing full values ([#96](https://github.com/MGRAFF2006/sorrel/pull/96)).
+- Clarify the Vault development policy authorization boundary ([#142](https://github.com/MGRAFF2006/sorrel/pull/142)).
+
 ### Fixed
 
-- Keep secret/environment binding keys distinct when identifiers contain colons.
-- Treat dollar-sign replacement syntax in redaction masks literally, preventing
-  masks such as `$&` from reinserting the secret.
-- Parse quoted dotenv values with trailing comments correctly and reject
-  malformed quotes without printing their values.
-- Keep file-imported values when process-environment fallback is enabled, and
-  retain environment keys named `__proto__` during materialization.
-- Ship the YAML parser as a runtime dependency so production-only installs can
-  start the CLI. Refresh vulnerable YAML/URI parser lockfile entries.
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
+- Reject expired and invalid Vault grants ([#94](https://github.com/MGRAFF2006/sorrel/pull/94)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -41,5 +44,7 @@
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3

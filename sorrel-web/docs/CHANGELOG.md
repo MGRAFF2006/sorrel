@@ -11,63 +11,144 @@ and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed
+No changes yet.
 
-- Keep slice generation inside the project root when following symlinks, and
-  accept valid project paths whose names begin with `..`.
+## [0.1.0-alpha.3] - 2026-12-25
 
 ### Added
 
-- Add explicit Hub repository linking and bounded comparison of recorded review
-  snapshots, including target history uploaded by CLI lane submission.
-- Add read-only Hub APIs for browsing synchronized repository trees and UTF-8
-  files from named refs.
+- Ship desktop apps and Windows ARM64 releases ([#76](https://github.com/MGRAFF2006/sorrel/pull/76)).
+- Ship native iOS and Android Hub companion ([#80](https://github.com/MGRAFF2006/sorrel/pull/80)).
+- Enable verified HTTPS connections in the CLI ([#101](https://github.com/MGRAFF2006/sorrel/pull/101)).
+- Add managed WorkOS browser sign-in for invite-only Hub access ([#163](https://github.com/MGRAFF2006/sorrel/pull/163)).
+- Add durable local operation history, checkpoints, and guarded undo ([#166](https://github.com/MGRAFF2006/sorrel/pull/166)).
+- Release, renew, and expire advisory path claims ([#167](https://github.com/MGRAFF2006/sorrel/pull/167)).
+- Add opt-in fixed-lane isolated working directories with backed-up format enablement ([#170](https://github.com/MGRAFF2006/sorrel/pull/170)).
 
 ### Changed
 
-- Share workflow parsing/execution between CLI and runners; honor dependencies and environment values, evaluate workflow policy in Core, and return nonzero status with visible execution/log failures.
-
-- Guide Hub workspace connection and snapshot selection, show file contents and
-  recorded before/after review previews, distinguish closed reviews from merged
-  metadata, and make dialogs and mutations keyboard-safe and retryable.
-- Require verified sessions for non-development Hub mutations and bind review
-  attribution to the session principal.
-- Rebuild Sorrel Hub around repository-shaped project pages, a global Inbox,
-  proposal-backed Work board, review workbench, and README-style organization
-  and profile pages.
+- Rebuild Hub around repository-first collaboration ([#82](https://github.com/MGRAFF2006/sorrel/pull/82)).
+- Improve workspace onboarding, review inspection, and shared execution safety ([#85](https://github.com/MGRAFF2006/sorrel/pull/85)).
+- Bind local preview services to loopback ([#87](https://github.com/MGRAFF2006/sorrel/pull/87)).
+- Validate inherited Rust package release versions ([#88](https://github.com/MGRAFF2006/sorrel/pull/88)).
+- Authenticate all CLI Hub requests with Bearer tokens ([#89](https://github.com/MGRAFF2006/sorrel/pull/89)).
+- Validate Hub snapshot closure before publishing refs ([#90](https://github.com/MGRAFF2006/sorrel/pull/90)).
+- Stop container workflows after a failed step ([#92](https://github.com/MGRAFF2006/sorrel/pull/92)).
+- Fail redaction when protected secrets cannot be resolved ([#95](https://github.com/MGRAFF2006/sorrel/pull/95)).
+- Mask short resolved secrets without exposing full values ([#96](https://github.com/MGRAFF2006/sorrel/pull/96)).
+- Enforce component boundaries in CLI authority scopes ([#97](https://github.com/MGRAFF2006/sorrel/pull/97)).
+- Validate Hub collaboration parent relationships ([#99](https://github.com/MGRAFF2006/sorrel/pull/99)).
+- Refresh cached OIDC keys when signing keys rotate ([#100](https://github.com/MGRAFF2006/sorrel/pull/100)).
+- Respect declared providers in secret run ([#103](https://github.com/MGRAFF2006/sorrel/pull/103)).
+- Protect Git export branches from unintended overwrites ([#104](https://github.com/MGRAFF2006/sorrel/pull/104)).
+- Keep Git export mappings flat across repeated exports ([#105](https://github.com/MGRAFF2006/sorrel/pull/105)).
+- Serve Hub project and organization routes with dotted IDs ([#106](https://github.com/MGRAFF2006/sorrel/pull/106)).
+- Resolve selected secrets with their declared providers and profiles ([#107](https://github.com/MGRAFF2006/sorrel/pull/107)).
+- Enforce path restrictions in Core authorization and delegation ([#108](https://github.com/MGRAFF2006/sorrel/pull/108)).
+- Require previous authority for empty policy changes ([#109](https://github.com/MGRAFF2006/sorrel/pull/109)).
+- Align mobile dependencies with Expo SDK 57 patch requirements ([#110](https://github.com/MGRAFF2006/sorrel/pull/110)).
+- Evaluate Hub permissions through the packaged Rust Core adapter ([#111](https://github.com/MGRAFF2006/sorrel/pull/111)).
+- Resolve patched seroval in all Hub UI hosts ([#114](https://github.com/MGRAFF2006/sorrel/pull/114)).
+- Require expiry and Hub audience for authentication tokens ([#116](https://github.com/MGRAFF2006/sorrel/pull/116)).
+- Require signed Core approval before issuing secret grants ([#117](https://github.com/MGRAFF2006/sorrel/pull/117)).
+- Use patched source-map parser in Hub build tooling ([#118](https://github.com/MGRAFF2006/sorrel/pull/118)).
+- Require Core authorization for private Hub collaboration ([#119](https://github.com/MGRAFF2006/sorrel/pull/119)).
+- Show final-newline and CRLF changes in text diffs ([#120](https://github.com/MGRAFF2006/sorrel/pull/120)).
+- Use patched undici in the Hub UI test toolchain ([#122](https://github.com/MGRAFF2006/sorrel/pull/122)).
+- Keep Convex proposal metadata behind privileged server functions ([#123](https://github.com/MGRAFF2006/sorrel/pull/123)).
+- Keep read-only Hub requests from creating phantom repositories ([#124](https://github.com/MGRAFF2006/sorrel/pull/124)).
+- Validate typed Hub metadata before persisting it ([#125](https://github.com/MGRAFF2006/sorrel/pull/125)).
+- Avoid repeated object traversal in Hub sync negotiation ([#126](https://github.com/MGRAFF2006/sorrel/pull/126)).
+- Detect changed files before reusing stat-cache blobs ([#127](https://github.com/MGRAFF2006/sorrel/pull/127)).
+- Preserve workflow run lifecycle and completion times ([#128](https://github.com/MGRAFF2006/sorrel/pull/128)).
+- Recover Hub polling after temporary outages ([#129](https://github.com/MGRAFF2006/sorrel/pull/129)).
+- Report pending merge conflicts in repository status ([#130](https://github.com/MGRAFF2006/sorrel/pull/130)).
+- Cancel abandoned browser requests through the Hub proxy ([#131](https://github.com/MGRAFF2006/sorrel/pull/131)).
+- Report the actual Hub storage and mirror capabilities ([#134](https://github.com/MGRAFF2006/sorrel/pull/134)).
+- Use patched shell-quote in the mobile toolchain ([#135](https://github.com/MGRAFF2006/sorrel/pull/135)).
+- Preserve proposal mirror order within each Hub instance ([#136](https://github.com/MGRAFF2006/sorrel/pull/136)).
+- Expose Hub filter names and selection to assistive technology ([#137](https://github.com/MGRAFF2006/sorrel/pull/137)).
+- Improve contrast for Hub metadata and status text ([#139](https://github.com/MGRAFF2006/sorrel/pull/139)).
+- Bound line-diff memory while preserving edit ordering ([#140](https://github.com/MGRAFF2006/sorrel/pull/140)).
+- Restrict browser development hosts by default ([#141](https://github.com/MGRAFF2006/sorrel/pull/141)).
+- Clarify the Vault development policy authorization boundary ([#142](https://github.com/MGRAFF2006/sorrel/pull/142)).
+- Preserve the repository template in automated changelog PRs ([#143](https://github.com/MGRAFF2006/sorrel/pull/143)).
+- Publish engine API docs from the Cargo workspace target ([#144](https://github.com/MGRAFF2006/sorrel/pull/144)).
+- Make copied documentation commands omit shell prompts ([#145](https://github.com/MGRAFF2006/sorrel/pull/145)).
+- Ignore property and identifier lookalikes in slice imports ([#146](https://github.com/MGRAFF2006/sorrel/pull/146)).
+- Show explicitly linked repositories in the mobile Hub ([#147](https://github.com/MGRAFF2006/sorrel/pull/147)).
+- Decode escaped module paths when generating slices ([#148](https://github.com/MGRAFF2006/sorrel/pull/148)).
+- Keep status previews out of the permanent object store ([#149](https://github.com/MGRAFF2006/sorrel/pull/149)).
+- Show file and directory mode transitions in CLI diffs ([#150](https://github.com/MGRAFF2006/sorrel/pull/150)).
+- Log sanitized diagnostics for unexpected Hub failures ([#151](https://github.com/MGRAFF2006/sorrel/pull/151)).
+- Switch Hub projects with a searchable keyboard picker ([#152](https://github.com/MGRAFF2006/sorrel/pull/152)).
+- Verify WorkOS AuthKit client recipients and signing keys ([#153](https://github.com/MGRAFF2006/sorrel/pull/153)).
+- Declare and verify Rust 1.92 as the minimum toolchain ([#154](https://github.com/MGRAFF2006/sorrel/pull/154)).
+- Bound Hub request bodies and sync traversal with configurable limits ([#155](https://github.com/MGRAFF2006/sorrel/pull/155)).
+- Require explicit resolution of non-text merge conflicts ([#156](https://github.com/MGRAFF2006/sorrel/pull/156)).
+- Redact inherited secret-like environment values from workflow logs ([#157](https://github.com/MGRAFF2006/sorrel/pull/157)).
+- Keep Rust workspace checks compatible with stable Clippy ([#158](https://github.com/MGRAFF2006/sorrel/pull/158)).
+- Explain workspace path selection without writing repository state ([#159](https://github.com/MGRAFF2006/sorrel/pull/159)).
+- Flush Hub storage before acknowledging persistent writes ([#160](https://github.com/MGRAFF2006/sorrel/pull/160)).
+- Persist Unix object and metadata directories before publishing references ([#161](https://github.com/MGRAFF2006/sorrel/pull/161)).
+- Protect worktrees before restore, Git import, and Hub pull ([#162](https://github.com/MGRAFF2006/sorrel/pull/162)).
+- Align Expo SDK patches so mobile validation passes ([#164](https://github.com/MGRAFF2006/sorrel/pull/164)).
+- Make the hosted pilot recoverable and document its launch limits ([#165](https://github.com/MGRAFF2006/sorrel/pull/165)).
+- Explain source-only daily-work tools and remaining launch gates ([#168](https://github.com/MGRAFF2006/sorrel/pull/168)).
+- Record selected files and directories without committing unrelated edits ([#169](https://github.com/MGRAFF2006/sorrel/pull/169)).
+- Publish proposal candidates only after independent approval and trusted tests ([#172](https://github.com/MGRAFF2006/sorrel/pull/172)).
+- Preserve authoritative Hub data in pilot backups ([#173](https://github.com/MGRAFF2006/sorrel/pull/173)).
+- Keep hosted Hub API and web ports on loopback ([#174](https://github.com/MGRAFF2006/sorrel/pull/174)).
+- Verify the pilot workflow across real CLI and Hub processes ([#175](https://github.com/MGRAFF2006/sorrel/pull/175)).
+- Pass required trusted-check configuration into hosted Hub containers ([#176](https://github.com/MGRAFF2006/sorrel/pull/176)).
+- Run Rust compatibility and end-to-end checks on Boat ([#177](https://github.com/MGRAFF2006/sorrel/pull/177)).
+- Run minimum Rust and full repository checks on one Boat job ([#179](https://github.com/MGRAFF2006/sorrel/pull/179)).
+- Restore green CI: Rust 1.100 clippy lint and Expo SDK 57 patch drift ([#180](https://github.com/MGRAFF2006/sorrel/pull/180)).
+- Preserve private file permissions when restoring snapshots ([#181](https://github.com/MGRAFF2006/sorrel/pull/181)).
+- Merge --abort no longer deletes files created during conflict resolution ([#182](https://github.com/MGRAFF2006/sorrel/pull/182)).
+- Git export and first git sync no longer overwrite existing working-tree files ([#183](https://github.com/MGRAFF2006/sorrel/pull/183)).
+- Report Expo SDK patch drift weekly instead of failing the required gate ([#184](https://github.com/MGRAFF2006/sorrel/pull/184)).
+- Commands that move HEAD refuse while a merge is pending ([#185](https://github.com/MGRAFF2006/sorrel/pull/185)).
+- Revocable CLI tokens with owner list/revoke (managed CLI login 1/3) ([#187](https://github.com/MGRAFF2006/sorrel/pull/187)).
+- Device login flow and /cli/activate approval page (managed CLI login 2/3) ([#188](https://github.com/MGRAFF2006/sorrel/pull/188)).
+- Sorrel login/logout/auth status with stored Hub tokens (managed CLI login 3/3) ([#189](https://github.com/MGRAFF2006/sorrel/pull/189)).
+- Explain Sorrel's agent review loop in the README and refresh status docs ([#190](https://github.com/MGRAFF2006/sorrel/pull/190)).
+- Reposition the landing page around the agent work loop and correct stale status claims ([#191](https://github.com/MGRAFF2006/sorrel/pull/191)).
+- `sorrel status` lists which files changed ([#192](https://github.com/MGRAFF2006/sorrel/pull/192)).
+- Hub web static server listens on loopback by default ([#193](https://github.com/MGRAFF2006/sorrel/pull/193)).
+- Hub explains how to build a missing Core binary instead of crashing with a stack trace ([#194](https://github.com/MGRAFF2006/sorrel/pull/194)).
+- A failed first `sorrel git import` no longer leaves a half-created workspace ([#195](https://github.com/MGRAFF2006/sorrel/pull/195)).
+- `sorrel lane switch` and `merge` accept lane names; `lane create` requires a name ([#197](https://github.com/MGRAFF2006/sorrel/pull/197)).
+- Push and pull errors show why the Hub refused the request ([#198](https://github.com/MGRAFF2006/sorrel/pull/198)).
+- Tolerate apt source Label changes on the Boat runner ([#204](https://github.com/MGRAFF2006/sorrel/pull/204)).
+- Commands in a workspace subdirectory point to the workspace root instead of suggesting a nested `sorrel init` ([#205](https://github.com/MGRAFF2006/sorrel/pull/205)).
+- Note that source builds select lanes by name ([#215](https://github.com/MGRAFF2006/sorrel/pull/215)).
+- Keep submitted lane proposals out of default pulls ([#219](https://github.com/MGRAFF2006/sorrel/pull/219)).
+- Make Git export, sync and merge recovery keep work and state consistent ([#220](https://github.com/MGRAFF2006/sorrel/pull/220)).
+- Report why Hub's Core bridge failed instead of a lease conflict ([#221](https://github.com/MGRAFF2006/sorrel/pull/221)).
+- Keep required CI independent of live services and test order ([#222](https://github.com/MGRAFF2006/sorrel/pull/222)).
+- Undo interrupted commands, remove and move linked workspaces, and record single hunks ([#223](https://github.com/MGRAFF2006/sorrel/pull/223)).
+- Offer Sorrel to agents over MCP, with previews, integrity checks, tested snapshots and handoffs ([#224](https://github.com/MGRAFF2006/sorrel/pull/224)).
+- Follow and cancel runs, and see proposals and their checks from the terminal ([#225](https://github.com/MGRAFF2006/sorrel/pull/225)).
+- Stack lanes for review, and hand out and take back parts of a project as slices ([#227](https://github.com/MGRAFF2006/sorrel/pull/227)).
 
 ### Fixed
 
-- Keep local dotenv secrets and ignored untracked files out of workspace snapshots, with shared CLI/Rust SDK selection and protection before stat-cache reuse.
-
-- Preserve agent registrations and claims across concurrent writers, publish
-  Hub metadata only after successful persistence, and protect CLI workspace
-  mutations with recoverable head/index commits and unique object-store writes.
-
-- Preserve clean incoming changes during conflicted merges, executable modes
-  during content merges, adjacent line edits, and distinct identical Git
-  subtrees; refuse file/directory collisions instead of dropping files.
-- Isolate concurrent object writes, reject malformed object IDs without panics,
-  and initialize Rust SDK storage in the shared workspace layout.
-- Carry workflow secret declarations into validated job bundles and preserve
-  redacted log line endings.
-- Correct Hub sync closure validation, deep-history traversal, missing-object
-  negotiation, JSON-shaped file blobs, corrupt-object repair, and immutable
-  object reads.
-- Scope lane-submission reuse correctly, protect metadata from duplicate IDs
-  and failed writes, and reject malformed HTTP/JWT inputs deliberately.
-- Correct authenticated UI identity, rejected mutations, stale review/doc
-  selection, mobile credential reuse and partial storage writes, static-file
-  traversal, malformed-URL crashes, proxy credential disclosure, and the missing
-  desktop brand asset.
-- Correct Vault dotenv parsing, fallback precedence, redaction masks, special
-  environment keys, binding-key collisions, and production CLI dependencies;
-  preserve agent claims and state when writes fail.
-- Ignore false slice dependencies inside strings and regex literals; reject
-  invalid release dates and avoid partially rewriting changelogs after
-  validation failures.
-- Repair documentation table separators and align mobile Expo patches; refresh
-  vulnerable YAML/URI parser and brace-expansion lockfile entries.
+- Keep slice generation inside its project root ([#83](https://github.com/MGRAFF2006/sorrel/pull/83)).
+- Fix data loss, crashes, credential leaks, and incorrect results across Sorrel ([#84](https://github.com/MGRAFF2006/sorrel/pull/84)).
+- Reject snapshot writes into version-control metadata ([#86](https://github.com/MGRAFF2006/sorrel/pull/86)).
+- Prevent approved proposal inputs from changing ([#91](https://github.com/MGRAFF2006/sorrel/pull/91)).
+- Reject corrupt objects during deduplicated writes ([#93](https://github.com/MGRAFF2006/sorrel/pull/93)).
+- Reject expired and invalid Vault grants ([#94](https://github.com/MGRAFF2006/sorrel/pull/94)).
+- Reject invalid organization and project slug types ([#102](https://github.com/MGRAFF2006/sorrel/pull/102)).
+- Prevent delegation from bypassing effective Core restrictions ([#112](https://github.com/MGRAFF2006/sorrel/pull/112)).
+- Reject corrupt persisted Hub refs before reading or advancing ([#121](https://github.com/MGRAFF2006/sorrel/pull/121)).
+- Reject unsupported workspace formats before commands and recovery ([#132](https://github.com/MGRAFF2006/sorrel/pull/132)).
+- Reject persisted Hub metadata with mismatched record identity ([#133](https://github.com/MGRAFF2006/sorrel/pull/133)).
+- Reject oversized Hub filesystem names with clear client errors ([#138](https://github.com/MGRAFF2006/sorrel/pull/138)).
+- Align Expo SDK 57 patch dependencies ([#178](https://github.com/MGRAFF2006/sorrel/pull/178)).
+- Fix docs for CLI login, starting the Hub without Docker, and lane review ([#209](https://github.com/MGRAFF2006/sorrel/pull/209)).
+- Fix Hub integration of default submissions and keep executable modes on Windows ([#230](https://github.com/MGRAFF2006/sorrel/pull/230)).
 
 ## [0.1.0-alpha.2] - 2026-09-01
 
@@ -201,5 +282,7 @@ First coordinated, local-first developer preview of the Sorrel monorepo.
 
 [0.1.0-alpha.1]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.1
 
-[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.2...HEAD
 [0.1.0-alpha.2]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.2
+
+[Unreleased]: https://github.com/MGRAFF2006/sorrel/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/MGRAFF2006/sorrel/releases/tag/v0.1.0-alpha.3
