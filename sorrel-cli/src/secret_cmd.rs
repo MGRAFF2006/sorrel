@@ -126,20 +126,12 @@ pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResul
             Some("runner_local_process"),
         )
         .map_err(bridge_io)?;
-        authorize_secret(
-            &context,
-            "secret.read",
-            &handle.id,
-            Some(&handle.environment),
-        )
-        .map_err(bridge_io)?;
-        authorize_secret(
-            &context,
-            "secret.inject",
-            &handle.id,
-            Some(&handle.environment),
-        )
-        .map_err(bridge_io)?;
+        // A denial suggests a request for what was denied. One for injecting
+        // includes reading, so that comes first.
+        for action in ["secret.inject", "secret.read"] {
+            authorize_secret(&context, action, &handle.id, Some(&handle.environment))
+                .map_err(bridge_io)?;
+        }
     }
 
     let provider = args.provider.as_deref();

@@ -50,7 +50,7 @@ pub fn explain(request: &Request) -> Explanation {
         ("runner", request.runner),
     ];
     arguments.extend(request.workflow.map(|workflow| ("workflow", workflow)));
-    let mut request_command = "sorrel grant create --request-only".to_owned();
+    let mut request_command = "sorrel grant create --request-only --json".to_owned();
     for (name, value) in arguments {
         request_command.push_str(&format!(" --{name} {}", quoted(value)));
     }
