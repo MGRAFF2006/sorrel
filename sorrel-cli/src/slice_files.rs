@@ -147,7 +147,8 @@ pub fn materialize(args: &SliceMaterializeArgs) -> io::Result<CommandOutput> {
         "unresolvedImports": manifest.unresolved_imports,
     });
     fs::create_dir_all(repo::registry_dir(REPORTS_DIR))?;
-    repo::write_registry_entry(REPORTS_DIR, &report_digest(&report)?, &report)?;
+    let given_out = given_out(&report, &destination);
+    repo::write_registry_entry(REPORTS_DIR, &digest(&given_out)?, &given_out)?;
     // Nobody else writes to a directory with this name, so that all of it can be
     // removed again. The destination appears when it is complete.
     let mut name = std::ffi::OsString::from(".");
@@ -249,7 +250,17 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     };
     let directory = fs::canonicalize(&args.directory)?;
     let shown = repo::display_path(&args.directory);
-    let (found, report): (Value, Report) = fs::read(directory.join(REPORT_FILE))
+    let path = directory.join(REPORT_FILE);
+    // Opening a FIFO would wait for a writer.
+    let regular = fs::symlink_metadata(&path).and_then(|metadata| {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(invalid("not a regular file".to_owned()))
+        }
+    });
+    let (found, report): (Value, Report) = regular
+        .and_then(|()| fs::read(&path))
         .and_then(|bytes| {
             let found: Value = serde_json::from_slice(&bytes)?;
             Ok((found.clone(), serde_json::from_value(found)?))
@@ -266,11 +277,11 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
         )));
     }
     // With another list of files, what the slice never had would count as removed.
-    let given_out =
-        repo::registry_dir(REPORTS_DIR).join(format!("{}.json", report_digest(&found)?));
-    if !given_out.is_file() {
+    let entry = repo::registry_dir(REPORTS_DIR)
+        .join(format!("{}.json", digest(&given_out(&found, &directory))?));
+    if !entry.is_file() {
         return Err(invalid(format!(
-            "{REPORT_FILE} in {shown} was changed, or another repository made the directory; put back the original file"
+            "{REPORT_FILE} was changed, or {shown} is not where this repository made it; put both back as they were"
         )));
     }
     let name = match &args.name {
@@ -282,8 +293,7 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     };
     for lane in repo::list_registry_entries(repo::LANES_DIR)? {
         let id = lane["id"].as_str().unwrap_or_default();
-        // An interrupted command can leave a lane without a head.
-        if (lane["name"] != name.as_str() && id != name) || repo::load_lane_head(id)?.is_none() {
+        if lane["name"] != name.as_str() && id != name {
             continue;
         }
         return Err(io::Error::new(
@@ -359,9 +369,15 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     })
 }
 
+/// What is kept about a slice. Another slice of this repository has other files,
+/// so its report does not fit here.
+fn given_out(report: &Value, directory: &Path) -> Value {
+    json!({ "directory": directory, "report": report })
+}
+
 /// The same for any layout of the JSON.
-fn report_digest(report: &Value) -> io::Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(report)?)))
+fn digest(value: &Value) -> io::Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 /// The files in a directory, relative to it.

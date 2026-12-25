@@ -4,7 +4,9 @@
 
 use crate::{hub, repo, CommandOutput};
 use serde_json::{json, Value};
-use sorrel_core::{merge_base, FileObjectStore, LaneOptions, ObjectId, Principal, Visibility};
+use sorrel_core::{
+    merge_base, parse_object_id_hex, FileObjectStore, LaneOptions, ObjectId, Principal, Visibility,
+};
 use std::{collections::BTreeMap, io};
 
 pub struct Lanes {
@@ -31,6 +33,9 @@ pub fn create_lane(
 ) -> io::Result<Value> {
     let mut options = LaneOptions::new(name, base, head, Principal::system(), Visibility::Private);
     options.created_at = repo::now_rfc3339();
+    if let Some(change) = change {
+        options.changes = vec![parse_object_id_hex(&change.change).map_err(io::Error::other)?];
+    }
     let lane = sorrel_core::create_lane(store, options).map_err(io::Error::other)?;
     let id = lane.id.to_hex();
     // The id is made of name, contents and time in seconds.
@@ -51,9 +56,10 @@ pub fn create_lane(
     if let Some(parent) = parent {
         entry["parent"] = json!(parent);
     }
-    repo::write_registry_entry(repo::LANES_DIR, &id, &entry)?;
+    // Without its record, the head of an interrupted command is in nobody's way.
     repo::ensure_heads_migrated()?;
     repo::write_lane_head_and_change_action(&id, &head.to_hex(), change, "lane create")?;
+    repo::write_registry_entry(repo::LANES_DIR, &id, &entry)?;
     Ok(entry)
 }
 

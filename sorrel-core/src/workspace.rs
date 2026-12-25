@@ -398,15 +398,21 @@ pub fn record_copied_files(
     if let Some(path) = files.difference(&recorded).next() {
         return Err(SnapshotError::InvalidPath { path: path.clone() });
     }
-    let mut selection = copied_paths_selection(store, root, base, files, secret_registry)?;
-    // The copy may name secrets of its own, relative to itself or by their full
-    // path.
+    let mut selection = copied_paths_selection(store, &root, base, files, secret_registry)?;
+    // Both the workspace and the copy may name secrets that are in the copy.
     let canonical = fs::canonicalize(directory).map_err(|error| config_io(directory, error))?;
-    selection.protected.extend(secret_provider_paths(
+    let lowercase = PathBuf::from(canonical.to_string_lossy().to_ascii_lowercase());
+    let from_workspace = selection
+        .protected_elsewhere
+        .iter()
+        .filter_map(|path| path.strip_prefix(&lowercase).ok().map(Path::to_owned));
+    let mut in_copy: BTreeSet<_> = from_workspace.collect();
+    in_copy.extend(secret_provider_paths(
         directory,
         &canonical,
         secret_registry,
     )?);
+    selection.protected.extend(in_copy);
     selection.validate_tracked_paths()?;
     let excluded = [".sorrel", ".git"]
         .iter()
@@ -440,7 +446,11 @@ pub fn record_copied_files(
     }
     let current = write_snapshot(store, tree.id, options.clone())?.id;
     let selectors = files.union(&found).cloned().collect();
-    record_selected_paths(store, store, base, &current, &selectors, options)
+    let result = record_selected_paths(store, store, base, &current, &selectors, options)?;
+    // Configuration from the copy can name files that the copy does not have.
+    let root = fs::canonicalize(root).map_err(|error| config_io(directory, error))?;
+    validate_workspace_snapshot_secrets_at(store, &root, &result.id, secret_registry)?;
+    Ok(result)
 }
 
 fn select_entries(
@@ -678,6 +688,8 @@ pub(crate) struct WorkspaceSelection {
     tracked: BTreeSet<PathBuf>,
     tracked_directories: BTreeSet<PathBuf>,
     protected: BTreeSet<PathBuf>,
+    /// Absolute paths of secrets outside of `root`, in lower case.
+    protected_elsewhere: BTreeSet<PathBuf>,
     rules: BTreeMap<PathBuf, Gitignore>,
     ignored_directories: BTreeSet<PathBuf>,
     /// Visible paths the walk skipped because a snapshot cannot hold them.
@@ -707,6 +719,7 @@ impl WorkspaceSelection {
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
             protected: BTreeSet::new(),
+            protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
             unrecordable: Vec::new(),
@@ -850,6 +863,7 @@ impl WorkspaceSelection {
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
             protected: BTreeSet::new(),
+            protected_elsewhere: BTreeSet::new(),
             rules: BTreeMap::new(),
             ignored_directories: BTreeSet::new(),
             unrecordable: Vec::new(),
@@ -1008,6 +1022,8 @@ impl WorkspaceSelection {
                     return Err(config_error(&path, "secret provider must name a file"));
                 }
                 self.protected.insert(relative.to_owned());
+            } else {
+                self.protected_elsewhere.insert(lowercase_path);
             }
         }
         Ok(())

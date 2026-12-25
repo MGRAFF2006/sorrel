@@ -297,3 +297,62 @@ fn a_file_of_a_slice_can_become_a_directory() {
     ok(root, &["merge", "context"]);
     assert!(root.join("app/src/dep.ts/index.ts").is_file());
 }
+
+#[test]
+fn the_report_of_another_slice_does_not_count() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::write(
+        dir.path().join("slice.json"),
+        manifest(&[INDEX, DEP, ("src/other.ts", "secret plans\n")]).to_string(),
+    )
+    .unwrap();
+    let mut args = vec!["slice", "materialize", "../slice.json", "../larger"];
+    args.extend(["--project-root", "app"]);
+    ok(root, &args);
+    fs::copy(
+        dir.path().join("larger/sorrel-slice.json"),
+        context.join("sorrel-slice.json"),
+    )
+    .unwrap();
+    fail(root, &RECORD, "was changed");
+}
+
+#[test]
+fn secrets_that_the_workspace_keeps_in_a_slice_are_not_recorded() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::create_dir(context.join("private")).unwrap();
+    fs::write(context.join("private/one"), "ONE=1\n").unwrap();
+    fs::write(context.join("private/two"), "TWO=2\n").unwrap();
+    fs::write(context.join("new.txt"), "").unwrap();
+    let two = context.canonicalize().unwrap().join("private/two");
+    fs::write(
+        root.join("sorrel.secrets.yml"),
+        format!(
+            "localDev:\n  import:\n    envFiles:\n      - path: ../context/private/one\nsecretRefs:\n  - id: two\n    provider: dotenv:{}\n",
+            two.display()
+        ),
+    )
+    .unwrap();
+    let recorded = ok(root, &RECORD);
+    assert_eq!(recorded["change"]["diff"]["added"], json!(["new.txt"]));
+}
+
+/// The lane could not be used otherwise.
+#[test]
+fn a_slice_cannot_declare_a_recorded_file_secret() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::write(
+        context.join("sorrel.secrets.yml"),
+        "secretRefs:\n  - id: other\n    provider: dotenv:app/src/other.ts\n",
+    )
+    .unwrap();
+    fail(root, &RECORD, "app/src/other.ts");
+    let lanes = ok(root, &["lane", "list"]);
+    assert_eq!(lanes["objects"].as_array().unwrap().len(), 1);
+}

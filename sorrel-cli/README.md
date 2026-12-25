@@ -352,7 +352,7 @@ lowest first, and run `sorrel stack restack`. It merges the lane below, with the
 same `--dry-run`, conflicts, `--continue` and `undo` as `sorrel merge`; no recorded
 change is rewritten. Submitting a lane that lacks work from the lane below is
 refused, since its review would show that work as removed. `--target-lane`
-compares with any lane you name. For a lane with several open proposals, `status`
+compares with any lane, given by its id. For a lane with several open proposals, `status`
 shows the one that fits best; close the others on the Hub. The lowest lane is treated the same way with
 `lane_main`, if it was also created with `--stacked`.
 
@@ -393,7 +393,7 @@ any other, and the files of the workspace stay as they are until then. New files
 that the workspace ignores, and secrets that it or the directory protects, are left
 out; a file of the slice that has become a secret is refused. So is a new file if
 the snapshot has one with that name which the slice did not have, and a directory
-whose `sorrel-slice.json` was edited. Recording again needs another `--name` and
+that was moved or whose `sorrel-slice.json` was edited. Recording again needs another `--name` and
 makes a lane with all changes since the directory was made.
 
 ## Tools for agents (MCP)
