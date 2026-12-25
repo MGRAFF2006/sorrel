@@ -636,21 +636,22 @@ fn remove_recorded_files(
     let head = repo::load_lane_head(&target.binding.lane)?
         .ok_or_else(|| invalid("lane has no recorded head"))?;
     let head = sorrel_core::parse_object_id_hex(&head).map_err(io::Error::other)?;
-    let empty = sorrel_core::write_tree(store, Vec::new()).map_err(io::Error::other)?;
-    let empty = sorrel_core::write_snapshot(
-        store,
-        empty.id,
-        sorrel_core::SnapshotOptions::new(target.repo_id.clone()),
-    )
-    .map_err(io::Error::other)?;
-    // Going back from the recorded files to nothing keeps everything else.
+    // As if a restore of the recorded files were undone where nothing stood
+    // before. That keeps everything else.
+    let originals = sorrel_core::validate_snapshot_restore(store, &head)
+        .map_err(io::Error::other)?
+        .into_iter()
+        .map(|path| (path, sorrel_core::Original::Missing))
+        .collect();
+    let scratch = target.common.join("tmp");
     sorrel_core::undo_restore(
         store,
         root,
-        &empty.id,
+        &originals,
         &head,
         &BTreeMap::new(),
-        &target.common.join("tmp"),
+        &scratch,
+        &scratch,
     )
     .map_err(io::Error::other)?;
     fs::remove_dir_all(root.join(repo::SORREL_DIR))?;
