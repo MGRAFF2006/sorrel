@@ -304,6 +304,92 @@ pub fn validate_workspace_snapshot_secrets_at(
     selection.validate_tracked_paths()
 }
 
+/// Paths that secret providers name in a directory, relative to it and in lower
+/// case. The configuration is read from `files`, and paths are resolved as if
+/// that directory were at the canonical path `at`. Names that are protected
+/// everywhere, such as `.env`, are left out.
+pub fn secret_provider_paths(
+    files: &Path,
+    at: &Path,
+    secret_registry: &Path,
+) -> SnapshotResult<BTreeSet<PathBuf>> {
+    let mut selection = WorkspaceSelection::empty(at);
+    selection.files = Some(files.to_owned());
+    selection.load_provider_registry(secret_registry)?;
+    for name in PROVIDER_CONFIGS {
+        if let Some(bytes) = read_optional(&files.join(name))? {
+            selection.add_provider_config(Path::new(name), &bytes)?;
+        }
+    }
+    let mut paths = selection.protected;
+    paths.retain(|path| !is_protected_environment_path(path));
+    Ok(paths)
+}
+
+/// Records files or directories as `current` has them over `base`, and nothing
+/// else. `observed` holds `current` and is only read apart from trees, so it can
+/// be a preview; what the result needs is copied from there to `store`.
+pub fn record_selected_paths(
+    store: &impl ObjectStore,
+    observed: &impl ObjectStore,
+    base: &ObjectId,
+    current: &ObjectId,
+    selectors: &BTreeSet<PathBuf>,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    let entries = |snapshot| -> SnapshotResult<Vec<TreeEntry>> {
+        let root = read_snapshot(observed, snapshot)?.root_tree.id;
+        Ok(read_tree(observed, &root)?.entries)
+    };
+    let selected = select_entries(observed, entries(current)?, selectors)?;
+    let tree = overlay_selected_tree(observed, entries(base)?, selected, selectors)?;
+    copy_tree(observed, store, &tree.id)?;
+    write_snapshot(store, tree.id, options)
+}
+
+fn select_entries(
+    store: &impl ObjectStore,
+    entries: Vec<TreeEntry>,
+    selectors: &BTreeSet<PathBuf>,
+) -> SnapshotResult<Vec<TreeEntry>> {
+    let mut selected = Vec::new();
+    for mut entry in entries {
+        if selectors.iter().any(|path| entry.path.starts_with(path)) {
+            selected.push(entry);
+        } else if entry.entry_type == EntryType::Directory
+            && selectors.iter().any(|path| path.starts_with(&entry.path))
+        {
+            let children = read_tree(store, &entry.object.id)?.entries;
+            let children = select_entries(store, children, selectors)?;
+            if !children.is_empty() {
+                entry.object.id = write_tree(store, children)?.id;
+                selected.push(entry);
+            }
+        }
+    }
+    Ok(selected)
+}
+
+/// Copies a tree and what it holds, contents before what refers to them.
+fn copy_tree(
+    from: &impl ObjectStore,
+    to: &impl ObjectStore,
+    tree: &ObjectId,
+) -> SnapshotResult<()> {
+    if to.has(tree)? {
+        return Ok(());
+    }
+    for entry in read_tree(from, tree)?.entries {
+        if entry.entry_type == EntryType::Directory {
+            copy_tree(from, to, &entry.object.id)?;
+        } else if !to.has(&entry.object.id)? {
+            to.write(&from.read(&entry.object.id)?)?;
+        }
+    }
+    to.write(&from.read(tree)?)?;
+    Ok(())
+}
+
 fn overlay_selected_tree(
     store: &impl ObjectStore,
     base: Vec<TreeEntry>,
@@ -486,10 +572,12 @@ fn explain_path(
 }
 
 /// Files at the workspace root that name secret providers.
-const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
+pub const PROVIDER_CONFIGS: [&str; 2] = ["sorrel.secrets.yml", "secretspec.toml"];
 
 pub(crate) struct WorkspaceSelection {
     root: PathBuf,
+    /// Where the files of `root` are, if they were moved.
+    files: Option<PathBuf>,
     selectors: Option<BTreeSet<PathBuf>>,
     tracked: BTreeSet<PathBuf>,
     tracked_directories: BTreeSet<PathBuf>,
@@ -518,6 +606,7 @@ impl WorkspaceSelection {
         let root = fs::canonicalize(root).map_err(|error| config_io(root, error))?;
         let mut selection = Self {
             root,
+            files: None,
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
@@ -642,7 +731,9 @@ impl WorkspaceSelection {
                         .extension()
                         .is_some_and(|extension| extension == "json")
                     {
-                        let bytes = fs::read(&path).map_err(|error| config_io(&path, error))?;
+                        // A link that leads nowhere may have named a secret.
+                        let bytes = read_optional(&path)?
+                            .ok_or_else(|| config_io(&path, io::ErrorKind::NotFound.into()))?;
                         let config: Value = serde_json::from_slice(&bytes)
                             .map_err(|error| config_error(&path, error))?;
                         self.json_providers(&config)?;
@@ -658,6 +749,7 @@ impl WorkspaceSelection {
     pub(crate) fn empty(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
+            files: None,
             selectors: None,
             tracked: BTreeSet::new(),
             tracked_directories: BTreeSet::new(),
@@ -768,13 +860,48 @@ impl WorkspaceSelection {
         self.protect_path(path)
     }
 
+    /// Where `path` leads, whether or not anything is there.
+    fn follow_links(&self, path: &Path) -> PathBuf {
+        let parts = |path: &Path| -> Vec<PathBuf> {
+            let parts = path.components().rev();
+            parts.map(|part| PathBuf::from(part.as_os_str())).collect()
+        };
+        let mut pending = parts(path);
+        let mut result = PathBuf::new();
+        let mut links = 0;
+        while let Some(part) = pending.pop() {
+            if part == Path::new("..") {
+                result.pop();
+                continue;
+            }
+            // An absolute part replaces what is there.
+            result.push(part);
+            let actual = match (&self.files, result.strip_prefix(&self.root)) {
+                (Some(files), Ok(relative)) => files.join(relative),
+                _ => result.clone(),
+            };
+            if let Ok(target) = fs::read_link(actual) {
+                links += 1;
+                if links > 40 {
+                    break;
+                }
+                result.pop();
+                pending.extend(parts(&target));
+            }
+        }
+        result
+    }
+
     fn protect_path(&mut self, path: PathBuf) -> SnapshotResult<()> {
         let mut paths = vec![normalize(&path)];
         // Providers follow symlinks. Protect both the configured spelling and
         // its actual file, including platform-normalized absolute prefixes.
         match fs::canonicalize(&path) {
             Ok(actual) => paths.push(actual),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // Links may lead to a place that is gone or not there yet.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                paths.push(self.follow_links(&path));
+            }
             Err(error) => return Err(config_io(&path, error)),
         }
         let lowercase_root = PathBuf::from(self.root.to_string_lossy().to_ascii_lowercase());

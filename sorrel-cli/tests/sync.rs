@@ -576,6 +576,56 @@ fn cli_pull_restore_io_failure_preserves_both_heads() {
     assert_eq!(std::fs::read(path).unwrap(), b"base\n");
 }
 
+/// Someone saves a file while the download is running.
+#[test]
+fn cli_pull_keeps_edits_made_during_the_download() {
+    use std::net::{TcpListener, TcpStream};
+
+    let hub = LiveHub::start();
+    let source = connected_workspace(&hub, "repo_slow_pull");
+    std::fs::write(source.path().join("tracked.txt"), b"base\n").unwrap();
+    cli_ok(source.path(), &["change", "create", "-m", "base"]);
+    cli_ok(source.path(), &["push"]);
+    let local = connected_workspace(&hub, "repo_slow_pull");
+    cli_ok(local.path(), &["pull"]);
+    std::fs::write(source.path().join("tracked.txt"), b"remote\n").unwrap();
+    cli_ok(source.path(), &["change", "create", "-m", "remote"]);
+    cli_ok(source.path(), &["push"]);
+
+    // Edits the file as soon as the pull connects, then passes everything on.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let between = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = hub.url().trim_start_matches("http://").to_owned();
+    let path = local.path().join("tracked.txt");
+    let edited = path.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            std::fs::write(&edited, b"just saved\n").unwrap();
+            let client = client.unwrap();
+            let server = TcpStream::connect(&upstream).unwrap();
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    let remote = ["--repo-id", "repo_slow_pull"];
+    let add = [&["remote", "add", "slow", &between][..], &remote].concat();
+    cli_ok(local.path(), &add);
+    let before = head_bytes(local.path());
+    let output = cli(local.path(), &["pull", "slow"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("files changed while pulling"), "{stderr}");
+    assert_eq!(std::fs::read(path).unwrap(), b"just saved\n");
+    assert_eq!(head_bytes(local.path()), before);
+}
+
 #[test]
 fn cli_pull_allows_clean_file_directory_transitions() {
     let hub = LiveHub::start();

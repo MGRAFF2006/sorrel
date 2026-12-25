@@ -107,9 +107,24 @@ sorrel change create -m "Record remaining work"
 Each selector names an exact file or a directory subtree at path-component
 boundaries (`src` does not select `src-old`). Paths are relative to the workspace
 root; `./` and trailing separators are normalized. Quote filenames containing
-shell metacharacters: selectors are literal, with no glob matching or hunk
-staging. `--path .` selects the visible workspace. Omitting `--path` retains
-full-workspace recording.
+shell metacharacters: selectors are literal, with no glob matching. `--path .` selects the visible workspace. Omitting both
+`--path` and `--hunk` records the full workspace.
+
+To record only some changes within a file, name them with repeatable `--hunk`
+selectors. `diff` shows the id of each hunk after its line numbers, and as `id`
+in JSON:
+
+```sh
+sorrel diff                 # @@ -18,7 +18,7 @@ 3f9a1c0b77de
+sorrel change create -m "Fix the parser" --hunk 3f9a1c0b77de --path tests/parser
+```
+
+An id names exactly that change at that place. If the file was edited since, or
+an earlier hunk was recorded, look at `diff` again; an id that is no longer in it
+stops the command and nothing is recorded. Selecting all hunks of a file is the
+same as selecting its path, except that this also works for a recorded file that a
+newer ignore rule matches. Selecting some leaves a mode change for later. Binary
+files have no hunks, so select their path.
 
 Selected additions, modifications, deletions, and executable-mode changes are
 overlaid on HEAD. Every unselected recorded entry is preserved; working files
@@ -589,15 +604,42 @@ explanation in every directory. Incoming merges, restores and ref publication al
 validate provider paths in the receiving directory before writing files or refs;
 no provider values or unrecorded files are copied.
 
+Remove or move a linked directory from another directory of the repository. Name
+it by id, lane or path:
+
+```sh
+sorrel workspace remove agent-b                    # frees the lane
+sorrel workspace move agent-b ../agent-b-review
+```
+
+`remove` refuses while the directory has unrecorded changes or an unfinished
+merge. It deletes the recorded files and lists what it left in place, such as
+ignored build output and local secrets; `--delete-ignored` deletes that as well,
+except files that appear or change while it runs. On Linux, nothing is removed
+while something is mounted in the directory. Elsewhere unmount it yourself first:
+`--delete-ignored` leaves other filesystems alone, but recorded files are deleted
+wherever they are. The lane is freed before the first file is deleted. If the
+command stops after that, delete the rest of the directory yourself; commands that
+name it or run in it say so. Recorded work stays on the lane, and the directory's operation log and
+checkpoints are kept under `.sorrel/workspace-backups/`. If the directory is
+already gone, `remove` only unregisters it. To hand a lane to a new directory,
+remove the old one and `workspace add` the lane again.
+
+`move` keeps unrecorded work. If you already moved the directory yourself, for
+example to another disk, the same command registers its new place. It refuses a
+place inside another Sorrel workspace, which would record the files as its own,
+and one where a secrets provider's absolute path would no longer protect the file
+it names. The default directory cannot be moved or removed.
+
 One common command lock serializes metadata operations. A typed common journal
 stages each file beside its destination and validates workspace registration,
 link identity, operation history, exact before/after refs and object closure
 before replay. Missing/moved roots, stale links or invalid refs fail closed; they
 are not recreated. Recovery completes before the next locked command publishes.
-It does not roll back interrupted working-file writes or make concurrent editing
-an atomic snapshot. Git import/export/sync remain available in the default
-directory; linked Git commands are refused before side effects. Directory moves,
-removal, ownership transfer, linked Git parity and SDK linkage are not supported.
+An interrupted change of working files is undone by the next command in the same
+directory. Concurrent editing is not an atomic snapshot. Git import/export/sync remain available in the default
+directory; linked Git commands are refused before side effects. Changing the lane
+of an existing directory, linked Git parity and SDK linkage are not supported.
 
 ## Local operations, checkpoints, and undo
 
@@ -641,8 +683,47 @@ the existing CLI contract: nonzero exit with a diagnostic on stderr.
 
 This is recovery of recorded local snapshot/ref transitions. It does not undo
 remote Hub/Git state, grants, external processes, or arbitrary filesystem actions,
-and does not back up secrets, ignored, or untracked files. A filesystem I/O error
-or process death during working-tree restore can leave a partial working tree;
-HEAD is published only after restore succeeds. The metadata journal recovers ref
-and operation publication together, not arbitrary working-tree I/O. There is no
+and does not back up secrets, ignored, or untracked files. There is no
 checkpoint overwrite, deletion, or automatic history pruning in this version.
+
+### If a command stops while it changes files
+
+Lane switch, pull, merge and its abort, Git import and sync, checkpoint restore
+and undo all change working files first and publish HEAD, or the start or end of a
+merge, last. If writing a file or publishing fails, the command puts back what
+was there before it reports the error. That includes unrecorded work which
+`--force` or an abort would have given up, and Unix file permissions.
+
+If the process is killed, the next command does this and says so on stderr.
+Commands that only show something, such as `status`, `diff` and `log`, then go
+on. All others stop there with an error and do nothing else, because they were
+given for other files. Look at `sorrel status` and run them again.
+
+Each file is replaced in one step, so it has either its old or its new content.
+There are two exceptions, which are written in place: files on another
+filesystem than `.sorrel`, and files with an owner, group, access list or other
+extended attributes that a replacement would lose. On macOS and Windows, all
+files are written in place. If the process is killed while it writes one of these,
+the file is incomplete and treated like one that someone changed.
+
+A file or directory that has to be created or written again comes back for its
+owner only if its group or access list would now be another, or if a directory
+above it lets in more people than before. The message names it. Access lists are
+only noticed on Linux: on macOS and Windows a deleted file comes back with the
+one a new file gets, as it does when you switch to another lane and back.
+
+A path with any other content was changed by someone else since: it is left alone
+and named in the message. If it had unrecorded contents before, these are copied
+to a new directory in `.sorrel/recovered/`, also named there; delete it when you
+no longer need it. `.sorrel/RESTORE_STATE` holds what is needed for this,
+with copies of unrecorded contents in the private `.sorrel/restore-saved/`; both
+are removed when the command is through. If undoing keeps failing, the message
+says what to fix; deleting `RESTORE_STATE` keeps the working files exactly as
+they are. Copy what you need from `restore-saved` first, because the next command
+removes it then.
+
+On a filesystem that ignores case, a snapshot with two paths that differ only in
+case is refused before anything changes.
+
+This covers failed writes and killed processes. After a power loss or a crash of
+the operating system, file contents that had not reached the disk can be missing.

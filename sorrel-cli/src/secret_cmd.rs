@@ -103,6 +103,7 @@ pub enum SecretRunResult {
 
 pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResult> {
     let cwd = env::current_dir()?;
+    let state = crate::repo::state_mark();
     let handles = load_secret_handles(&cwd).map_err(bridge_io)?;
 
     let selected: Vec<String> = if args.secrets.is_empty() {
@@ -142,6 +143,15 @@ pub fn execute_run(args: SecretRunArgs, json: bool) -> io::Result<SecretRunResul
 
     let provider = args.provider.as_deref();
     let resolved = resolve_handles(&cwd, &handles, &selected, provider).map_err(bridge_io)?;
+    // This runs without the workspace lock, so that a slow provider does not
+    // block other commands. If one of them exchanged the files meanwhile, the
+    // secrets were meant for a different program.
+    if crate::restore::is_pending() || crate::repo::state_mark() != state {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another command changed the workspace while the secrets were looked up; check `sorrel status` and run this again",
+        ));
+    }
 
     // Strip a leading `--` if clap left it in trailing args.
     let mut command = args.command;

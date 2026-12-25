@@ -24,7 +24,7 @@ build of `main`.
 | Secret references, local workflows, redacted run logs | ✓ | ✓ |
 | Hub server images and release Compose file | ✓ (first release with them) | ✓ |
 | Operation log, checkpoints, guarded undo | — | ✓ |
-| Selected-path recording (`change create --path`) | — | ✓ |
+| Recording selected paths and hunks (`change create --path`, `--hunk`) | — | ✓ |
 | Lane selection by unique name (`lane switch`, `merge`); `lane create` requires `--name` | — | ✓ |
 | Opt-in fixed-lane isolated working directories | — | ✓ |
 | Advisory agent path claims with leases | — | ✓ |
@@ -46,16 +46,17 @@ untracked files, or secrets. See
 [the CLI recovery guide](../sorrel-cli/README.md#local-operations-checkpoints-and-undo).
 
 **Selective recording.** Repeatable `change create --path` selectors record
-exact files and directory subtrees; unrelated edits stay dirty. Hunk staging is
-future work. See [selective recording](../sorrel-cli/README.md#workspace-file-selection).
+exact files and directory subtrees, and `--hunk` selectors single changes within
+a file; unrelated edits stay dirty. See [selective recording](../sorrel-cli/README.md#workspace-file-selection).
 
 **Isolated lane directories.** `workspace enable --apply` opts a repository in
 after a preflight and a durable metadata backup; `workspace add` then gives a
 fixed lane its own directory. Directories share objects, lane heads and policy
 and keep their own HEAD, merges, operations and checkpoints. Older CLIs refuse
-enabled repositories. Linked Git commands, directory moves/removal, ownership
-transfer and SDK linkage are unsupported. This separates files for cooperative
-clients; it is not a security sandbox. See
+enabled repositories. `workspace remove` frees a lane once its work is recorded
+and `workspace move` relocates a directory. Linked Git commands, changing the
+lane of an existing directory and SDK linkage are unsupported. This separates
+files for cooperative clients; it is not a security sandbox. See
 [the opt-in and backup guide](../sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
 **Agent claims.** The agent library adds owner-specific release, heartbeat and
@@ -108,8 +109,8 @@ off-host recovery of populated data.
 Important remaining product gaps:
 
 - Lanes keep independent heads and share one checkout unless a repository opts
-  into isolated lane directories. Hunk staging and authenticated remote agent
-  coordination remain future work. Local leases do not isolate execution or authorize writes.
+  into isolated lane directories. Authenticated remote agent coordination
+  remains future work. Local leases do not isolate execution or authorize writes.
 - Filesystem Hub integration prepares real Core candidates and conflicts,
   requires one authenticated non-author approval plus configured trusted test
   reporters bound to the exact candidate, and publishes with target CAS, a durable
@@ -127,9 +128,10 @@ Important remaining product gaps:
   local root E2E with a stubbed browser session; a real invited user's WorkOS
   sign-in and push/pull on the hosted pilot are not yet verified.
 - Restore preflight handles known invalid paths, missing blobs, inconsistent
-  trees, ignored collisions, symlinks and Unix hardlinks. It does not provide
-  full filesystem rollback on arbitrary I/O failure, process death, or concurrent
-  external file edits. Back up important work and use separate checkouts.
+  trees, ignored collisions, symlinks and Unix hardlinks. A command that fails or
+  is killed while it changes working files is undone, and files edited since are
+  kept. Power loss and concurrent external edits are not covered. Back up
+  important work and use separate checkouts.
 - Git import protects conventional provider paths and current provider
   configuration, not arbitrary leaked credentials or every historical provider
   configuration. Audit existing history and rotate any exposed credentials.
@@ -226,8 +228,7 @@ dependencies and workspace Cargo commands from the repo root.
 
 1. Validate real WorkOS identity and a credentialed hosted pilot, including
    managed CLI onboarding, two-team access boundaries and backup restoration.
-2. Extend recovery to interrupted working-tree writes, directory lifecycle,
-   hunk staging and authenticated remote agent coordination.
+2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
 4. Add a narrow MCP adapter, handoff bundles, useful stacks and materialized slices.

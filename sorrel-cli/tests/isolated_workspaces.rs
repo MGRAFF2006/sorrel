@@ -420,6 +420,10 @@ fn common_lock_replays_interrupted_cross_root_publication_before_another_workspa
     let expected = interrupted_record(&f);
     let main_before = head(&f.main);
     let journal = read(f.common().join("metadata-transaction.json"));
+    let elsewhere = f.other.with_file_name("elsewhere");
+    fs::rename(&f.other, &elsewhere).unwrap();
+    fail(&f.main, &["change", "create", "-m", "x"], "move it back");
+    fs::rename(&elsewhere, &f.other).unwrap();
     // First publication already renamed: replay must accept its exact digest/history and finish the rest.
     let entry = &journal["entries"][0];
     fs::rename(
@@ -637,6 +641,14 @@ fn linked_metadata_symlinks_hardlinks_and_unregistered_links_are_rejected_withou
                     .unwrap()
                     .retain(|id, _| id == "default");
                 write(path, &manifest);
+                // As after a removal that was killed.
+                fail(&f.other, &["status"], "delete it yourself");
+                let other = f.other.to_str().unwrap();
+                fail(
+                    &f.main,
+                    &["workspace", "remove", other],
+                    "delete it yourself",
+                );
             }
             _ => unreachable!(),
         }
@@ -1207,4 +1219,322 @@ fn shared_undo_and_checkpoint_restore_refuse_newly_protected_historical_paths() 
         assert!(!f.main.join("credentials.txt").exists());
         assert!(!f.common().join("metadata-transaction.json").exists());
     }
+}
+
+#[test]
+fn removing_a_directory_frees_its_lane_and_keeps_what_was_never_recorded() {
+    let f = Fixture::new();
+    let other = f.other.to_str().unwrap();
+    fs::create_dir(f.other.join("src")).unwrap();
+    fs::write(f.other.join("src/work.txt"), "recorded\n").unwrap();
+    fs::write(f.other.join(".sorrelignore"), "local/\n*.odd\n").unwrap();
+    ok(&f.other, &["change", "create", "-m", "work"]);
+    ok(&f.other, &["checkpoint", "create", "tip"]);
+    let tip = head(&f.other)["snapshot"].clone();
+
+    fail(
+        &f.other,
+        &["workspace", "remove", other],
+        "another directory",
+    );
+    fail(&f.main, &["workspace", "remove", "default"], "cannot be");
+    fail(&f.main, &["workspace", "remove", "../nobody"], "registered");
+    fs::write(f.other.join("src/work.txt"), "not yet recorded\n").unwrap();
+    fail(
+        &f.main,
+        &["workspace", "remove", other],
+        "unrecorded changes",
+    );
+    assert!(ok(&f.main, &["workspace", "list"])["workspaces"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|entry| entry["lane"] == f.lane.as_str() && entry["missing"] == false));
+    fs::write(f.other.join("src/work.txt"), "recorded\n").unwrap();
+
+    fs::create_dir(f.other.join("local")).unwrap();
+    fs::write(f.other.join("local/notes.txt"), "only here\n").unwrap();
+    // Not every name is UTF-8.
+    #[cfg(target_os = "linux")]
+    let odd = f
+        .other
+        .join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff.odd"));
+    #[cfg(not(target_os = "linux"))]
+    let odd = f.other.join("x.odd");
+    fs::write(&odd, "").unwrap();
+    let removed = ok(&f.main, &["workspace", "remove", other]);
+    assert_eq!(removed["leftInPlace"][0], "local");
+    assert_eq!(removed["leftInPlace"].as_array().unwrap().len(), 2);
+    fs::remove_file(odd).unwrap();
+    assert_eq!(
+        fs::read(f.other.join("local/notes.txt")).unwrap(),
+        b"only here\n"
+    );
+    assert_eq!(fs::read_dir(&f.other).unwrap().count(), 1);
+    let archive = Path::new(removed["metadataArchive"].as_str().unwrap());
+    assert!(archive.join("metadata/checkpoints/tip.json").is_file());
+
+    // The lane kept its work and can move to a new directory.
+    let next = f.other.with_file_name("next");
+    ok(
+        &f.main,
+        &["workspace", "add", &f.lane, next.to_str().unwrap()],
+    );
+    assert_eq!(head(&next)["snapshot"], tip);
+    assert_eq!(fs::read(next.join("src/work.txt")).unwrap(), b"recorded\n");
+
+    // With consent, ignored files go too, but never a Git repository.
+    fs::create_dir(next.join("local")).unwrap();
+    fs::create_dir(next.join(".git")).unwrap();
+    let args = ["workspace", "remove", &f.lane, "--delete-ignored"];
+    fail(&f.main, &args, "Git repository");
+    fs::remove_dir(next.join(".git")).unwrap();
+    ok(&f.main, &args);
+    assert!(!next.exists());
+}
+
+#[test]
+fn a_directory_that_is_gone_can_be_unregistered() {
+    let f = Fixture::new();
+    record(&f.other, "recorded before\n");
+    fs::remove_dir_all(&f.other).unwrap();
+    let removed = ok(&f.main, &["workspace", "remove", &f.lane]);
+    assert_eq!(removed["wasMissing"], true);
+    ok(
+        &f.main,
+        &["workspace", "add", &f.lane, f.other.to_str().unwrap()],
+    );
+    assert_eq!(
+        fs::read(f.other.join("same.txt")).unwrap(),
+        b"recorded before\n"
+    );
+}
+
+#[test]
+fn a_directory_can_move_by_command_or_by_hand() {
+    let f = Fixture::new();
+    fs::write(f.other.join("same.txt"), "unfinished\n").unwrap();
+    let (second, third) = (
+        f.other.with_file_name("second"),
+        f.other.with_file_name("third"),
+    );
+    let inside = f.main.join("inside");
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, inside.to_str().unwrap()],
+        "overlaps",
+    );
+    ok(
+        &f.main,
+        &["workspace", "move", &f.lane, second.to_str().unwrap()],
+    );
+    assert!(!f.other.exists());
+    assert_eq!(ok(&second, &["status"])["status"], "dirty");
+
+    fs::rename(&second, &third).unwrap();
+    fail(&third, &["status"], "sorrel workspace move");
+    // Something else at the destination is not adopted.
+    let decoy = f.other.with_file_name("decoy");
+    fs::create_dir(&decoy).unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, decoy.to_str().unwrap()],
+        "not that workspace",
+    );
+    let moved = ok(
+        &f.main,
+        &["workspace", "move", &f.lane, third.to_str().unwrap()],
+    );
+    assert_eq!(moved["alreadyMoved"], true);
+    assert_eq!(fs::read(third.join("same.txt")).unwrap(), b"unfinished\n");
+    record(&third, "finished\n");
+}
+
+#[test]
+fn an_ambiguous_name_selects_no_directory() {
+    let f = Fixture::new();
+    let list = ok(&f.main, &["workspace", "list"]);
+    let id = list["workspaces"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, entry)| entry["lane"] == f.lane.as_str())
+        .unwrap()
+        .0
+        .clone();
+    // A lane named like the id of another directory.
+    let lane = ok(&f.main, &["lane", "create", "--name", &id])["object"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let third = f.other.with_file_name("third");
+    ok(
+        &f.main,
+        &["workspace", "add", &lane, third.to_str().unwrap()],
+    );
+    fail(&f.main, &["workspace", "remove", &id], "several");
+    assert!(f.other.exists() && third.exists());
+    // Two lanes of that name are no less ambiguous than one.
+    record(&f.main, "a different head gives it another id\n");
+    ok(&f.main, &["lane", "create", "--name", &id]);
+    fail(&f.main, &["workspace", "remove", &id], "ambiguous");
+    ok(&f.main, &["workspace", "remove", f.other.to_str().unwrap()]);
+    assert!(!f.other.exists() && third.exists());
+}
+
+#[test]
+fn a_directory_stays_when_its_recorded_work_is_damaged() {
+    let f = Fixture::new();
+    record(&f.other, "the only copy\n");
+    let blob =
+        sorrel_core::write_blob(&sorrel_core::InMemoryObjectStore::new(), b"the only copy\n")
+            .unwrap()
+            .id
+            .to_hex();
+    fs::remove_file(f.common().join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    for options in [&[][..], &["--delete-ignored"]] {
+        fail(
+            &f.main,
+            &[&["workspace", "remove", &f.lane][..], options].concat(),
+            &blob,
+        );
+    }
+    assert_eq!(
+        fs::read(f.other.join("same.txt")).unwrap(),
+        b"the only copy\n"
+    );
+}
+
+#[test]
+fn a_move_that_would_expose_a_secret_is_refused() {
+    let f = Fixture::new();
+    let moved = f.other.with_file_name("moved");
+    let to = moved.to_str().unwrap();
+    fs::write(f.other.join("credentials.txt"), "synthetic\n").unwrap();
+    let config = f.other.join("sorrel.secrets.yml");
+    let absolute = f.other.join("credentials.txt");
+    fs::write(
+        &config,
+        format!("provider: 'dotenv:{}'\n", absolute.display()),
+    )
+    .unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, to],
+        "credentials.txt is protected",
+    );
+    assert!(!moved.exists());
+    ok(&f.other, &["status"]);
+    // Moving it by hand first makes no difference.
+    fs::rename(&f.other, &moved).unwrap();
+    fail(
+        &f.main,
+        &["workspace", "move", &f.lane, to],
+        "credentials.txt is protected",
+    );
+    fs::rename(&moved, &f.other).unwrap();
+
+    fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    // The provider's name is relative, but leads to an absolute place.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.other.join("private.txt"), f.other.join("link")).unwrap();
+        fs::write(f.other.join("private.txt"), "synthetic\n").unwrap();
+        fs::write(&config, "provider: 'dotenv:link'\n").unwrap();
+        let args = ["workspace", "move", &f.lane, to];
+        fail(&f.main, &args, "private.txt is protected");
+        fs::rename(&f.other, &moved).unwrap();
+        fail(&f.main, &args, "private.txt is protected");
+        // The configuration itself can be such a link.
+        fs::rename(
+            moved.join("sorrel.secrets.yml"),
+            f.main.join("providers.yml"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("../gone/providers.yml", moved.join("sorrel.secrets.yml"))
+            .unwrap();
+        fail(&f.main, &args, "is a link");
+        fs::rename(&moved, &f.other).unwrap();
+        fs::remove_file(&config).unwrap();
+        fs::remove_file(f.other.join("link")).unwrap();
+        fs::write(&config, "provider: 'dotenv:credentials.txt'\n").unwrap();
+    }
+    // Another repository does not know these providers.
+    let outer = tempfile::tempdir().unwrap();
+    ok(outer.path(), &["init"]);
+    let inside = fs::canonicalize(outer.path()).unwrap().join("inside");
+    let args = ["workspace", "move", &f.lane, inside.to_str().unwrap()];
+    fail(&f.main, &args, "inside another Sorrel workspace");
+    assert!(!inside.exists());
+    #[cfg(target_os = "linux")]
+    if fs::rename(&f.other, &inside).is_ok() {
+        fail(&f.main, &args, "inside another Sorrel workspace");
+        fs::rename(&inside, &f.other).unwrap();
+    }
+    let free = ok(&f.main, &["lane", "create", "--name", "free"]);
+    let args = [
+        "workspace",
+        "add",
+        free["object"]["id"].as_str().unwrap(),
+        args[3],
+    ];
+    fail(&f.main, &args, "inside another Sorrel workspace");
+    #[cfg(target_os = "linux")]
+    {
+        let odd = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff");
+        let odd = f.other.with_file_name(odd);
+        let output = Command::cargo_bin("sorrel")
+            .unwrap()
+            .current_dir(&f.main)
+            .args(["workspace", "move", &f.lane])
+            .arg(&odd)
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && !odd.exists() && f.other.exists());
+    }
+    // A link to the place is not the place.
+    #[cfg(unix)]
+    {
+        fs::rename(&f.other, &moved).unwrap();
+        let link = f.main.with_file_name("link");
+        std::os::unix::fs::symlink(&moved, &link).unwrap();
+        let args = ["workspace", "move", &f.lane, link.to_str().unwrap()];
+        fail(&f.main, &args, "contains a symlink");
+        let manifest = moved.join(".sorrel/manifest.json");
+        fs::rename(&manifest, moved.join(".sorrel/aside")).unwrap();
+        std::os::unix::fs::symlink("aside", &manifest).unwrap();
+        let args = ["workspace", "move", &f.lane, to];
+        fail(&f.main, &args, "contains a symlink");
+        fs::rename(moved.join(".sorrel/aside"), &manifest).unwrap();
+        fs::rename(&moved, &f.other).unwrap();
+    }
+    // An interrupted command may be about to put another configuration back.
+    let pending = f.other.join(".sorrel/RESTORE_STATE");
+    fs::write(&pending, "{}").unwrap();
+    fail(&f.main, &["workspace", "move", &f.lane, to], "interrupted");
+    fs::remove_file(&pending).unwrap();
+    ok(&f.main, &["workspace", "move", &f.lane, to]);
+    let explained = ok(&moved, &["path", "explain", "credentials.txt"]);
+    assert_eq!(explained["protected"], true, "{explained}");
+}
+
+/// `status` reads the registry; a pipe there must not make it wait.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_provider_registry_is_an_error() {
+    let f = Fixture::new();
+    let secrets = f.common().join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(secrets.join("pipe.json"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    fail(&f.main, &["status"], "regular file");
+    fail(&f.main, &["secret", "list"], "regular file");
+
+    // What a broken link protected is unknown.
+    fs::remove_file(secrets.join("pipe.json")).unwrap();
+    std::os::unix::fs::symlink("gone", secrets.join("link.json")).unwrap();
+    fail(&f.main, &["change", "create", "-m", "x"], "link.json");
 }

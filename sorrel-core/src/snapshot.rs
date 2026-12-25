@@ -104,7 +104,7 @@ pub enum SnapshotError {
 }
 
 impl SnapshotError {
-    fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
+    pub(crate) fn io(path: impl Into<PathBuf>, source: io::Error) -> Self {
         Self::Io {
             path: path.into(),
             source,
@@ -647,6 +647,55 @@ pub fn read_snapshot_files(
     Ok(files)
 }
 
+/// Writes a snapshot that differs from `source` only in the contents of these
+/// files, which `source` must have. They keep their modes.
+pub fn replace_snapshot_files(
+    store: &impl ObjectStore,
+    source: &ObjectId,
+    files: &BTreeMap<PathBuf, Vec<u8>>,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    fn rewrite(
+        store: &impl ObjectStore,
+        tree: &ObjectId,
+        files: &BTreeMap<PathBuf, Vec<u8>>,
+        replaced: &mut usize,
+    ) -> SnapshotResult<Tree> {
+        let mut entries = read_tree(store, tree)?.entries;
+        for entry in &mut entries {
+            match entry.entry_type {
+                EntryType::Directory if files.keys().any(|path| path.starts_with(&entry.path)) => {
+                    entry.object.id = rewrite(store, &entry.object.id, files, replaced)?.id;
+                }
+                EntryType::File => {
+                    if let Some(content) = files.get(&entry.path) {
+                        let blob = write_blob(store, content)?;
+                        entry.object.id = blob.id;
+                        entry.size = entry.size.map(|_| content.len() as u64);
+                        entry.content_hash = entry.content_hash.map(|_| blob.content_hash);
+                        *replaced += 1;
+                    }
+                }
+                EntryType::Directory => {}
+            }
+        }
+        write_tree(store, entries)
+    }
+    let mut replaced = 0;
+    let tree = rewrite(
+        store,
+        &read_snapshot(store, source)?.root_tree.id,
+        files,
+        &mut replaced,
+    )?;
+    if replaced != files.len() {
+        return Err(SnapshotError::InvalidPath {
+            path: files.keys().next().cloned().unwrap_or_default(),
+        });
+    }
+    write_snapshot(store, tree.id, options)
+}
+
 /// Restores a snapshot into a target directory.
 ///
 /// Existing files are overwritten when their paths are present in the snapshot.
@@ -658,12 +707,35 @@ pub fn restore_snapshot_to_directory(
     snapshot_id: &ObjectId,
     target: impl AsRef<Path>,
 ) -> SnapshotResult<()> {
-    let target = target.as_ref();
+    restore_snapshot(store, snapshot_id, target.as_ref(), None)
+}
+
+/// Like [`restore_snapshot_to_directory`], but replaces each file in one step,
+/// so a restore that stops early leaves no partial file. New contents are first
+/// written to `scratch`, an existing directory that should be on the same
+/// filesystem as `target`. Files on another one are written in place, as are all
+/// files outside Linux and those whose owner, group or extended attributes, such
+/// as an access list, a replacement would lose.
+pub fn restore_snapshot_replacing(
+    store: &impl ObjectStore,
+    snapshot_id: &ObjectId,
+    target: impl AsRef<Path>,
+    scratch: &Path,
+) -> SnapshotResult<()> {
+    restore_snapshot(store, snapshot_id, target.as_ref(), Some(scratch))
+}
+
+fn restore_snapshot(
+    store: &impl ObjectStore,
+    snapshot_id: &ObjectId,
+    target: &Path,
+    scratch: Option<&Path>,
+) -> SnapshotResult<()> {
     let snapshot = read_snapshot(store, snapshot_id)?;
     validate_snapshot_restore(store, snapshot_id)?;
     validate_restore_destination(store, &snapshot.root_tree.id, target)?;
     fs::create_dir_all(target).map_err(|source| SnapshotError::io(target, source))?;
-    restore_tree(store, &snapshot.root_tree.id, target)
+    restore_tree(store, &snapshot.root_tree.id, target, scratch)
 }
 
 /// Checks every restore path and blob without changing the filesystem.
@@ -737,6 +809,11 @@ fn file_mtime(metadata: &fs::Metadata, path: &Path) -> SnapshotResult<(u64, u32)
         )
     })?;
     Ok((duration.as_secs(), duration.subsec_nanos()))
+}
+
+/// The id [`write_blob`] would give this content.
+pub(crate) fn blob_id(content: &[u8]) -> ObjectId {
+    ObjectId::for_bytes(&blob_bytes(content))
 }
 
 fn blob_bytes(content: &[u8]) -> Vec<u8> {
@@ -962,7 +1039,12 @@ fn validate_restore_destination(
     Ok(())
 }
 
-fn restore_tree(store: &impl ObjectStore, tree_id: &ObjectId, target: &Path) -> SnapshotResult<()> {
+fn restore_tree(
+    store: &impl ObjectStore,
+    tree_id: &ObjectId,
+    target: &Path,
+    scratch: Option<&Path>,
+) -> SnapshotResult<()> {
     let tree = read_tree(store, tree_id)?;
     for entry in tree.entries {
         let output_path = safe_target_path(target, &entry.path)?;
@@ -974,12 +1056,21 @@ fn restore_tree(store: &impl ObjectStore, tree_id: &ObjectId, target: &Path) -> 
                 }
 
                 let blob = read_blob(store, &entry.object.id)?;
-                write_restored_file(&output_path, &blob.content, entry.mode)?;
+                match scratch {
+                    Some(scratch) => {
+                        replace_file(&output_path, &blob.content, Some(entry.mode), scratch)?;
+                    }
+                    None => write_restored_file(
+                        &output_path,
+                        &blob.content,
+                        FileMode::Recorded(entry.mode),
+                    )?,
+                }
             }
             EntryType::Directory => {
                 fs::create_dir_all(&output_path)
                     .map_err(|source| SnapshotError::io(&output_path, source))?;
-                restore_tree(store, &entry.object.id, target)?;
+                restore_tree(store, &entry.object.id, target, scratch)?;
             }
         }
     }
@@ -1028,7 +1119,7 @@ fn validate_relative_path(path: &Path) -> SnapshotResult<()> {
     }
 }
 
-fn safe_target_path(target: &Path, relative_path: &Path) -> SnapshotResult<PathBuf> {
+pub(crate) fn safe_target_path(target: &Path, relative_path: &Path) -> SnapshotResult<PathBuf> {
     validate_relative_path(relative_path)?;
     let reserved = relative_path.components().next().is_some_and(|component| {
         let Component::Normal(name) = component else {
@@ -1063,7 +1154,7 @@ fn parse_protocol_path(path: &str) -> SnapshotResult<PathBuf> {
     Ok(path)
 }
 
-fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
+pub(crate) fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
     value
         .parse()
         .map_err(|source| SnapshotError::InvalidObjectId {
@@ -1073,7 +1164,7 @@ fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
 }
 
 #[cfg(unix)]
-fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
+pub(crate) fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
     use std::os::unix::fs::PermissionsExt;
 
     let metadata = fs::metadata(path).map_err(|source| SnapshotError::io(path, source))?;
@@ -1085,51 +1176,311 @@ fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
 }
 
 #[cfg(not(unix))]
-fn file_mode(_path: &Path) -> SnapshotResult<EntryMode> {
+pub(crate) fn file_mode(_path: &Path) -> SnapshotResult<EntryMode> {
     Ok(EntryMode::Normal)
 }
 
-/// Writes restored content in place and applies the snapshot's executable bit.
+/// Which permissions a written file gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileMode {
+    /// Those it has, or those a new file gets.
+    Keep,
+    /// Its read and write permissions, with the execution a snapshot records.
+    Recorded(EntryMode),
+    /// Exactly these Unix permission bits.
+    Exact(u32),
+}
+
+/// Writes restored content in place and applies `mode`.
 ///
 /// Snapshots record executability, not read/write access. Existing files keep
 /// their read/write permissions (so private files stay private throughout the
 /// write) and new files keep the permissions the process umask gives them.
-fn write_restored_file(path: &Path, content: &[u8], mode: EntryMode) -> SnapshotResult<()> {
+fn write_restored_file(path: &Path, content: &[u8], mode: FileMode) -> SnapshotResult<()> {
     use std::io::Write;
 
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if matches!(mode, FileMode::Exact(_)) {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
         .open(path)
         .map_err(|source| SnapshotError::io(path, source))?;
+    if matches!(mode, FileMode::Exact(_)) {
+        // An existing file may be open to more people than the content is for.
+        set_file_mode(&file, path, mode)?;
+    }
     file.write_all(content)
         .map_err(|source| SnapshotError::io(path, source))?;
     set_file_mode(&file, path, mode)
 }
 
+/// Gives `path` this content in one step, through a temporary file in
+/// `scratch`. If that file would have another owner, group or access list than
+/// one written in place, it is written in place instead, which is not one step.
+/// Except on Linux that is always so.
+/// A file that already has the content is not written. An existing file keeps
+/// its read and write permissions; `mode` decides about execution, `None` keeps
+/// that too.
+pub fn replace_file(
+    path: &Path,
+    content: &[u8],
+    mode: Option<EntryMode>,
+    scratch: &Path,
+) -> SnapshotResult<()> {
+    let mode = mode.map_or(FileMode::Keep, FileMode::Recorded);
+    replace_file_with_mode(path, content, mode, scratch)
+}
+
+pub(crate) fn replace_file_with_mode(
+    path: &Path,
+    content: &[u8],
+    mode: FileMode,
+    scratch: &Path,
+) -> SnapshotResult<()> {
+    let existing = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata),
+        Ok(_) => {
+            return Err(SnapshotError::UnsupportedFileType {
+                path: path.to_owned(),
+            })
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(SnapshotError::io(path, error)),
+    };
+    if let Some(metadata) = &existing {
+        if metadata.len() == content.len() as u64
+            && fs::read(path).map_err(|source| SnapshotError::io(path, source))? == content
+        {
+            let keeps = match mode {
+                FileMode::Keep => true,
+                FileMode::Recorded(mode) => file_mode(path)? == mode,
+                FileMode::Exact(_) => false,
+            };
+            if keeps {
+                return Ok(());
+            }
+            let file = fs::File::open(path).map_err(|source| SnapshotError::io(path, source))?;
+            return set_file_mode(&file, path, mode);
+        }
+    }
+
+    if !cfg!(target_os = "linux") {
+        // A replacement would lose an access list, which is only compared there.
+        return write_restored_file(path, content, mode);
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temporary, file) = loop {
+        let temporary = scratch.join(format!(
+            "restore-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(SnapshotError::io(&temporary, source)),
+        }
+    };
+    let written = (|| {
+        use std::io::Write;
+        let mut file = file;
+        // Before the content, so a private file is never readable by others.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let FileMode::Exact(bits) = mode {
+                file.set_permissions(fs::Permissions::from_mode(bits))?;
+            } else if let Some(metadata) = &existing {
+                file.set_permissions(metadata.permissions())?;
+            }
+        }
+        file.write_all(content)?;
+        Ok(file)
+    })()
+    .map_err(|source| SnapshotError::io(&temporary, source))
+    .and_then(|file| set_file_mode(&file, &temporary, mode));
+    let replaced = written.and_then(|()| {
+        if !same_access(&temporary, path, existing.as_ref())
+            .map_err(|source| SnapshotError::io(path, source))?
+        {
+            return Ok(false);
+        }
+        match fs::rename(&temporary, path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Ok(false),
+            Err(source) => Err(SnapshotError::io(path, source)),
+        }
+    });
+    if !matches!(replaced, Ok(true)) {
+        let _ = fs::remove_file(&temporary);
+    }
+    if replaced? {
+        Ok(())
+    } else {
+        write_restored_file(path, content, mode)
+    }
+}
+
+/// Whether `temporary` moved to `path` would belong to the same owner and group
+/// and have the same access list as `existing`, or as a file created there.
 #[cfg(unix)]
-fn set_file_mode(file: &fs::File, path: &Path, mode: EntryMode) -> SnapshotResult<()> {
+fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let new = fs::symlink_metadata(temporary)?;
+    let attributes = extended_attributes(temporary)?;
+    if let Some(old) = existing {
+        return Ok((old.uid(), old.gid()) == (new.uid(), new.gid())
+            && extended_attributes(path)? == attributes);
+    }
+    let has = |attributes: &BTreeMap<Vec<u8>, Vec<u8>>, name: &str| {
+        attributes.contains_key(name.as_bytes())
+    };
+    Ok(group_from(path)? == new.gid()
+        && !has(&attributes, "system.posix_acl_access")
+        // Such a list also decides about the permissions instead of the umask.
+        && !has(
+            &extended_attributes(parent_of(temporary))?,
+            "system.posix_acl_default",
+        )
+        && !has(
+            &extended_attributes(parent_of(path))?,
+            "system.posix_acl_default",
+        ))
+}
+
+/// Names whom the permissions of the file or directory at `path` are for: its
+/// owner, group and access lists.
+#[cfg(unix)]
+pub(crate) fn access(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    let mut access = format!("{}:{}", metadata.uid(), metadata.gid());
+    let lists: Vec<_> = extended_attributes(path)?
+        .into_iter()
+        .filter(|(name, _)| name.starts_with(b"system.posix_acl_"))
+        .collect();
+    if !lists.is_empty() {
+        let id = ObjectId::for_bytes(format!("{lists:?}").as_bytes());
+        access.push_str(&format!(" {}", id.to_hex()));
+    }
+    Ok(access)
+}
+
+/// The [`access`] of what is created at `path`, unless it gets a list there.
+#[cfg(unix)]
+pub(crate) fn new_access(path: &Path) -> io::Result<Option<String>> {
+    if extended_attributes(parent_of(path))?.contains_key(&b"system.posix_acl_default"[..]) {
+        return Ok(None);
+    }
+    let owner = rustix::process::geteuid().as_raw();
+    Ok(Some(format!("{owner}:{}", group_from(path)?)))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn access(_: &Path) -> io::Result<String> {
+    Ok(String::new())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn new_access(_: &Path) -> io::Result<Option<String>> {
+    Ok(Some(String::new()))
+}
+
+/// The group of what is created at `path`.
+#[cfg(unix)]
+fn group_from(path: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = fs::metadata(parent_of(path))?;
+    // On Linux only a set-group-id directory hands on its group.
+    if !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0 {
+        Ok(directory.gid())
+    } else {
+        Ok(rustix::process::getegid().as_raw())
+    }
+}
+
+#[cfg(unix)]
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn same_access(_: &Path, _: &Path, _: Option<&fs::Metadata>) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Includes POSIX access lists on Linux.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extended_attributes(path: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    use rustix::{fs::lgetxattr, fs::llistxattr, io::Errno};
+    // The sizes the Linux kernel allows.
+    let mut buffer = vec![0; 64 * 1024];
+    let length = match llistxattr(path, &mut buffer) {
+        Ok(length) => length,
+        Err(Errno::NOTSUP) => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let names = buffer[..length].to_vec();
+    let mut found = BTreeMap::new();
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let length = lgetxattr(path, name, &mut buffer)?;
+        found.insert(name.to_vec(), buffer[..length].to_vec());
+    }
+    Ok(found)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+#[allow(clippy::unnecessary_wraps)]
+fn extended_attributes(_: &Path) -> io::Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    Ok(BTreeMap::new())
+}
+
+/// Sets the permissions of an open file unless it already has them.
+#[cfg(unix)]
+fn set_file_mode(file: &fs::File, path: &Path, mode: FileMode) -> SnapshotResult<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let current = file
         .metadata()
         .map_err(|source| SnapshotError::io(path, source))?
         .permissions()
-        .mode();
+        .mode()
+        & 0o7777;
     let read_write = current & 0o666;
-    // Executable snapshots grant execute to each class that can read the file.
-    let execute = match mode {
-        EntryMode::Executable => (read_write & 0o444) >> 2,
-        EntryMode::Normal | EntryMode::Directory => 0,
-    };
     // Dropping the remaining bits also clears set-id and sticky bits.
-    file.set_permissions(fs::Permissions::from_mode(read_write | execute))
+    let wanted = match mode {
+        FileMode::Keep => current & 0o777,
+        FileMode::Exact(bits) => bits & 0o777,
+        // Executable snapshots grant execute to each class that can read the file.
+        FileMode::Recorded(EntryMode::Executable) => read_write | ((read_write & 0o444) >> 2),
+        FileMode::Recorded(_) => read_write,
+    };
+    if wanted == current {
+        return Ok(());
+    }
+    file.set_permissions(fs::Permissions::from_mode(wanted))
         .map_err(|source| SnapshotError::io(path, source))
 }
 
 #[cfg(not(unix))]
-fn set_file_mode(_file: &fs::File, _path: &Path, _mode: EntryMode) -> SnapshotResult<()> {
+fn set_file_mode(_file: &fs::File, _path: &Path, _mode: FileMode) -> SnapshotResult<()> {
     Ok(())
 }
 
@@ -1386,6 +1737,26 @@ impl StoredPrincipal {
 mod tests {
     use super::*;
     use crate::InMemoryObjectStore;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_a_file_keeps_its_extended_attributes() {
+        use rustix::fs::{lgetxattr, lsetxattr, XattrFlags};
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in(dir.path()).unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "old").unwrap();
+        // Not every filesystem has them.
+        if lsetxattr(&path, "user.tag", b"kept", XattrFlags::empty()).is_err() {
+            return;
+        }
+        replace_file(&path, b"new", None, scratch.path()).unwrap();
+        let mut value = [0; 8];
+        let length = lgetxattr(&path, "user.tag", &mut value).unwrap();
+        assert_eq!(&value[..length], b"kept");
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn stores_and_reads_blob() {

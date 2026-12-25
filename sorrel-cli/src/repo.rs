@@ -15,6 +15,7 @@
 //!   changes.index   JSON-lines snapshot → change id map (append-only)
 //!   git-map.json    Git SHA → snapshot/change map (from `sorrel git import`)
 //!   MERGE_STATE     in-progress conflicted merge (MergeResult id)
+//!   RESTORE_STATE   working-tree change in progress (see `restore`)
 //! ```
 //!
 //! `manifest.json` schema:
@@ -277,7 +278,7 @@ fn metadata_transaction_with_flush(
     flush: &dyn Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let journal = root.join(TRANSACTION_FILE);
-    if journal.exists() {
+    if journal.try_exists()? {
         return Err(io::Error::other(
             "pending metadata transaction; acquire the workspace lock to recover it",
         ));
@@ -577,7 +578,7 @@ fn shared_metadata_transaction(updates: &[(PathBuf, Vec<u8>)]) -> io::Result<()>
     let local = layout.binding.root.join(SORREL_DIR);
     let common = &layout.common;
     let journal_path = common.join(TRANSACTION_FILE);
-    if journal_path.exists() {
+    if journal_path.try_exists()? {
         return Err(invalid_record("pending shared metadata transaction"));
     }
     let mut journal = SharedJournal {
@@ -660,6 +661,12 @@ fn recover_shared_metadata_transaction(common: &Path) -> io::Result<()> {
         return Err(invalid_record(
             "journal workspace identity disagrees with registration",
         ));
+    }
+    if !layout.binding.root.try_exists()? {
+        return Err(io::Error::other(format!(
+            "a command that was recording work in {} was interrupted, and the directory is gone; if you moved it, move it back and run `sorrel status` there first",
+            display_path(&layout.binding.root)
+        )));
     }
     crate::workspace::validate_link(&layout)?;
     let local = layout.binding.root.join(SORREL_DIR);
@@ -990,7 +997,7 @@ pub struct MergeState {
 /// Loads the full merge-state record from `.sorrel/MERGE_STATE`, if any.
 pub fn load_merge_state_record() -> io::Result<Option<MergeState>> {
     let path = merge_state_path();
-    if !path.is_file() {
+    if !is_file_at(&path)? {
         return Ok(None);
     }
     let bytes = fs::read(&path)?;
@@ -1232,7 +1239,12 @@ pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
             ),
         )
     })?;
-    for dir in cwd.ancestors().skip(1) {
+    workspace_above(&cwd)
+}
+
+/// Returns the nearest workspace root above `path`, which must be resolved.
+pub(crate) fn workspace_above(path: &Path) -> io::Result<Option<PathBuf>> {
+    for dir in path.ancestors().skip(1) {
         if has_workspace_manifest(dir)? {
             return Ok(Some(dir.to_path_buf()));
         }
@@ -1242,7 +1254,20 @@ pub fn enclosing_workspace_root() -> io::Result<Option<PathBuf>> {
 
 fn has_workspace_manifest(dir: &Path) -> io::Result<bool> {
     let path = dir.join(SORREL_DIR).join(MANIFEST_FILE);
-    match fs::metadata(&path) {
+    is_file_at(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot check for a Sorrel workspace at {}: {error}",
+                display_path(&path)
+            ),
+        )
+    })
+}
+
+/// Like [`Path::is_file`], but a failed lookup is an error and no answer.
+fn is_file_at(path: &Path) -> io::Result<bool> {
+    match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error)
             if matches!(
@@ -1252,13 +1277,7 @@ fn has_workspace_manifest(dir: &Path) -> io::Result<bool> {
         {
             Ok(false)
         }
-        Err(error) => Err(io::Error::new(
-            error.kind(),
-            format!(
-                "cannot check for a Sorrel workspace at {}: {error}",
-                display_path(&path)
-            ),
-        )),
+        Err(error) => Err(error),
     }
 }
 
@@ -1764,10 +1783,43 @@ fn read_state(lanes: impl Iterator<Item = String>) -> io::Result<LocalState> {
 
 /// Prepared publication validated before touching the working tree.
 pub struct PreparedTransition {
+    head: Option<Head>,
     before: LocalState,
     updates: Vec<(PathBuf, Vec<u8>)>,
     previous: Option<String>,
     pub operation_id: String,
+}
+
+impl PreparedTransition {
+    /// The HEAD this publishes.
+    #[must_use]
+    pub fn head(&self) -> Option<&Head> {
+        self.head.as_ref()
+    }
+}
+
+/// Differs after any command that changed files or moved HEAD. Needs no lock.
+#[must_use]
+pub fn state_mark() -> (Option<Vec<u8>>, Option<Vec<u8>>, usize) {
+    let operations = fs::read_dir(registry_dir(OPERATIONS_DIR));
+    (
+        fs::read(head_path()).ok(),
+        fs::metadata(merge_state_path())
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .and_then(|_| fs::read(merge_state_path()).ok()),
+        operations.map_or(0, Iterator::count),
+    )
+}
+
+/// Whether a metadata publication was started and has to be finished.
+#[must_use]
+pub fn metadata_transaction_pending() -> bool {
+    crate::workspace::common_dir()
+        .join(TRANSACTION_FILE)
+        .try_exists()
+        // The next command finds out.
+        .unwrap_or(true)
 }
 
 fn prepare_transition(
@@ -1861,6 +1913,7 @@ fn prepare_transition(
         }
     }
     Ok(PreparedTransition {
+        head: after.head,
         before,
         updates,
         previous,
@@ -2058,7 +2111,7 @@ pub fn load_lane_head(lane_id: &str) -> io::Result<Option<String>> {
         let value = parse_ref_payload(&relative, &bytes)?;
         return Ok(value["snapshot"].as_str().map(str::to_owned));
     }
-    if !path.is_file() {
+    if !is_file_at(&path)? {
         return Ok(None);
     }
     let bytes = fs::read(&path)?;
@@ -2116,7 +2169,9 @@ pub fn ensure_heads_migrated() -> io::Result<()> {
 /// Loads HEAD without triggering per-lane head migration (avoids recursion).
 fn load_head_raw() -> io::Result<Option<Head>> {
     let path = head_path();
-    if !path.is_file() {
+    // An unfinished change is dropped if HEAD is another, so only certainty
+    // counts as none.
+    if !is_file_at(&path)? {
         return Ok(None);
     }
     let bytes = fs::read(&path)?;
@@ -2418,7 +2473,7 @@ impl RemotesConfig {
 /// Loads `.sorrel/remotes.json`, returning an empty config when missing.
 pub fn load_remotes() -> io::Result<RemotesConfig> {
     let path = remotes_path();
-    if !path.is_file() {
+    if !is_file_at(&path)? {
         return Ok(RemotesConfig::default());
     }
     let bytes = fs::read(&path)?;
@@ -2510,6 +2565,13 @@ pub fn list_registry_entries(dir: &str) -> io::Result<Vec<Value>> {
     names.sort();
     let mut entries = Vec::with_capacity(names.len());
     for file in names {
+        // Opening a FIFO would wait for a writer.
+        if !fs::metadata(&file)?.is_file() {
+            return Err(invalid_record(&format!(
+                "{} must be a regular file",
+                file.display()
+            )));
+        }
         let bytes = fs::read(&file)?;
         entries.push(serde_json::from_slice(&bytes)?);
     }

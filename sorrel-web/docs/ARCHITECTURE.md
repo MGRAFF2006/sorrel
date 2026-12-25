@@ -116,8 +116,13 @@ metadata publication before reading state. Old repositories can omit operation
 and checkpoint registries without a format migration. Checkpoints name recorded
 snapshots; restore and undo refuse dirty work or pending merges, preflight the
 restore and publication, and compare saved ref state before publishing. Undo
-records a new transition and retains later history. This metadata recovery does
-not roll back arbitrary filesystem I/O or capture unfinished/ignored files.
+records a new transition and retains later history. Commands that change working
+files first record what stands at every affected path in `.sorrel/RESTORE_STATE`,
+and publish HEAD, or the start or end of a merge, last. If they fail or are killed
+before that, the old files are put back, unrecorded work included, except where
+someone else changed a path since. Unrecorded contents from before that could not
+go back to such a path are copied to `.sorrel/recovered/`. After undoing what a killed command did, the
+next one goes on only if it just shows something. Power loss is not covered.
 Unknown format versions fail closed.
 There is no general migration framework yet, so alpha workspaces and Hub data
 must be backed up before upgrading.
@@ -149,8 +154,12 @@ pairs and full object closure before renaming anything. A missing or stale
 recovery destination blocks publication; it is never silently recreated. Lane
 publication guards cover normal recording, merge, recovery, Hub pull and Git
 divergence parking. Default-directory Git behavior remains; linked-directory Git
-commands are refused before side effects. There is no security sandbox, SDK
-linkage, move/remove/ownership transfer or universal working-file rollback. See
+commands are refused before side effects. `workspace remove` unregisters a
+directory before it deletes the recorded files, and `workspace move` renames it
+before it updates the registration, so an interrupted run leaves either plain
+files or a directory the same command can register. A move is refused if a file
+that a provider path protects would no longer be protected at the new place. There is no security sandbox
+and no SDK linkage. See
 [the opt-in and backup guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
 ## Change, lane, and merge flow
@@ -161,6 +170,10 @@ shared with the Rust SDK. It excludes root `.sorrel/` and `.git/`, applies neste
 directory), and skips ignored untracked files before reading or storing their
 contents. Existing ordinary tracked files remain tracked when a new ignore rule
 matches them; removing a tracked file from disk still records a deletion.
+
+Repeatable `change create --hunk <id>` selectors record single changes within a
+file. An id is a digest of the path, position and lines of a hunk in the current
+diff, so a stale one matches nothing.
 
 Current source adds repeatable `change create --path <relative-path>` selectors
 through Core's additive `materialize_workspace_snapshot_paths`. Literal files
@@ -206,7 +219,8 @@ For a conflicted merge, Core can also produce a tentative working snapshot that
 contains every clean change and retains unresolved file contents. The CLI
 restores that snapshot, overlays conflict markers, and keeps the lane head
 unchanged. It leaves marker-annotated working files and `MERGE_STATE` for
-`merge --continue` or restores the pre-merge tree with `merge --abort`.
+`merge --continue` or restores the pre-merge tree with `merge --abort`. An
+interrupted abort is undone by the next command, which keeps the merge pending.
 `MERGE_STATE` records the tentative snapshot as the tracked-file baseline, so
 incoming clean files remain tracked even when the receiving lane ignores them.
 Older merge records without that baseline fall back to HEAD.

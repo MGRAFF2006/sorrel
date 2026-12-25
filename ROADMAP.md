@@ -1,6 +1,6 @@
 # Sorrel Roadmap
 
-Last updated: 2026-10-15
+Last updated: 2026-12-25
 
 The launch target is a hosted collaboration product for teams working with
 coding agents: **recoverable work, isolated execution, and consequential review**.
@@ -25,14 +25,9 @@ path. The old alpha artifacts do not contain new source changes.
 
 ## 2. Make daily agent work recoverable and isolated
 
-1. Extend recorded-state recovery to interrupted working-tree restores. Preserve
-   unfinished work and define filesystem-failure rollback before promising
-   universal undo.
-2. Extend fixed-lane isolated directories with explicit directory lifecycle and
-   ownership transfer; assess linked Git/SDK support and finer locks from real use.
-3. Extend literal path recording to selective hunks. Leave unrelated unfinished
-   work untouched.
-4. Connect advisory claims to authenticated remote coordination and explicit
+1. Assess linked Git/SDK support, changing the lane of an existing isolated
+   directory and finer locks from real use.
+2. Connect advisory claims to authenticated remote coordination and explicit
    cleanup/retention. Keep expiry separate from authorization and execution
    isolation; local leases must not look like a sandbox or permission boundary.
 

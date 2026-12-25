@@ -16,17 +16,20 @@ use sorrel_core::{
     git_current_branch, git_export_recorded, git_import, git_recover_export, is_descendant,
     materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
     parse_object_id_hex, preview_workspace_snapshot, read_conflict, read_merge_result,
-    read_snapshot, read_snapshot_files, read_stack, read_tree, restore_snapshot_to_directory,
+    read_snapshot, read_snapshot_files, read_stack, read_tree, replace_snapshot_files,
     snapshot_diff, validate_snapshot_restore, validate_workspace_snapshot_secrets_during_merge,
     write_snapshot, write_tree, ChangeOptions, ConflictType, EntryMode, ExportResult,
     FileObjectStore, GitExportOptions, GitImportOptions, ImportResult, ImportedCommit, LaneOptions,
-    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, ObjectStoreError,
-    ObjectStoreResult, PathChangeKind, Principal, SnapshotError, SnapshotOptions, StackOptions,
-    StatCache, UnrecordablePath, UnrecordableReason, Visibility,
+    MergeOptions, ObjectId, ObjectKind, ObjectRef, ObjectStore, PathChangeKind, Principal,
+    SnapshotError, SnapshotOptions, StackOptions, StatCache, UnrecordablePath, UnrecordableReason,
+    Visibility,
 };
 use sorrel_core::{git_worktree_differs_from_ref, validate_git_import};
 
-use sorrel_cli::{cli_policy, hub, linediff, repo, sync, workspace, CommandOutput};
+use sorrel_cli::{
+    cli_policy, hub, linediff, preview::StatusPreview, repo, restore, sync, workspace,
+    CommandOutput,
+};
 
 use sorrel_cli::workflow_cmd::{self, WorkflowFileArgs, WorkflowRunJobArgs};
 
@@ -169,6 +172,20 @@ enum WorkspaceCommand {
     Add { lane_id: String, path: PathBuf },
     /// List the common repository's fixed-lane directory bindings.
     List,
+    /// Delete a linked directory whose work is recorded, and free its lane.
+    Remove {
+        /// Workspace id, lane name or id, or directory.
+        workspace: String,
+        /// Also delete ignored files, such as build output and local secrets.
+        #[arg(long)]
+        delete_ignored: bool,
+    },
+    /// Move a linked directory, or register where it was moved to by hand.
+    Move {
+        /// Workspace id, lane name or id, or directory.
+        workspace: String,
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,6 +331,10 @@ struct ChangeCreateArgs {
     /// Record only this literal workspace-relative file or directory (repeatable).
     #[arg(long = "path")]
     paths: Vec<PathBuf>,
+
+    /// Record only this change, named by the id `sorrel diff` shows (repeatable).
+    #[arg(long = "hunk")]
+    hunks: Vec<String>,
 
     /// Optional longer description.
     #[arg(long)]
@@ -653,6 +674,20 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
             "Git bridge commands are unavailable in linked workspaces; use the default directory",
         ));
     }
+    let locks = !matches!(
+        &cli.command,
+        Commands::Workflow { .. } | Commands::Path { .. }
+    ) && !matches!(
+        &cli.command,
+        Commands::Secret {
+            command: sorrel_cli::secret_cmd::SecretCommand::Run(_)
+        }
+    );
+    if !locks && restore::is_pending() {
+        // These run without the lock, but need whole files too.
+        let _lock = repo::WorkspaceLock::acquire(&workspace::common_dir())?;
+        undo_interrupted_change(&cli.command)?;
+    }
     if let Commands::Secret {
         command: sorrel_cli::secret_cmd::SecretCommand::Run(args),
     } = cli.command
@@ -700,6 +735,43 @@ fn run_workspace(json: bool, command: Commands) -> io::Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
+/// Whether a command only shows things, so that it can go on after an
+/// interrupted change was undone. Others were given for other files.
+fn only_shows(command: &Commands) -> bool {
+    match command {
+        Commands::Status
+        | Commands::Diff(_)
+        | Commands::Log(_)
+        | Commands::Path { .. }
+        | Commands::Operation { .. }
+        | Commands::Run { .. } => true,
+        Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
+        Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
+        Commands::Change { command } => matches!(command, ChangeCommand::List),
+        Commands::Lane { command } => matches!(command, LaneCommand::List),
+        Commands::Stack { command } => {
+            matches!(command, StackCommand::List | StackCommand::Show(_))
+        }
+        Commands::Grant { command } => matches!(command, GrantCommand::List),
+        Commands::Remote { command } => matches!(command, RemoteCommand::List),
+        _ => false,
+    }
+}
+
+/// Undoes what an interrupted command did to the files. Call with the lock.
+fn undo_interrupted_change(command: &Commands) -> io::Result<()> {
+    let Some(undone) = restore::recover()? else {
+        return Ok(());
+    };
+    if only_shows(command) {
+        eprintln!("note: {}", neutralize_message(&undone.to_string()));
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{undone}. Nothing else was done; look at `sorrel status`, then run this command again"
+    )))
+}
+
 fn execute(command: Commands) -> io::Result<CommandOutput> {
     // Workflow processes can invoke Sorrel themselves; never hold a workspace
     // mutation lock while waiting for arbitrary user commands.
@@ -742,7 +814,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             preflight_first_git_import(args)?;
         }
     }
-    let _workspace_lock = if matches!(&command, Commands::Workflow { .. })
+    let workspace_lock = if matches!(&command, Commands::Workflow { .. })
         || (matches!(&command, Commands::Path { .. }) && workspace::current().is_none())
     {
         None
@@ -751,6 +823,9 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
     } else {
         None
     };
+    if workspace_lock.is_some() {
+        undo_interrupted_change(&command)?;
+    }
     if let Some(args) = first_git_import {
         if preflight_under_lock {
             preflight_first_git_import(args)?;
@@ -762,6 +837,13 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
                 WorkspaceCommand::Enable { apply } => workspace::enable(apply)?,
                 WorkspaceCommand::Add { lane_id, path } => workspace::add(&lane_id, &path)?,
                 WorkspaceCommand::List => workspace::list()?,
+                WorkspaceCommand::Remove {
+                    workspace,
+                    delete_ignored,
+                } => workspace::remove(&workspace, delete_ignored)?,
+                WorkspaceCommand::Move { workspace, path } => {
+                    workspace::move_to(&workspace, &path)?
+                }
             };
             Ok(CommandOutput {
                 human: serde_json::to_string_pretty(&json)?,
@@ -940,9 +1022,8 @@ fn recovery_output(checkpoint_name: Option<String>) -> io::Result<CommandOutput>
     };
     let target_id = to_io(parse_object_id_hex(&target.snapshot))?;
     let operation_id = prepared.operation_id.clone();
-    restore_worktree_to_snapshot(&context.store, &current, &target_id)?;
-    // Compare again after restore, then journal the record and refs together.
-    repo::publish_prepared(prepared)?;
+    // Compares again after restore, then journals the record and refs together.
+    restore::switch(&context.store, command, &current, &target_id, prepared)?;
     Ok(CommandOutput {
         json: json!({"command": command, "mocked": false, "status": "restored",
         "repoId": context.repo_id, "checkpoint": checkpoint_name, "operationId": operation_id,
@@ -1100,7 +1181,7 @@ fn status_output() -> io::Result<CommandOutput> {
         Some(result) => {
             let (_, base_id) = result?;
             let mut stat_cache = repo::load_stat_cache();
-            let preview = StatusPreview::new(&store)?;
+            let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
             let (current, skipped) =
                 preview_worktree(&preview, &repo_id, None, &[], Some(&mut stat_cache))?;
             unrecordable = skipped;
@@ -1207,11 +1288,12 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
 
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
 
-    if args.paths.is_empty() {
+    let everything = args.paths.is_empty() && args.hunks.is_empty();
+    if everything {
         refuse_during_pending_merge("recording a change")?;
     }
     let mut stat_cache = repo::load_stat_cache();
-    let new_snapshot = if args.paths.is_empty() {
+    let new_snapshot = if everything {
         materialize_worktree(
             &store,
             &repo_id,
@@ -1225,22 +1307,73 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                 "cannot selectively record during a pending merge; use `sorrel merge --continue`",
             ));
         }
-        let mut options = SnapshotOptions::new(repo_id);
+        let mut options = SnapshotOptions::new(repo_id.clone());
         options.created_at = repo::now_rfc3339();
         options.message = Some(args.message.clone());
         options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base_id)];
-        to_io(
-            sorrel_core::materialize_workspace_snapshot_paths_with_registry(
-                &store,
-                Path::new("."),
-                &base_id,
-                &args.paths,
-                Some(&mut stat_cache),
-                options,
-                Some(&repo::registry_dir(repo::SECRETS_DIR)),
-            ),
-        )?
-        .id
+        let paths = &args.paths;
+        let mut hunks = if args.hunks.is_empty() {
+            None
+        } else {
+            let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
+            let hunks = select_hunks(&preview, &repo_id, &base_id, &args.hunks)?;
+            Some((preview, hunks))
+        };
+        // A path selected as a whole includes its hunks. `./a` and `.` are such
+        // paths too.
+        let by_path = |file: &Path| {
+            paths.iter().any(|path| {
+                let path: PathBuf = path
+                    .components()
+                    .filter(|part| *part != std::path::Component::CurDir)
+                    .collect();
+                file.starts_with(path)
+            })
+        };
+        if let Some((_, hunks)) = &mut hunks {
+            hunks.whole.retain(|file| !by_path(file));
+            hunks.partial.retain(|file, _| !by_path(file));
+        }
+        let mut snapshot = base_id;
+        if !paths.is_empty() {
+            snapshot = to_io(
+                sorrel_core::materialize_workspace_snapshot_paths_with_registry(
+                    &store,
+                    Path::new("."),
+                    &base_id,
+                    paths,
+                    Some(&mut stat_cache),
+                    options.clone(),
+                    Some(&repo::registry_dir(repo::SECRETS_DIR)),
+                ),
+            )?
+            .id;
+        }
+        if let Some((preview, hunks)) = hunks {
+            // Exactly what was compared: the files may have changed since.
+            if !hunks.whole.is_empty() {
+                snapshot = to_io(sorrel_core::record_selected_paths(
+                    &store,
+                    &preview,
+                    &snapshot,
+                    &hunks.current,
+                    &hunks.whole,
+                    options.clone(),
+                ))?
+                .id;
+            }
+            if !hunks.partial.is_empty() {
+                snapshot = to_io(replace_snapshot_files(
+                    &store,
+                    &snapshot,
+                    &hunks.partial,
+                    options,
+                ))?
+                .id;
+            }
+            preview.close()?;
+        }
+        snapshot
     };
     let diff = to_io(snapshot_diff(&store, &base_id, &new_snapshot))?;
 
@@ -1356,8 +1489,121 @@ fn path_explain_output(path: &Path) -> io::Result<CommandOutput> {
     Ok(CommandOutput { json, human })
 }
 
+/// Unchanged lines shown around a change. Hunk ids depend on it.
+const DIFF_CONTEXT: usize = 3;
+
+fn change_kind(kind: PathChangeKind) -> &'static str {
+    match kind {
+        PathChangeKind::Added => "added",
+        PathChangeKind::Modified => "modified",
+        PathChangeKind::Deleted => "deleted",
+    }
+}
+
+/// What a hunk id is about. Emptying a file and deleting it have the same lines.
+fn hunk_scope(change: &sorrel_core::PathChange) -> String {
+    format!(
+        "{} {}",
+        change_kind(change.kind),
+        change.path.to_string_lossy()
+    )
+}
+
+/// What to record for selected hunks.
+struct SelectedHunks {
+    /// The working files that were compared.
+    current: ObjectId,
+    /// Files with all their hunks selected.
+    whole: std::collections::BTreeSet<PathBuf>,
+    /// The content to record for other files.
+    partial: restore::Contents,
+}
+
+/// Finds the hunks with these ids in the current diff.
+fn select_hunks(
+    preview: &StatusPreview,
+    repo_id: &str,
+    base_id: &ObjectId,
+    ids: &[String],
+) -> io::Result<SelectedHunks> {
+    let (current, _) = preview_worktree(preview, repo_id, None, &[], None)?;
+    let base_files = to_io(read_snapshot_files(preview, base_id))?;
+    let current_files = to_io(read_snapshot_files(preview, &current))?;
+    let base_paths = to_io(validate_snapshot_restore(preview, base_id))?;
+    let current_paths = to_io(validate_snapshot_restore(preview, &current))?;
+    let changes = to_io(snapshot_diff(preview, base_id, &current))?.changes;
+    let mut missing: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let is_file = |path: &Path| base_files.contains_key(path) || current_files.contains_key(path);
+    let mut found = SelectedHunks {
+        current,
+        whole: std::collections::BTreeSet::new(),
+        partial: BTreeMap::new(),
+    };
+    for change in changes {
+        let text = |files: &BTreeMap<PathBuf, Vec<u8>>| {
+            String::from_utf8(files.get(&change.path).cloned().unwrap_or_default()).ok()
+        };
+        let (Some(old), Some(new)) = (text(&base_files), text(&current_files)) else {
+            continue;
+        };
+        let name = repo::display_path(&change.path);
+        let scope = hunk_scope(&change);
+        let hunks = linediff::hunks(&old, &new, DIFF_CONTEXT);
+        let selected: Vec<_> = hunks
+            .iter()
+            .filter(|hunk| {
+                let id = hunk.id(&scope);
+                let wanted = ids.contains(&id);
+                missing.remove(id.as_str());
+                wanted
+            })
+            .collect();
+        if selected.is_empty() {
+            continue;
+        }
+        // Recording one would take along everything below the directory.
+        let is_directory = |paths: &std::collections::BTreeSet<PathBuf>,
+                            files: &restore::Contents| {
+            paths.contains(&change.path) && !files.contains_key(&change.path)
+        };
+        let replaces = is_directory(&base_paths, &base_files)
+            || is_directory(&current_paths, &current_files)
+            || change.path.ancestors().skip(1).any(is_file);
+        if replaces {
+            return Err(io::Error::other(format!(
+                "{name} is part of a file that became a directory or the other way round; select the replaced path with --path",
+            )));
+        }
+        if !current_files.contains_key(&change.path) {
+            // The comparison leaves out what no snapshot can hold.
+            let blocked = change.path.ancestors().find(|path| {
+                fs::symlink_metadata(Path::new(".").join(path))
+                    .is_ok_and(|entry| *path == change.path || !entry.is_dir())
+            });
+            if let Some(entry) = blocked {
+                return Err(io::Error::other(format!(
+                    "{name} is not simply deleted: {} is there and a snapshot cannot hold it",
+                    repo::display_path(entry)
+                )));
+            }
+        }
+        if selected.len() == hunks.len() {
+            found.whole.insert(change.path);
+        } else {
+            let content = linediff::apply(&old, &selected).into_bytes();
+            found.partial.insert(change.path, content);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(io::Error::other(format!(
+            "not in the current diff: {}; the files may have changed, run `sorrel diff` again",
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(found)
+}
+
 fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
-    let context = 3usize;
     let RepoContext {
         repo_id,
         head,
@@ -1381,11 +1627,8 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
     for change in &diff.changes {
         let path = change.path.clone();
         let path_str = path.to_string_lossy().into_owned();
-        let kind = match change.kind {
-            PathChangeKind::Added => "added",
-            PathChangeKind::Modified => "modified",
-            PathChangeKind::Deleted => "deleted",
-        };
+        let kind = change_kind(change.kind);
+        let scope = hunk_scope(change);
 
         let old_bytes = base_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
         let new_bytes = current_files.get(&path).map(Vec::as_slice).unwrap_or(&[]);
@@ -1399,12 +1642,13 @@ fn diff_output(_args: DiffArgs) -> io::Result<CommandOutput> {
             std::str::from_utf8(new_bytes),
         ) {
             (Ok(old_text), Ok(new_text)) => {
-                let hunks = linediff::hunks(old_text, new_text, context);
-                let rendered = linediff::render_unified(&hunks);
+                let hunks = linediff::hunks(old_text, new_text, DIFF_CONTEXT);
+                let rendered = linediff::render_unified(&scope, &hunks);
                 let hunks_json: Vec<Value> = hunks
                     .iter()
                     .map(|hunk| {
                         json!({
+                            "id": hunk.id(&scope),
                             "oldStart": hunk.old_start,
                             "oldLen": hunk.old_len,
                             "newStart": hunk.new_start,
@@ -2007,8 +2251,13 @@ fn lane_switch_output(mut args: LaneSwitchArgs) -> io::Result<CommandOutput> {
         "lane switch",
         None,
     )?;
-    restore_worktree_to_snapshot(&store, &current_snapshot, &target_snapshot)?;
-    repo::publish_prepared(prepared)?;
+    restore::switch(
+        &store,
+        "lane switch",
+        &current_snapshot,
+        &target_snapshot,
+        prepared,
+    )?;
 
     Ok(CommandOutput {
         json: json!({
@@ -2234,15 +2483,12 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
         "git import",
         None,
     )?;
-    restore_worktree_to_snapshot(&store, &previous, &imported.head_snapshot)?;
-
-    for commit in &imported.commits {
-        repo::append_changes_index(&repo::ChangesIndexEntry {
-            snapshot: commit.snapshot_id.to_hex(),
-            change: commit.change_id.to_hex(),
-        })?;
-    }
-
+    // Commits of other mirrors stay known. A damaged map has none to keep.
+    let mut git_to_snapshot = match load_git_sha_map() {
+        Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+        known => known.unwrap_or_default(),
+    };
+    git_to_snapshot.extend(imported.git_to_snapshot.clone());
     let map_value = json!({
         "schemaVersion": PROTOCOL_VERSION,
         "kind": "GitImportMap",
@@ -2259,15 +2505,29 @@ fn git_import_output(args: GitImportArgs) -> io::Result<CommandOutput> {
                 })
             })
             .collect::<Vec<_>>(),
-        "gitToSnapshot": imported
-            .git_to_snapshot
+        "gitToSnapshot": git_to_snapshot
             .iter()
             .map(|(sha, id)| (sha.clone(), Value::String(id.to_hex())))
             .collect::<serde_json::Map<String, Value>>(),
     });
-    repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
-
-    repo::publish_prepared(prepared)?;
+    let end = restore::End::head(&prepared);
+    restore::transition(
+        &store,
+        "git import",
+        (&previous, &imported.head_snapshot),
+        &BTreeMap::new(),
+        end,
+        || {
+            for commit in &imported.commits {
+                repo::append_changes_index(&repo::ChangesIndexEntry {
+                    snapshot: commit.snapshot_id.to_hex(),
+                    change: commit.change_id.to_hex(),
+                })?;
+            }
+            repo::write_json_atomic(&repo::git_map_path(), &map_value)?;
+            repo::publish_prepared(prepared)
+        },
+    )?;
 
     let count = imported.commits.len();
     Ok(CommandOutput {
@@ -2664,7 +2924,7 @@ fn git_sync_finish_pull(
                 "working tree has uncommitted changes; commit or discard them, or pass --force",
             ));
         }
-        restore_worktree_to_snapshot(store, &current, &target)?;
+        return restore::switch(store, "git sync", &current, &target, prepared);
     }
     repo::publish_prepared(prepared)
 }
@@ -3013,8 +3273,14 @@ fn merge_abort_output() -> io::Result<CommandOutput> {
     if let Some(layout) = workspace::current() {
         workspace::validate_recorded_secrets(layout, &store, &head_snapshot)?;
     }
-    replace_worktree(&store, &merge_snapshot, &head_snapshot)?;
-    repo::clear_merge_state()?;
+    restore::transition(
+        &store,
+        "merge --abort",
+        (&merge_snapshot, &head_snapshot),
+        &BTreeMap::new(),
+        restore::End::MergeEnded,
+        repo::clear_merge_state,
+    )?;
 
     let mut human = format!(
         "Merge aborted; restored working tree to {}",
@@ -3051,7 +3317,7 @@ enum AbortPlan {
         left_in_place: Vec<String>,
         incoming: ObjectId,
         /// What the merge wrote for conflicted paths.
-        conflicted: Contents,
+        conflicted: restore::Contents,
     },
 }
 
@@ -3536,8 +3802,7 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             "merge",
             None,
         )?;
-        restore_worktree_to_snapshot(&store, &ours_id, &theirs_id)?;
-        repo::publish_prepared(prepared)?;
+        restore::switch(&store, "merge", &ours_id, &theirs_id, prepared)?;
 
         return Ok(CommandOutput {
             json: json!({
@@ -3574,13 +3839,9 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     ))?;
 
     let Some(result_snapshot) = merge_result.merged_snapshot else {
-        // Apply clean changes before overlaying conflict markers; HEAD stays at ours.
-        restore_worktree_to_snapshot(&store, &ours_id, &working_snapshot)?;
+        // Clean changes first, then the conflict markers; HEAD stays at ours.
         let (paths, files) = conflict_files(&store, &merge_result)?;
-        for (path, content) in &files {
-            write_worktree_file(path, content)?;
-        }
-        repo::write_merge_state_record(&repo::MergeState {
+        let state = repo::MergeState {
             merge_result: merge_result.id.to_hex(),
             lane: lane_id.to_owned(),
             base_snapshot: base_id.to_hex(),
@@ -3588,7 +3849,15 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
             theirs_snapshot: theirs_id.to_hex(),
             working_snapshot: Some(working_snapshot.to_hex()),
             message,
-        })?;
+        };
+        restore::transition(
+            &store,
+            "merge",
+            (&ours_id, &working_snapshot),
+            &files,
+            restore::End::MergeStarted,
+            || repo::write_merge_state_record(&state),
+        )?;
 
         let listed = display_paths(&paths);
         return Err(io::Error::other(format!(
@@ -3618,8 +3887,7 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
         "merge",
         None,
     )?;
-    restore_worktree_to_snapshot(&store, &ours_id, &result_snapshot)?;
-    repo::publish_prepared(prepared)?;
+    restore::switch(&store, "merge", &ours_id, &result_snapshot, prepared)?;
 
     let (changes, total) = diff_json(&change.diff);
 
@@ -3653,9 +3921,6 @@ fn merge_lane_output(selector: &str) -> io::Result<CommandOutput> {
     })
 }
 
-/// File contents by workspace-relative path.
-type Contents = BTreeMap<PathBuf, Vec<u8>>;
-
 /// Returns the sorted conflicted paths of `merge_result` and the content to
 /// write for them into a working tree that has the clean merged changes.
 ///
@@ -3664,7 +3929,7 @@ type Contents = BTreeMap<PathBuf, Vec<u8>>;
 fn conflict_files(
     store: &FileObjectStore,
     merge_result: &sorrel_core::MergeResult,
-) -> io::Result<(Vec<String>, Contents)> {
+) -> io::Result<(Vec<String>, restore::Contents)> {
     let base_files = to_io(read_snapshot_files(store, &merge_result.base_snapshot))?;
     let ours_files = to_io(read_snapshot_files(store, &merge_result.ours_snapshot))?;
     let theirs_files = to_io(read_snapshot_files(store, &merge_result.theirs_snapshot))?;
@@ -3707,16 +3972,6 @@ fn conflict_files(
     Ok((paths, files))
 }
 
-/// Writes `bytes` to a repo-relative working-tree path, creating parents.
-fn write_worktree_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, bytes)
-}
-
 /// Returns true when the working tree differs from `base_snapshot`.
 fn worktree_is_dirty(
     store: &FileObjectStore,
@@ -3726,193 +3981,6 @@ fn worktree_is_dirty(
     let current = materialize_worktree(store, repo_id, None, &[], None)?;
     let diff = to_io(snapshot_diff(store, base_snapshot, &current))?;
     Ok(!diff.is_empty())
-}
-
-/// Restores `target` into the working tree, deleting paths that exist in
-/// `current` but not in `target`. Never modifies `.sorrel/`.
-fn restore_worktree_to_snapshot(
-    store: &FileObjectStore,
-    current: &ObjectId,
-    target: &ObjectId,
-) -> io::Result<()> {
-    if let Some(layout) = workspace::current() {
-        workspace::validate_snapshot_secrets(layout, store, target)?;
-    }
-    replace_worktree(store, current, target)
-}
-
-/// [`restore_worktree_to_snapshot`] after the caller checked for secrets.
-fn replace_worktree(
-    store: &FileObjectStore,
-    current: &ObjectId,
-    target: &ObjectId,
-) -> io::Result<()> {
-    // Validate the complete object graph before removing any existing file.
-    let current_paths = to_io(validate_snapshot_restore(store, current))?;
-    let target_paths = to_io(validate_snapshot_restore(store, target))?;
-    let current_files = to_io(read_snapshot_files(store, current))?;
-    let target_files = to_io(read_snapshot_files(store, target))?;
-    let removed: std::collections::BTreeSet<_> = current_files
-        .keys()
-        .filter(|path| !target_files.contains_key(*path))
-        .cloned()
-        .collect();
-    let mut replaced_directories = Vec::new();
-    for path in current_files.keys().chain(target_paths.iter()) {
-        for ancestor in path.ancestors().filter(|path| !path.as_os_str().is_empty()) {
-            match fs::symlink_metadata(ancestor) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return Err(io::Error::other(format!(
-                        "refusing to restore through symlink {}",
-                        repo::display_path(ancestor)
-                    )));
-                }
-                Ok(metadata)
-                    if !metadata.is_dir() && ancestor != path && !removed.contains(ancestor) =>
-                {
-                    return Err(io::Error::other(format!(
-                        "restore path is blocked by {}",
-                        repo::display_path(ancestor)
-                    )));
-                }
-                Ok(metadata)
-                    if ancestor == path
-                        && target_paths.contains(path)
-                        && !target_files.contains_key(path)
-                        && !metadata.is_dir()
-                        && !removed.contains(path) =>
-                {
-                    return Err(io::Error::other(format!(
-                        "restore directory is blocked by an untracked or ignored path: {}",
-                        repo::display_path(path)
-                    )));
-                }
-                Ok(metadata)
-                    if ancestor == path
-                        && current_files.contains_key(path)
-                        && !metadata.is_file() =>
-                {
-                    return Err(io::Error::other(format!(
-                        "tracked file is blocked by {}",
-                        repo::display_path(path)
-                    )));
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    for path in target_files.keys() {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_dir() => {
-                validate_directory_replacement(path, &removed, &current_paths)?;
-                replaced_directories.push(path.clone());
-            }
-            Ok(metadata) if !metadata.is_file() || !current_files.contains_key(path) => {
-                return Err(io::Error::other(format!(
-                    "restore would overwrite an untracked or ignored path: {}",
-                    repo::display_path(path)
-                )));
-            }
-            Ok(metadata) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if metadata.nlink() > 1 {
-                        return Err(io::Error::other(format!(
-                            "restore would modify a hard-linked file: {}",
-                            repo::display_path(path)
-                        )));
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = metadata;
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    for path in current_files.keys() {
-        if !target_files.contains_key(path) {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-            remove_empty_parent_dirs(path)?;
-        }
-    }
-
-    for path in replaced_directories {
-        remove_empty_directory_tree(&path)?;
-    }
-
-    to_io(restore_snapshot_to_directory(store, target, Path::new(".")))?;
-    Ok(())
-}
-
-fn validate_directory_replacement(
-    path: &Path,
-    removed: &std::collections::BTreeSet<PathBuf>,
-    current_paths: &std::collections::BTreeSet<PathBuf>,
-) -> io::Result<()> {
-    // Empty untracked directories carry local state too.
-    if !current_paths.contains(path) {
-        return Err(io::Error::other(format!(
-            "restore would overwrite an untracked or ignored path: {}",
-            repo::display_path(path)
-        )));
-    }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let child = entry.path();
-        if entry.file_type()?.is_dir() {
-            validate_directory_replacement(&child, removed, current_paths)?;
-        } else if !entry.file_type()?.is_file() || !removed.contains(&child) {
-            return Err(io::Error::other(format!(
-                "restore would overwrite an untracked or ignored path: {}",
-                repo::display_path(&child)
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn remove_empty_directory_tree(path: &Path) -> io::Result<()> {
-    if !path.exists() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(path)? {
-        remove_empty_directory_tree(&entry?.path())?;
-    }
-    fs::remove_dir(path)
-}
-
-/// Removes empty parent directories of `path` up to (but not including) `.`.
-fn remove_empty_parent_dirs(path: &Path) -> io::Result<()> {
-    let mut current = path.parent();
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir == Path::new(".") {
-            break;
-        }
-        match fs::remove_dir(dir) {
-            Ok(()) => current = dir.parent(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
-            // Directory not empty or not removable — stop walking up.
-            Err(_) => break,
-        }
-    }
-    Ok(())
 }
 
 fn slice_create_output(args: SliceCreateArgs) -> io::Result<CommandOutput> {
@@ -4428,6 +4496,12 @@ fn pull_output(args: PullArgs) -> io::Result<CommandOutput> {
     let after_snapshot = parse_object_id_hex(&result.snapshot)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     if before_snapshot != after_snapshot {
+        // The download can take a while, and nobody has to stop working for it.
+        if worktree_is_dirty(&store, &repo_id, &before_snapshot)? {
+            return Err(io::Error::other(
+                "files changed while pulling; record them and pull again",
+            ));
+        }
         let prepared = repo::prepare_head_transition(
             &repo::Head {
                 lane: before.lane,
@@ -4437,8 +4511,7 @@ fn pull_output(args: PullArgs) -> io::Result<CommandOutput> {
             "pull",
             None,
         )?;
-        restore_worktree_to_snapshot(&store, &before_snapshot, &after_snapshot)?;
-        repo::publish_prepared(prepared)?;
+        restore::switch(&store, "pull", &before_snapshot, &after_snapshot, prepared)?;
     }
 
     Ok(CommandOutput {
@@ -4529,60 +4602,6 @@ fn head_snapshot_id(head: &repo::Head) -> io::Result<Option<ObjectId>> {
         .parse::<ObjectId>()
         .map_err(|error| io::Error::other(format!("invalid HEAD snapshot id: {error}")))?;
     Ok(Some(id))
-}
-
-/// Preview objects never enter the durable store or change its object schema.
-struct StatusPreview<'a> {
-    durable: &'a FileObjectStore,
-    scratch: FileObjectStore,
-    directory: tempfile::TempDir,
-}
-
-impl<'a> StatusPreview<'a> {
-    fn new(durable: &'a FileObjectStore) -> io::Result<Self> {
-        let temporary = repo::sorrel_dir().join("tmp");
-        if !fs::symlink_metadata(&temporary)?.file_type().is_dir() {
-            return Err(io::Error::other(
-                "workspace temporary path must be a directory, not a symlink",
-            ));
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("status-")
-            .tempdir_in(temporary)?;
-        let scratch = to_io(FileObjectStore::new(directory.path()))?;
-        Ok(Self {
-            durable,
-            scratch,
-            directory,
-        })
-    }
-
-    fn close(self) -> io::Result<()> {
-        self.directory.close()
-    }
-}
-
-impl ObjectStore for StatusPreview<'_> {
-    fn read(&self, id: &ObjectId) -> ObjectStoreResult<Vec<u8>> {
-        match self.durable.read(id) {
-            Err(ObjectStoreError::NotFound(_)) => self.scratch.read(id),
-            result => result,
-        }
-    }
-
-    fn write(&self, bytes: &[u8]) -> ObjectStoreResult<ObjectId> {
-        let id = ObjectId::for_bytes(bytes);
-        if self.durable.has(&id)? {
-            self.durable.read(&id)?;
-            Ok(id)
-        } else {
-            self.scratch.write(bytes)
-        }
-    }
-
-    fn has(&self, id: &ObjectId) -> ObjectStoreResult<bool> {
-        Ok(self.durable.has(id)? || self.scratch.has(id)?)
-    }
 }
 
 /// Materializes the current working tree (excluding `.sorrel/`) into the object

@@ -271,7 +271,7 @@ fn first_import_refused_by_restore_keeps_workspace_and_can_retry() {
 
 #[cfg(unix)]
 #[test]
-fn first_import_keeps_workspace_once_restore_changed_files() {
+fn a_first_import_that_cannot_write_a_file_puts_the_others_back() {
     use std::os::unix::fs::PermissionsExt;
 
     let source = make_git_repo();
@@ -294,19 +294,11 @@ fn first_import_keeps_workspace_once_restore_changed_files() {
     // Restore writes readme.txt and note.txt, then cannot write zlocked/inner.txt.
     import_fails(root, &["git", "import", source_arg]);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        std::fs::read(root.join("readme.txt")).unwrap(),
-        b"hello world\n"
-    );
-    // The workspace that describes those restored files stays for recovery.
+    assert_eq!(entries(root), [".sorrel", "zlocked"]);
     assert!(root.join(".sorrel/manifest.json").is_file());
     assert!(!root.join(".sorrel/git-map.json").exists());
 
-    // Restored files are untracked against the still-empty HEAD, so restore
-    // refuses to overwrite them until they are moved aside.
-    import_fails(root, &["git", "import", source_arg, "--force"]);
-    std::fs::remove_file(root.join("readme.txt")).unwrap();
-    std::fs::remove_file(root.join("note.txt")).unwrap();
+    // The empty directory is not recorded, so it counts as a change.
     let imported = command_json(root, &["git", "import", source_arg, "--force", "--json"]);
     assert_eq!(imported["createdWorkspace"], false);
     assert_eq!(
