@@ -86,15 +86,35 @@ pub fn lane_submit(
         source_snapshot,
         target_lane,
         None,
+    )
+}
+
+/// Submit a review with an immutable target snapshot for comparison.
+pub fn lane_submit_with_target_snapshot(
+    remote: &Remote,
+    project_id: &str,
+    title: &str,
+    source_lane: &str,
+    source_snapshot: &str,
+    target_lane: &str,
+    target_snapshot: Option<&str>,
+) -> io::Result<LaneSubmitResult> {
+    lane_submit_against(
+        remote,
+        project_id,
+        title,
+        source_lane,
+        source_snapshot,
+        target_lane,
+        target_snapshot,
         false,
     )
 }
 
-/// Submit a review with an immutable target snapshot for comparison. With
-/// `exact_target`, an open proposal that compares with another state of the
+/// Like [`lane_submit_with_target_snapshot`]. With `exact_target`, an open proposal that compares with another state of the
 /// target lane is not reused.
 #[allow(clippy::too_many_arguments)]
-pub fn lane_submit_with_target_snapshot(
+pub fn lane_submit_against(
     remote: &Remote,
     project_id: &str,
     title: &str,

@@ -379,12 +379,12 @@ pub fn record_selected_paths(
 /// Records what a directory with a copy of only the `files` of `base` holds now,
 /// over `base`. The configuration of the workspace at `root` says what is ignored
 /// or protected, since the copy need not have it. `excluded` are names at the top
-/// of the directory that do not belong to the copy. Nothing gets into `store` before
-/// all of it is checked; until then it is in `observed`, a preview over `store`.
+/// of the directory that do not belong to the copy. Use a preview as `store`, and
+/// [`copy_snapshot`] once the result is good: this writes contents before all is
+/// checked.
 #[allow(clippy::too_many_arguments)]
 pub fn record_copied_files(
     store: &impl ObjectStore,
-    observed: &impl ObjectStore,
     root: impl AsRef<Path>,
     base: &ObjectId,
     files: &BTreeSet<PathBuf>,
@@ -422,7 +422,7 @@ pub fn record_copied_files(
         .map(std::ffi::OsString::from)
         .collect();
     let tree = write_tree_from_dir(
-        observed,
+        store,
         directory,
         Path::new(""),
         &excluded,
@@ -432,8 +432,10 @@ pub fn record_copied_files(
     )?;
     refuse_unrecordable(std::mem::take(&mut selection.unrecordable))?;
     let mut found = BTreeSet::new();
-    collect_tracked(observed, &tree.id, &mut found, &mut BTreeSet::new())?;
-    for path in found.difference(files) {
+    let mut found_directories = BTreeSet::new();
+    collect_tracked(store, &tree.id, &mut found, &mut found_directories)?;
+    let new_directories = found_directories.difference(&recorded_directories);
+    for path in found.difference(files).chain(new_directories.clone()) {
         // Whoever made it could not know what it replaces.
         let replaces = recorded_directories.contains(path)
             || path
@@ -446,14 +448,27 @@ pub fn record_copied_files(
             ));
         }
     }
-    let current = write_snapshot(observed, tree.id, options.clone())?.id;
-    let selectors = files.union(&found).cloned().collect();
-    let checked = options.clone();
-    let result = record_selected_paths(observed, observed, base, &current, &selectors, checked)?.id;
-    crate::validate_snapshot_restore(observed, &result)?;
+    // A directory is gone if the copy had all that is in it.
+    let had: BTreeSet<_> = files.iter().flat_map(|path| path.ancestors()).collect();
+    let is_gone = |directory: &&Path| {
+        !directory.as_os_str().is_empty()
+            && !found_directories.contains(*directory)
+            && recorded
+                .iter()
+                .chain(&recorded_directories)
+                .all(|path| !path.starts_with(directory) || had.contains(path.as_path()))
+    };
+    let selectors = files
+        .union(&found)
+        .chain(new_directories)
+        .cloned()
+        .chain(had.iter().copied().filter(is_gone).map(Path::to_owned))
+        .collect();
+    let current = write_snapshot(store, tree.id, options.clone())?.id;
+    let result = record_selected_paths(store, store, base, &current, &selectors, options)?;
     // Configuration from the copy can name files that the copy does not have.
-    validate_workspace_snapshot_secrets_at(observed, &root, &result, secret_registry)?;
-    record_selected_paths(store, observed, base, &current, &selectors, options)
+    validate_workspace_snapshot_secrets_at(store, &root, &result.id, secret_registry)?;
+    Ok(result)
 }
 
 fn select_entries(
@@ -477,6 +492,17 @@ fn select_entries(
         }
     }
     Ok(selected)
+}
+
+/// Copies a snapshot whose parents `to` has.
+pub fn copy_snapshot(
+    from: &impl ObjectStore,
+    to: &impl ObjectStore,
+    snapshot: &ObjectId,
+) -> SnapshotResult<()> {
+    copy_tree(from, to, &read_snapshot(from, snapshot)?.root_tree.id)?;
+    to.write(&from.read(snapshot)?)?;
+    Ok(())
 }
 
 /// Copies a tree and what it holds, contents before what refers to them.

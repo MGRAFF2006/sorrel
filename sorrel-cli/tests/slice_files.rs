@@ -234,7 +234,7 @@ fn a_slice_does_not_replace_what_it_did_not_have() {
     let files = report["files"].as_array_mut().unwrap();
     files.push(json!("src/other.ts"));
     fs::write(&path, report.to_string()).unwrap();
-    fail(root, &RECORD, "was changed");
+    fail(root, &RECORD, "not the one it was made with");
     // Another layout says the same.
     let report: Value = serde_json::from_slice(&original).unwrap();
     fs::write(&path, report.to_string()).unwrap();
@@ -267,7 +267,7 @@ fn secrets_that_a_slice_names_itself_are_not_recorded() {
     let recorded = ok(root, &RECORD);
     assert_eq!(
         recorded["change"]["diff"]["added"],
-        json!(["sorrel.secrets.yml"])
+        json!(["private", "sorrel.secrets.yml"])
     );
     let mut open = vec![root.join(".sorrel")];
     while let Some(path) = open.pop() {
@@ -320,7 +320,7 @@ fn the_report_of_another_slice_does_not_count() {
         context.join("sorrel-slice.json"),
     )
     .unwrap();
-    fail(root, &RECORD, "was changed");
+    fail(root, &RECORD, "not the one it was made with");
 
     // Nor does the one of a slice that was there before.
     let larger = dir.path().join("larger");
@@ -335,7 +335,7 @@ fn the_report_of_another_slice_does_not_count() {
     let record = ["slice", "record", "../larger", "-m", "smaller"];
     fail(root, &record, "no changes");
     fs::write(larger.join("sorrel-slice.json"), report).unwrap();
-    fail(root, &record, "was changed");
+    fail(root, &record, "not the one it was made with");
 }
 
 #[test]
@@ -357,7 +357,11 @@ fn secrets_that_the_workspace_keeps_in_a_slice_are_not_recorded() {
     )
     .unwrap();
     let recorded = ok(root, &RECORD);
-    assert_eq!(recorded["change"]["diff"]["added"], json!(["new.txt"]));
+    // The directory without its files, as for any change.
+    assert_eq!(
+        recorded["change"]["diff"]["added"],
+        json!(["new.txt", "private"])
+    );
 }
 
 /// The lane could not be used otherwise.
@@ -378,4 +382,79 @@ fn a_slice_cannot_declare_a_recorded_file_secret() {
     fail(root, &RECORD, ".sorrel.");
     let lanes = ok(root, &["lane", "list"]);
     assert_eq!(lanes["objects"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn directories_of_a_slice_come_back_as_they_are() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    for path in [
+        "app/lib/a.ts",
+        "app/kept/a.ts",
+        "app/kept/b.ts",
+        "app/emptied/a.ts",
+    ] {
+        fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+        fs::write(root.join(path), "").unwrap();
+    }
+    ok(root, &["change", "create", "-m", "more"]);
+    let files = [
+        INDEX,
+        ("lib/a.ts", ""),
+        ("kept/a.ts", ""),
+        ("emptied/a.ts", ""),
+    ];
+    fs::write(dir.path().join("slice.json"), manifest(&files).to_string()).unwrap();
+    let mut args = vec!["slice", "materialize", "../slice.json", "../context"];
+    args.extend(["--project-root", "app"]);
+    ok(root, &args);
+    let app = dir.path().join("context/app");
+    fs::rename(app.join("lib"), app.join("library")).unwrap();
+    // The slice did not have all of this one.
+    fs::remove_dir_all(app.join("kept")).unwrap();
+    fs::remove_file(app.join("emptied/a.ts")).unwrap();
+    fs::create_dir_all(app.join("new/empty")).unwrap();
+    ok(root, &RECORD);
+    ok(root, &["merge", "context"]);
+    let app = root.join("app");
+    assert!(!app.join("lib").exists());
+    assert!(app.join("library/a.ts").is_file());
+    assert!(!app.join("kept/a.ts").exists());
+    assert!(app.join("kept/b.ts").is_file());
+    assert!(app.join("emptied").is_dir() && !app.join("emptied/a.ts").exists());
+    assert!(app.join("new/empty").is_dir());
+}
+
+#[test]
+fn an_unchanged_slice_leaves_nothing_behind() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    materialized(&dir);
+    let objects = || {
+        let mut found = Vec::new();
+        let mut open = vec![root.join(".sorrel/objects")];
+        while let Some(path) = open.pop() {
+            if path.is_dir() {
+                open.extend(
+                    fs::read_dir(path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+            } else {
+                found.push(path);
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = objects();
+    assert!(!before.is_empty());
+    fail(root, &RECORD, "no changes");
+    assert_eq!(objects(), before);
+    fs::rename(dir.path().join("context"), dir.path().join("moved")).unwrap();
+    fail(
+        root,
+        &["slice", "record", "../moved", "-m", "x"],
+        "move it back",
+    );
 }

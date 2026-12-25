@@ -1,11 +1,12 @@
 //! `sorrel slice materialize`: the recorded files of a slice in a directory of
 //! their own, for a reader that needs no more than these.
 
-use crate::{preview::StatusPreview, repo, stack, workspace, CommandOutput};
+use crate::{preview::StatusPreview, repo, restore, stack, workspace, CommandOutput};
 use clap::Args;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use sorrel_core::{copy_snapshot, snapshot_diff, validate_snapshot_restore};
 use sorrel_core::{
     copy_snapshot_files, create_change, parse_object_id_hex, read_snapshot_files,
     record_copied_files, restore_snapshot_to_directory, validate_copied_paths_secrets,
@@ -281,12 +282,16 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     let entry = repo::registry_dir(REPORTS_DIR).join(format!("{}.json", place(&directory)));
     let given_out: Value = match fs::read(entry) {
         Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Value::Null,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid(format!(
+                "this repository has not made a slice at {shown}; if it was moved, move it back, otherwise make a new one and copy the changes there"
+            )))
+        }
         Err(error) => return Err(error),
     };
     if given_out["report"] != found {
         return Err(invalid(format!(
-            "{REPORT_FILE} was changed, or {shown} is not where this repository made it; put both back as they were"
+            "{REPORT_FILE} in {shown} is not the one it was made with; put that back"
         )));
     }
     let name = match &args.name {
@@ -322,7 +327,6 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base)];
     let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
     let result = record_copied_files(
-        &store,
         &preview,
         ".",
         &base,
@@ -334,6 +338,15 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     )
     .map_err(io::Error::other)?
     .id;
+    let paths = validate_snapshot_restore(&preview, &result).map_err(io::Error::other)?;
+    restore::check_names(&paths)?;
+    let diff = snapshot_diff(&preview, &base, &result).map_err(io::Error::other)?;
+    if diff.is_empty() {
+        return Err(io::Error::other(format!(
+            "{shown} has no changes to record"
+        )));
+    }
+    copy_snapshot(&preview, &store, &result).map_err(io::Error::other)?;
     preview.close()?;
     let change = create_change(
         &store,
@@ -342,11 +355,6 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
         ChangeOptions::new(Principal::system(), args.message.clone()),
     )
     .map_err(io::Error::other)?;
-    if change.diff.is_empty() {
-        return Err(io::Error::other(format!(
-            "{shown} has no changes to record"
-        )));
-    }
     let change_id = change.id.to_hex();
     let entry = repo::ChangesIndexEntry {
         snapshot: result.to_hex(),

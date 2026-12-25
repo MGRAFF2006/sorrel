@@ -2642,7 +2642,7 @@ fn submit_lane(
     let title = args
         .title
         .unwrap_or_else(|| format!("Submit {}", repo::lane_display_name(source_lane)));
-    let result = hub::lane_submit_with_target_snapshot(
+    let result = hub::lane_submit_against(
         &remote,
         &project_id,
         &title,
