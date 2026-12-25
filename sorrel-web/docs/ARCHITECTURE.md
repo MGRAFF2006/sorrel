@@ -363,6 +363,8 @@ missing input. Human output includes redacted streams and a saved-log hint;
 streaming to the Hub is not implemented.
 
 Slices compute deterministic TS/JS dependency closures for focused context.
+`sorrel slice materialize` copies such a closure from a snapshot to a separate
+directory, after comparing the manifest's file digests, and reports what is missing.
 The agent package persists registrations and leased advisory path claims. New
 claims default to 15 minutes; heartbeat renews active claims and release is
 owner-specific and idempotent. Expired claims leave the active view and

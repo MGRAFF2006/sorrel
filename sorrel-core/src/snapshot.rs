@@ -647,6 +647,51 @@ pub fn read_snapshot_files(
     Ok(files)
 }
 
+/// Writes a snapshot to `target` that has only these files of `source`, all of
+/// which `source` must have.
+pub fn copy_snapshot_files(
+    store: &impl ObjectStore,
+    source: &ObjectId,
+    paths: &BTreeSet<PathBuf>,
+    target: &impl ObjectStore,
+    options: SnapshotOptions,
+) -> SnapshotResult<Snapshot> {
+    fn copy(
+        store: &impl ObjectStore,
+        tree: &ObjectId,
+        target: &impl ObjectStore,
+        missing: &mut BTreeSet<PathBuf>,
+    ) -> SnapshotResult<Tree> {
+        let mut entries = Vec::new();
+        for mut entry in read_tree(store, tree)?.entries {
+            match entry.entry_type {
+                EntryType::Directory
+                    if missing.iter().any(|path| path.starts_with(&entry.path)) =>
+                {
+                    let copied = copy(store, &entry.object.id, target, missing)?;
+                    if copied.entries.is_empty() {
+                        continue;
+                    }
+                    entry.object.id = copied.id;
+                }
+                EntryType::File if missing.remove(&entry.path) => {
+                    write_blob(target, &read_blob(store, &entry.object.id)?.content)?;
+                }
+                _ => continue,
+            }
+            entries.push(entry);
+        }
+        write_tree(target, entries)
+    }
+    let mut missing = paths.clone();
+    let root = read_snapshot(store, source)?.root_tree.id;
+    let tree = copy(store, &root, target, &mut missing)?;
+    if let Some(path) = missing.pop_first() {
+        return Err(SnapshotError::InvalidPath { path });
+    }
+    write_snapshot(target, tree.id, options)
+}
+
 /// Writes a snapshot that differs from `source` only in the contents of these
 /// files, which `source` must have. They keep their modes.
 pub fn replace_snapshot_files(

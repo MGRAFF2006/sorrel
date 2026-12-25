@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
@@ -100,6 +101,11 @@ test("creates deterministic dependency closure manifests", () => {
     "src/types.ts",
     "tsconfig.json"
   ]);
+  assert.deepEqual(Object.keys(manifest.fileDigests), manifest.includedFiles);
+  assert.equal(
+    manifest.fileDigests["src/index.ts"],
+    createHash("sha256").update(fs.readFileSync(path.join(basicFixture, "src/index.ts"))).digest("hex")
+  );
   assert.deepEqual(manifest.excludedFiles, [
     {
       path: "shared/math.ts",

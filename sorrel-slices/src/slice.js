@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -84,6 +85,7 @@ export function createSliceManifest(options) {
     queueFile(metadata.path, included, queued);
   }
 
+  const includedFiles = sortStrings([...included]);
   return {
     schemaVersion: "sorrel.slices.manifest.v0",
     kind: "SliceManifest",
@@ -92,12 +94,17 @@ export function createSliceManifest(options) {
     entrypoints: sortStrings(entrypoints),
     includePatterns,
     excludePatterns,
-    includedFiles: sortStrings([...included]),
+    includedFiles,
+    fileDigests: Object.fromEntries(includedFiles.map((file) => [file, digest(path.join(projectRoot, file))])),
     excludedFiles: sortObjects([...excluded.values()], ["path", "reason", "pattern"]),
     unresolvedImports: sortObjects([...unresolved.values()], ["from", "specifier", "reason"]),
     detectedPackageMetadata: packageMetadata,
     suggestedTargetRepoName: suggestTargetRepoName(projectRoot, entrypoints, packageMetadata)
   };
+}
+
+function digest(file) {
+  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
 export function parseImports(source) {

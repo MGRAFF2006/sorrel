@@ -492,6 +492,8 @@ struct LaneSubmitArgs {
 enum SliceCommand {
     /// Create a Slice manifest.
     Create(SliceCreateArgs),
+    /// Copy the recorded files of a `sorrel-slices` manifest to a new directory.
+    Materialize(sorrel_cli::slice_files::SliceMaterializeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -1035,6 +1037,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
         },
         Commands::Slice { command } => match command {
             SliceCommand::Create(args) => slice_create_output(args),
+            SliceCommand::Materialize(args) => sorrel_cli::slice_files::materialize(&args),
         },
         Commands::Workflow { command } => match command {
             WorkflowCommand::Validate(args) => Ok(workflow_cmd::workflow_validate_output(args)),

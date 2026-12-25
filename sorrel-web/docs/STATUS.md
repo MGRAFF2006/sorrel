@@ -217,7 +217,7 @@ actual native grants. Authority-chain signatures remain unverified.
 | `sorrel-cli` | Local VCS CLI | Active |
 | `sorrel-vault` | Secrets | Active |
 | `sorrel-runners` | Workflows | Active |
-| `sorrel-slices` | Slice manifests | Active (prototype) |
+| `sorrel-slices` | Slice manifests, copied out of a snapshot by `sorrel slice materialize` | Active (prototype) |
 | `sorrel-hub` | Hub API | Active (collaboration + sync + capabilities/AuthAdapter; release container) |
 | `sorrel-hub-ui` | Shared Solid Hub UI | Active (repository, work, review, Inbox, identity surfaces) |
 | `sorrel-hub-desktop` | Native Tauri host for Hub UI | Active (local-Hub companion) |
@@ -240,6 +240,6 @@ dependencies and workspace Cargo commands from the repo root.
 2. Add authenticated remote agent coordination.
 3. Validate operator-wired trusted proposal test reporters in a credentialed pilot;
    expand conflict resolution and distributed storage only with evidence.
-4. Add materialized context slices.
+4. Integrate stacked reviews in order on the Hub and bring changes in slices back.
 5. Add migrations, quotas, self-service access, workflow logs on the Hub
    and native remote-Hub integration as pilot use establishes priorities.

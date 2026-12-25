@@ -66,7 +66,7 @@ pub use policy::{
 };
 pub use restore::{record_originals, undo_restore, Original, Originals, UndoneRestore};
 pub use snapshot::{
-    materialize_snapshot, materialize_snapshot_excluding,
+    copy_snapshot_files, materialize_snapshot, materialize_snapshot_excluding,
     materialize_snapshot_excluding_with_stat_cache, materialize_snapshot_with_stat_cache,
     read_blob, read_snapshot, read_snapshot_files, read_tree, replace_file, replace_snapshot_files,
     restore_snapshot_replacing, restore_snapshot_to_directory, validate_snapshot_restore,

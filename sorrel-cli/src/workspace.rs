@@ -495,7 +495,7 @@ pub fn list() -> io::Result<Value> {
 }
 
 /// The canonical path of a directory to create or move to.
-fn new_root(destination: &Path) -> io::Result<PathBuf> {
+pub(crate) fn new_root(destination: &Path) -> io::Result<PathBuf> {
     let name = destination
         .file_name()
         .filter(|name| *name != "." && *name != "..")
@@ -518,7 +518,7 @@ fn overlaps(workspaces: &BTreeMap<String, Binding>, root: &Path) -> bool {
 }
 
 /// The outer repository would record the files, secrets included, as its own.
-fn refuse_nested(root: &Path) -> io::Result<()> {
+pub(crate) fn refuse_nested(root: &Path) -> io::Result<()> {
     match repo::workspace_above(root)? {
         None => Ok(()),
         Some(outer) => Err(io::Error::other(format!(

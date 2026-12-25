@@ -1,0 +1,123 @@
+//! Recorded files of a slice in a directory of their own.
+
+use std::{fs, path::Path, process::Command};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+fn sorrel(root: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+        .current_dir(root)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap()
+}
+
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let output = sorrel(root, args);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args:?}: {error}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn fail(root: &Path, args: &[&str], reason: &str) {
+    let output = sorrel(root, args);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{args:?}");
+    assert!(error.contains(reason), "{error}");
+}
+
+/// A workspace `repo` in a directory that has room for others.
+fn workspace() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("app/src")).unwrap();
+    ok(&root, &["init"]);
+    fs::write(root.join("app/src/index.ts"), "import './dep';\n").unwrap();
+    fs::write(root.join("app/src/dep.ts"), "export {};\n").unwrap();
+    fs::write(root.join("app/src/other.ts"), "secret plans\n").unwrap();
+    ok(&root, &["change", "create", "-m", "app"]);
+    dir
+}
+
+fn manifest(files: &[(&str, &str)]) -> Value {
+    let digests: Value = files
+        .iter()
+        .map(|(path, text)| {
+            let digest = format!("{:x}", Sha256::digest(text));
+            ((*path).to_owned(), json!(digest))
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    json!({
+        "schemaVersion": "sorrel.slices.manifest.v0",
+        "entrypoints": ["src/index.ts"],
+        "includedFiles": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        "fileDigests": digests,
+        "excludedFiles": [],
+        "unresolvedImports": [
+            {"from": "src/index.ts", "specifier": "react", "reason": "external_package"}
+        ],
+    })
+}
+
+const INDEX: (&str, &str) = ("src/index.ts", "import './dep';\n");
+const DEP: (&str, &str) = ("src/dep.ts", "export {};\n");
+
+#[test]
+fn a_slice_has_its_recorded_files_and_says_what_is_missing() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let path = dir.path().join("slice.json");
+    fs::write(&path, manifest(&[INDEX, DEP]).to_string()).unwrap();
+    // What is not recorded is not in the slice.
+    fs::write(root.join("app/src/dep.ts"), "unrecorded\n").unwrap();
+    let args = [
+        "slice",
+        "materialize",
+        "../slice.json",
+        "../context",
+        "--project-root",
+        "./app",
+    ];
+    let made = ok(root, &args);
+    let context = dir.path().join("context");
+    let read = |path: &str| fs::read_to_string(context.join(path)).unwrap();
+    assert_eq!(read("app/src/dep.ts"), DEP.1);
+    assert_eq!(read("app/src/index.ts"), INDEX.1);
+    assert!(!context.join("app/src/other.ts").exists());
+    let report: Value = serde_json::from_str(&read("sorrel-slice.json")).unwrap();
+    assert_eq!(report, made["slice"]);
+    assert_eq!(report["projectRoot"], "app");
+    assert_eq!(report["unresolvedImports"][0]["specifier"], "react");
+    let lanes = ok(root, &["lane", "list"]);
+    assert_eq!(report["snapshot"], lanes["objects"][0]["headSnapshot"]["id"]);
+    fail(root, &args, "exists already");
+}
+
+#[test]
+fn a_manifest_that_does_not_fit_is_refused() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let path = dir.path().join("slice.json");
+    let mut args = vec!["slice", "materialize", "../slice.json", "../context"];
+    args.extend(["--project-root", "app"]);
+    for (manifest, reason) in [
+        (
+            manifest(&[INDEX, ("src/dep.ts", "older")]),
+            "another version",
+        ),
+        (manifest(&[INDEX, ("src/gone.ts", "")]), "app/src/gone.ts"),
+        (manifest(&[INDEX, ("../../x", "")]), "not a path inside"),
+        (json!({"kind": "Slice"}), "no slice manifest"),
+    ] {
+        fs::write(&path, manifest.to_string()).unwrap();
+        fail(root, &args, reason);
+    }
+    fs::write(&path, manifest(&[INDEX, DEP]).to_string()).unwrap();
+    args[3] = "inside";
+    fail(root, &args, "inside another Sorrel workspace");
+    assert!(!dir.path().join("context").exists() && !root.join("inside").exists());
+}

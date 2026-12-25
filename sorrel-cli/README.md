@@ -359,6 +359,25 @@ side and does not integrate them in order: integrate the lowest first.
 `stack create`, `stack list` and `stack show` work on named points in history and
 have nothing to do with stacked lanes.
 
+## A slice as context
+
+An agent that works on one part of a TypeScript or JavaScript project may need no
+more than the files this part imports. `sorrel-slices` finds them, and
+`slice materialize` copies them out of a recorded snapshot:
+
+```sh
+node sorrel-slices/src/index.js --project-root packages/app \
+  --entrypoint src/index.ts --out ../app-slice.json
+sorrel slice materialize ../app-slice.json ../app-context --project-root packages/app
+```
+
+The new directory holds the files at their paths in the workspace, and
+`sorrel-slice.json` with the snapshot, the files, the imports that were not
+resolved and what the patterns left out. A manifest made for other contents than
+the snapshot has is refused, because these could import other files; `--snapshot`
+takes another snapshot than the last recorded one. The directory is a copy to read:
+it is no workspace, and changes there do not come back.
+
 ## Tools for agents (MCP)
 
 `sorrel mcp` offers everyday commands as tools of the
