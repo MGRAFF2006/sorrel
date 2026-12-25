@@ -546,3 +546,83 @@ test('a descendant repository symlink cannot read or mutate another actual Hub d
   assert.equal((await fetch(`${ready.url}/healthz`)).status, 200);
   assert.equal(f.store.getProposal('proposal').status, 'open');
 });
+
+const reviewWith = f => ({
+  async submit(fields = {}) {
+    const result = await f.call('/collaboration/lane-submit', { projectId: 'project', syncRepoId: 'repo_test', title: 'Submitted',
+      sourceLane: 'lane_feature', targetLane: 'lane_main', sourceSnapshot: f.ids.source, targetSnapshot: f.ids.base, ...fields });
+    assert.equal(result.status, 201, JSON.stringify(result));
+    return `/admin/proposals/${result.data.id}`;
+  },
+  async ready(endpoint) {
+    const prepared = await f.call(`${endpoint}/integration`, {});
+    assert.equal(prepared.status, 201, JSON.stringify(prepared));
+    const b = prepared.data.binding;
+    assert.equal((await f.call(`${endpoint}/approvals`, { bindingId: b.id, candidateSnapshot: b.candidateSnapshot }, 'reviewer')).status, 201);
+    assert.equal((await f.call(`${endpoint}/check-reports`, { bindingId: b.id, candidateSnapshot: b.candidateSnapshot, sourceSnapshot: b.inputs.sourceSnapshot,
+      targetSnapshot: b.inputs.targetSnapshot, requirementsDigest: b.requirementsDigest, checkId: 'test', attempt: 1, runId: b.id, outcome: 'succeeded' }, 'ci')).status, 201);
+    return b;
+  },
+  integrate: (endpoint, b, key = 'submitted-1') => f.call(`${endpoint}/integrate`, { bindingId: b.id, expectedTargetSnapshot: b.inputs.targetSnapshot, idempotencyKey: key }),
+});
+const removeRef = (f, name) => fs.rmSync(path.join(f.data, 'repo_test/refs', encodeURIComponent(name)));
+
+test('a default submission integrates its snapshot into the ref the CLI publishes the default lane to', async t => {
+  const f = await fixture(t);
+  const review = reviewWith(f);
+  removeRef(f, 'main');
+  const endpoint = await review.submit();
+  const missing = await f.call(`${endpoint}/integration`, {});
+  assert.equal(missing.status, 409);
+  assert.match(missing.error.message, /target ref HEAD is missing/);
+  f.sync.setRef('repo_test', 'HEAD', f.ids.base);
+  let b = await review.ready(endpoint);
+  assert.deepEqual([b.inputs.sourceRef, b.inputs.sourceSnapshot, b.inputs.targetRef], ['lane_feature', f.ids.source, 'HEAD']);
+
+  // A ref for the lane replaces the submitted snapshot, even with the same content.
+  f.sync.setRef('repo_test', 'lane_feature', f.ids.source);
+  assert.ok((await f.call(`${endpoint}/integration`)).data.blockers.includes('superseded_source'));
+  assert.equal((await review.integrate(endpoint, b)).status, 409);
+  assert.equal(f.sync.getRef('repo_test', 'HEAD'), f.ids.base);
+  removeRef(f, 'lane_feature');
+
+  b = await review.ready(endpoint);
+  const result = await review.integrate(endpoint, b, 'submitted-2');
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.data.receipt.targetRef, 'HEAD');
+  assert.equal(f.sync.getRef('repo_test', 'HEAD'), b.candidateSnapshot);
+  assert.deepEqual(f.sync.listRefs('repo_test').map(ref => ref.name).sort(), ['HEAD', 'source']);
+});
+
+test('publication refuses a source ref that appears after the last evaluation', async t => {
+  const f = await fixture(t, { integrationFault: stage => { if (stage === 'journal') appear(); } });
+  const appear = () => fs.writeFileSync(path.join(f.data, 'repo_test/refs/lane_feature'),
+    JSON.stringify({ name: 'lane_feature', snapshot: f.ids.target, generation: 'new' }));
+  const review = reviewWith(f);
+  const endpoint = await review.submit();
+  const b = await review.ready(endpoint);
+  assert.notEqual((await review.integrate(endpoint, b)).status, 200);
+  assert.equal(f.sync.getRef('repo_test', 'main'), f.ids.base);
+});
+
+test('the default lane goes to the published ref, and nowhere if that is not clear', async t => {
+  const f = await fixture(t);
+  const review = reviewWith(f);
+  const endpoint = await review.submit();
+  assert.equal((await review.ready(endpoint)).inputs.targetRef, 'main');
+  f.sync.setRef('repo_test', 'HEAD', f.ids.base);
+  const unclear = await f.call(`${endpoint}/integration`, {});
+  assert.equal(unclear.status, 409);
+  assert.match(unclear.error.message, /HEAD or main.*targetLane and targetBranch/);
+  for (const ref of ['main', 'HEAD']) {
+    assert.equal((await f.call(endpoint, { targetLane: ref, targetBranch: ref }, 'author', 'PATCH')).status, 200);
+    assert.equal((await review.ready(endpoint)).inputs.targetRef, ref);
+  }
+  assert.equal((await review.ready(await review.submit({ sourceLane: 'lane_other', targetBranch: 'HEAD' }))).inputs.targetRef, 'HEAD');
+  // A lane below in a stack is no ref either, but not the default lane.
+  const stacked = await f.call(`${await review.submit({ targetLane: 'lane_below' })}/integration`, {});
+  assert.equal(stacked.status, 409);
+  assert.match(stacked.error.message, /target ref lane_below is missing/);
+  const other = await f.call(`${await review.submit({ sourceLane: 'lane_third', targetLane: 'lane_below', targetBranch: 'main' })}/integration`, {});
+  assert.match(other.error.message, /same canonical ref/);
+});

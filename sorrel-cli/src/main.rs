@@ -2636,7 +2636,7 @@ fn submit_lane(
 
     let project_id = match args.project_id {
         Some(id) => id,
-        None => hub::ensure_project(&remote.url, &args.organization_id, &repo_id)?,
+        None => hub::ensure_project(&remote, &args.organization_id, &repo_id)?,
     };
 
     let title = args

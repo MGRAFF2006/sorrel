@@ -41,8 +41,9 @@ enum Fault {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RefGuard {
     path: PathBuf,
-    snapshot: String,
-    generation: String,
+    /// Without a snapshot and generation, the ref must not exist.
+    snapshot: Option<String>,
+    generation: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,6 +95,17 @@ pub(super) fn contained(root: &Path, path: &Path) -> io::Result<()> {
 }
 fn check_ref(root: &Path, guard: &RefGuard) -> io::Result<()> {
     contained(root, &guard.path)?;
+    let (snapshot, generation) = match (&guard.snapshot, &guard.generation) {
+        (Some(snapshot), Some(generation)) => (snapshot, generation),
+        (None, None) => {
+            return match fs::symlink_metadata(&guard.path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(io::Error::other("publication ref appeared")),
+            }
+        }
+        _ => return Err(io::Error::other("incomplete publication ref guard")),
+    };
     let file = File::open(&guard.path)?;
     let mut bytes = Vec::new();
     file.take((super::MAX_WIRE + 1) as u64)
@@ -102,12 +114,12 @@ fn check_ref(root: &Path, guard: &RefGuard) -> io::Result<()> {
         return Err(io::Error::other("ref byte limit"));
     }
     let value: Value = serde_json::from_slice(&bytes)?;
-    if value["snapshot"] != guard.snapshot
+    if value["snapshot"] != *snapshot
         || value
             .get("generation")
             .and_then(Value::as_str)
             .unwrap_or("legacy")
-            != guard.generation
+            != generation
     {
         return Err(io::Error::other("publication ref compare-and-swap failed"));
     }
@@ -361,13 +373,13 @@ mod tests {
             Box::new(Guard {
                 target: RefGuard {
                     path: target.clone(),
-                    snapshot: "target".into(),
-                    generation: "one".into(),
+                    snapshot: Some("target".into()),
+                    generation: Some("one".into()),
                 },
                 source: RefGuard {
                     path: source.clone(),
-                    snapshot: "source".into(),
-                    generation: "two".into(),
+                    snapshot: Some("source".into()),
+                    generation: Some("two".into()),
                 },
                 authority_valid_until: Some("2000-01-01T00:00:00Z".into()),
             })
@@ -409,6 +421,18 @@ mod tests {
             }
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        // A source without a ref must still have none.
+        let guard = |snapshot: Option<&str>, generation: Option<&str>| RefGuard {
+            path: source.clone(),
+            snapshot: snapshot.map(Into::into),
+            generation: generation.map(Into::into),
+        };
+        assert!(check_ref(root.path(), &guard(Some("source"), Some("two"))).is_ok());
+        assert!(check_ref(root.path(), &guard(None, None)).is_err());
+        assert!(check_ref(root.path(), &guard(Some("source"), None)).is_err());
+        fs::remove_file(&source).unwrap();
+        assert!(check_ref(root.path(), &guard(None, None)).is_ok());
+        assert!(check_ref(root.path(), &guard(None, Some("two"))).is_err());
         let outside = root.path().join("../outside");
         assert!(atomic_write(root.path(), &outside, b"never", None, None).is_err());
     }

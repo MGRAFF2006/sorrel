@@ -637,7 +637,8 @@ required test checks. Unknown config fields fail closed. Increment the version
 when requirements change. Standalone configuration/grants/policies load on start;
 apply operator changes by restarting the sole writer, never editing data files.
 
-The proposal's sync repository must belong to its project. The initiating actor
+The proposal's sync repository must belong to its project; `sorrel lane submit` links
+it when it creates the project, others need `POST /projects/:id/repositories`. The initiating actor
 needs `proposal.read` and `proposal.review` on the actual project, plus `repo.read`,
 `repo.object.write`, `repo.ref.write` and explicit `proposal.integrate` on the
 actual repository. A reviewer needs project `proposal.read`/`proposal.review`
@@ -669,6 +670,14 @@ identical delivery is idempotent, and a new attempt cannot reuse an earlier run
 identity. Producers must execute the actual candidate and attest real results.
 Hub trusts configured producers' attestations; it does not independently execute
 or verify their test harness.
+
+A lane is not a ref. The source is the ref named like the source lane if there is
+one, otherwise the proposal's `sourceSnapshot`, which `sorrel lane submit` uploads
+without publishing a ref. A ref that appears later invalidates the binding. For
+the target lane `lane_main`, a `targetBranch` other than `main` names the ref.
+Otherwise it is `HEAD`, where `sorrel push` publishes by default, or `main`. If the
+repository has both, preparation is refused until `targetLane` and `targetBranch` of the
+proposal both name one of them. Every other target lane must be a published ref.
 
 The binding covers project/repository/proposal identities, canonical source and
 target refs, exact tips and ref generations, merge base/result/candidate, the

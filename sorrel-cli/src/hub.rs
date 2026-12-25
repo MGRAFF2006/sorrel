@@ -22,8 +22,8 @@ pub struct LaneSubmitResult {
 }
 
 /// Ensure a Hub project exists for this workspace (create if missing).
-pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> io::Result<String> {
-    let (base, token) = hub_base_and_token(hub_base_url)?;
+pub fn ensure_project(remote: &Remote, organization_id: &str, name: &str) -> io::Result<String> {
+    let (base, token) = hub_base_and_token(&remote.url)?;
     let agent = ureq::Agent::new();
 
     // Prefer an existing project with the same name in the org.
@@ -57,6 +57,8 @@ pub fn ensure_project(hub_base_url: &str, organization_id: &str, name: &str) -> 
             "organizationId": organization_id,
             "name": name,
             "description": "Auto-created by sorrel lane submit",
+            // The Hub integrates only into repositories of the project.
+            "repositoryIds": [crate::sync::logical_repo_id(&remote.repo_id)?],
         }))
         .map_err(|error| http_error(error, &create_url, token.as_deref()))?
         .into_json()
