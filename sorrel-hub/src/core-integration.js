@@ -91,7 +91,7 @@ export async function acquireDatasetWriter(roots) {
       if (!child.stdin) return; // Not started; the error event above reports why.
       child.once('close', (code, signal) => {
         const reason = printable(errors);
-        done(new Error(reason.includes('already has a Hub writer')
+        done(new Error(reason === 'filesystem dataset already has a Hub writer'
           ? 'filesystem dataset already has a Hub writer; stop the other Hub using this data directory first'
           : `Core integration process ${binary} failed while locking the filesystem dataset (${signal ? `signal ${signal}` : `exit status ${code}`}): ${reason || 'no error output'}`));
       });
