@@ -43,17 +43,18 @@ test('Tauri capability limits Hub HTTP access to loopback', async () => {
 
 test('release collector flattens bundles and writes adjacent SHA-256 files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sorrel-desktop-artifacts-'));
-  const bundles = join(root, 'bundle', 'msi');
+  const bundles = join(root, 'bundle', 'nsis');
   const output = join(root, 'release');
   await mkdir(bundles, { recursive: true });
-  await writeFile(join(bundles, 'Sorrel Hub_0.1.0_arm64_en-US.msi'), 'desktop bundle');
+  await writeFile(join(bundles, 'Sorrel Hub_0.1.0_arm64-setup.exe'), 'desktop bundle');
+  await writeFile(join(bundles, 'Sorrel Hub.app.tar.gz'), 'same name on every Mac');
 
   const names = await collectArtifacts(join(root, 'bundle'), output);
 
-  assert.deepEqual(names, ['Sorrel Hub_0.1.0_arm64_en-US.msi']);
+  assert.deepEqual(names, ['Sorrel-Hub_0.1.0_arm64-setup.exe']);
   assert.equal(await readFile(join(output, names[0]), 'utf8'), 'desktop bundle');
   assert.match(
     await readFile(join(output, `${names[0]}.sha256`), 'utf8'),
-    /^[a-f0-9]{64}  Sorrel Hub_0\.1\.0_arm64_en-US\.msi\n$/,
+    /^[a-f0-9]{64}  Sorrel-Hub_0\.1\.0_arm64-setup\.exe\n$/,
   );
 });
