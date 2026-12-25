@@ -2,9 +2,10 @@
 //! before anybody merges it.
 
 use crate::{
-    lane_conflicts::{self, Tip},
+    lane_conflicts::{self, stop_if_asked, Tip},
     preview::StatusPreview,
     repo,
+    signals::Signals,
     stack::Lanes,
     workflow_cmd::{self, WorkflowRunJobArgs},
     CommandOutput,
@@ -32,17 +33,32 @@ pub struct LaneTestArgs {
 
 /// The combined files in a directory of their own, or why there are none.
 pub enum Combined {
-    Files { directory: TempDir, parts: Vec<Tip> },
+    Files {
+        directory: TempDir,
+        parts: Vec<Tip>,
+        /// Held until the directory is gone.
+        signals: Signals,
+    },
     Conflict(CommandOutput),
 }
 
 /// Merges the lanes one after the other into `lane_main`, without storing anything.
 /// Call with the lock of the workspace; `run` does not need it.
 pub fn combine(args: &LaneTestArgs) -> io::Result<Combined> {
+    let signals = Signals::expect()?;
+    let temporary = env::temp_dir().canonicalize()?;
+    if let Some(workspace) = repo::workspace_above(&temporary.join("sorrel-test"))? {
+        return Err(io::Error::other(format!(
+            "the directory for temporary files is inside the workspace {}, which would record them; set TMPDIR to another one",
+            repo::display_path(&workspace)
+        )));
+    }
     let lanes = Lanes::load()?;
-    let mut chosen = lanes.open()?;
-    if !args.lanes.is_empty() {
-        chosen.clear();
+    let mut chosen = Vec::new();
+    if args.lanes.is_empty() {
+        lanes.require_heads()?;
+        chosen = lanes.open()?;
+    } else {
         for selector in &args.lanes {
             let tip = lanes.tip(&repo::resolve_lane(selector)?)?;
             if chosen.iter().all(|other: &Tip| other.id != tip.id) {
@@ -61,7 +77,8 @@ pub fn combine(args: &LaneTestArgs) -> io::Result<Combined> {
     let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
     let mut parts: Vec<Tip> = Vec::new();
     let mut head = None;
-    for tip in lanes.main().into_iter().chain(chosen) {
+    for tip in std::iter::once(lanes.tip(repo::DEFAULT_LANE_ID)?).chain(chosen) {
+        stop_if_asked(&signals)?;
         if parts.iter().any(|part| part.id == tip.id) {
             continue;
         }
@@ -79,12 +96,19 @@ pub fn combine(args: &LaneTestArgs) -> io::Result<Combined> {
         });
         parts.push(tip);
     }
-    let head = head.expect("at least one lane was chosen");
+    let head = head.expect("lane_main is always there");
     // Outside of the workspace, whose files and settings tools would find otherwise.
-    let directory = tempfile::Builder::new().prefix("sorrel-test-").tempdir()?;
+    let directory = tempfile::Builder::new()
+        .prefix("sorrel-test-")
+        .tempdir_in(temporary)?;
     restore_snapshot_to_directory(&preview, &head, directory.path()).map_err(io::Error::other)?;
     preview.close()?;
-    Ok(Combined::Files { directory, parts })
+    stop_if_asked(&signals)?;
+    Ok(Combined::Files {
+        directory,
+        parts,
+        signals,
+    })
 }
 
 /// Runs the job on the combined files and removes them again.

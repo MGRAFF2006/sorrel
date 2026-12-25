@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, io};
 pub struct Lanes {
     store: FileObjectStore,
     lanes: BTreeMap<String, Lane>,
+    /// Lanes whose head is missing.
+    headless: Vec<String>,
 }
 
 struct Lane {
@@ -75,12 +77,13 @@ impl Lanes {
     pub fn load() -> io::Result<Self> {
         let store =
             FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
-        let mut lanes = BTreeMap::new();
+        let (mut lanes, mut headless) = (BTreeMap::new(), Vec::new());
         for record in repo::list_registry_entries(repo::LANES_DIR)? {
             let text = |field: &str| record[field].as_str().unwrap_or_default().to_owned();
             let id = text("id");
             // `doctor` reports lanes without a head.
             let Some(head) = repo::shown_lane_head(&id)? else {
+                headless.push(id);
                 continue;
             };
             let lane = Lane {
@@ -101,7 +104,11 @@ impl Lanes {
                 ));
             }
         }
-        Ok(Self { store, lanes })
+        Ok(Self {
+            store,
+            lanes,
+            headless,
+        })
     }
 
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
@@ -123,8 +130,12 @@ impl Lanes {
         Ok(open.into_iter().map(tip).collect())
     }
 
-    pub fn main(&self) -> Option<Tip> {
-        self.lanes.get_key_value(repo::DEFAULT_LANE_ID).map(tip)
+    /// Fails if a lane has no head, for commands that promise to look at all.
+    pub fn require_heads(&self) -> io::Result<()> {
+        match self.headless.first() {
+            None => Ok(()),
+            Some(id) => self.get(id).map(|_| ()),
+        }
     }
 
     pub fn tip(&self, id: &str) -> io::Result<Tip> {
@@ -136,7 +147,7 @@ impl Lanes {
         self.lanes.get(id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("lane `{id}` has no record or no head"),
+                format!("lane `{id}` has no record or no head; see `sorrel doctor`"),
             )
         })
     }

@@ -398,7 +398,8 @@ lanes and their snapshots.
 The directory has only recorded files: the job has to install what it needs, such as
 `node_modules`. The policy of the workspace applies, and jobs that need secrets are
 refused, because the code has not been reviewed yet. This is no sandbox; the job runs
-with your rights, like `workflow run`. Its output is shown but not kept as a run.
+with your rights and sees your environment variables, like `workflow run`. Its output
+is shown but not kept as a run.
 
 ## A slice as context
 

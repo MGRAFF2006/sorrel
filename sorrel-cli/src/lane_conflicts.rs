@@ -4,31 +4,36 @@
 use crate::{
     preview::StatusPreview,
     repo::{self, display_path},
+    signals::Signals,
     stack::Lanes,
     CommandOutput,
 };
 use serde_json::{json, Value};
 use sorrel_core::{
-    merge_base, merge_snapshots, read_conflict, FileObjectStore, MergeError, MergeOptions,
-    ObjectId, ObjectStore, Principal,
+    merge_base, merge_path_collisions, merge_snapshots, read_conflict, FileObjectStore, MergeError,
+    MergeOptions, ObjectId, ObjectStore, Principal,
 };
-use std::{fmt, io};
+use std::{collections::BTreeSet, fmt, io};
 
 /// Merges every pair of lanes with open work, and each of them with `lane_main`.
 /// The results are thrown away: no lane, file or stored object changes.
 pub fn output() -> io::Result<CommandOutput> {
+    // Dropped last, so that whoever interrupts this finds no temporary files.
+    let signals = Signals::expect()?;
     let lanes = Lanes::load()?;
+    lanes.require_heads()?;
     let open = lanes.open()?;
     let store =
         FileObjectStore::open_existing(repo::object_store_root()).map_err(io::Error::other)?;
     let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
 
-    let main = lanes.main();
-    let others: Vec<_> = main.iter().chain(&open).collect();
+    let main = lanes.tip(repo::DEFAULT_LANE_ID)?;
+    let others: Vec<_> = std::iter::once(&main).chain(&open).collect();
     let mut conflicts = Vec::new();
     let mut lines = Vec::new();
     for (index, one) in others.iter().enumerate() {
         for other in &others[index + 1..] {
+            stop_if_asked(&signals)?;
             let Err(found) = merge(&preview, &one.head, &other.head)? else {
                 continue;
             };
@@ -59,6 +64,14 @@ pub fn output() -> io::Result<CommandOutput> {
         }),
         human,
     })
+}
+
+/// Ends a command that has changed nothing yet, on request.
+pub fn stop_if_asked(signals: &Signals) -> io::Result<()> {
+    if signals.count() == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"))
 }
 
 /// A lane as it is compared.
@@ -117,21 +130,28 @@ pub fn merge(
     }
     let options = MergeOptions::new(Principal::system(), "preview", "preview");
     let merged = match merge_snapshots(store, &base, one, other, &options) {
-        Ok(merged) => merged,
-        Err(MergeError::PathCollision { path }) => {
-            let conflict = Conflict::Path(display_path(&path), "file_directory");
-            return Ok(Err(vec![conflict]));
-        }
+        Ok(merged) => Some(merged),
+        // All of them are listed below.
+        Err(MergeError::PathCollision { .. }) => None,
         Err(error) => return Err(io::Error::other(error)),
     };
-    if let Some(snapshot) = merged.merged_snapshot {
+    if let Some(snapshot) = merged.as_ref().and_then(|merged| merged.merged_snapshot) {
         return Ok(Ok(snapshot));
     }
     let mut found = Vec::new();
-    for id in &merged.conflicts {
+    let mut paths = BTreeSet::new();
+    for id in merged.iter().flat_map(|merged| &merged.conflicts) {
         let conflict = read_conflict(store, id).map_err(io::Error::other)?;
         let kind = conflict.conflict_type.as_protocol();
         found.push(Conflict::Path(display_path(&conflict.path), kind));
+        paths.insert(conflict.path);
+    }
+    for path in
+        merge_path_collisions(store, &base, one, other, &options).map_err(io::Error::other)?
+    {
+        if !paths.contains(&path) {
+            found.push(Conflict::Path(display_path(&path), "file_directory"));
+        }
     }
     Ok(Err(found))
 }

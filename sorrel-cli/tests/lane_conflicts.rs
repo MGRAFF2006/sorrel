@@ -216,7 +216,7 @@ fn lanes_that_conflict_are_not_tested() {
     let dir = incompatible();
     let root = dir.path();
     lane(root, "z", &[("x.txt", Some("from z\n"))]);
-    let (code, output) = test_lanes(root, &["both"]);
+    let (code, output) = test_lanes(root, &["both", "--lane", "x", "--lane", "z"]);
     assert_eq!((code, &output["status"]), (1, &json!("conflict")));
     assert_eq!(output["lane"]["name"], "z");
     assert_eq!(output["conflicts"][0]["path"], "x.txt");
@@ -241,4 +241,117 @@ fn combined_lanes_get_no_secrets_and_no_way_around_the_policy() {
     assert!(!output.status.success());
     let printed = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(printed.contains("Policy denied"), "{printed}");
+}
+
+/// Runs a command that has to fail and returns what it says.
+fn refused(root: &Path, args: &[&str], temporary: Option<&Path>) -> String {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("sorrel"));
+    if let Some(temporary) = temporary {
+        command.env("TMPDIR", temporary);
+    }
+    let output = command.current_dir(root).args(args).output().unwrap();
+    assert!(!output.status.success(), "{args:?}");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn a_lane_without_a_head_is_not_left_out_silently() {
+    for lost in ["x", "lane_main"] {
+        let dir = incompatible();
+        let root = dir.path();
+        let lanes = ok(root, &["lane", "list"])["objects"].clone();
+        let lanes = lanes.as_array().unwrap();
+        let lane = lanes
+            .iter()
+            .find(|lane| lane["name"] == lost || lane["id"] == lost);
+        let id = lane.unwrap()["id"].as_str().unwrap();
+        fs::remove_file(root.join(".sorrel/heads").join(id)).unwrap();
+        for args in [&["lane", "conflicts"][..], &["lane", "test", "test"]] {
+            let error = refused(root, args, None);
+            assert!(error.contains(&format!("lane `{id}` has no")), "{error}");
+        }
+    }
+}
+
+#[test]
+fn every_path_that_is_a_file_and_a_directory_is_named() {
+    let dir = repository();
+    let root = dir.path();
+    lane(
+        root,
+        "files",
+        &[
+            ("foo", Some("f")),
+            ("bar", Some("b")),
+            ("b.txt", Some("1\n")),
+        ],
+    );
+    ok(root, &["lane", "create", "--name", "directories"]);
+    ok(root, &["lane", "switch", "directories"]);
+    fs::create_dir(root.join("foo")).unwrap();
+    fs::create_dir(root.join("bar")).unwrap();
+    let nested = [("foo/x", Some("x")), ("bar/z", Some("z"))];
+    change(root, "nested", &nested);
+    ok(root, &["lane", "switch", "lane_main"]);
+    let structure = json!([["bar", "file_directory"], ["foo", "file_directory"]]);
+    assert_eq!(pairs(root)[0][1], structure);
+
+    ok(root, &["lane", "switch", "directories"]);
+    change(root, "content", &[("b.txt", Some("2\n"))]);
+    let all = json!([
+        ["b.txt", "content"],
+        ["bar", "file_directory"],
+        ["foo", "file_directory"]
+    ]);
+    assert_eq!(pairs(root)[0][1], all);
+}
+
+#[cfg(unix)]
+#[test]
+fn combined_files_never_lie_in_a_workspace() {
+    let dir = incompatible();
+    let root = dir.path();
+    let inside = root.join("temporary");
+    fs::create_dir(&inside).unwrap();
+    let error = refused(root, &["lane", "test", "test"], Some(&inside));
+    assert!(error.contains("inside the workspace"), "{error}");
+    assert_eq!(fs::read_dir(&inside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_leaves_no_temporary_files() {
+    let dir = incompatible();
+    let root = dir.path();
+    // Many pairs, so that the interrupt comes before the end.
+    for number in 0..16 {
+        let name = format!("lane-{number}");
+        lane(root, &name, &[(name.as_str(), Some("x\n"))]);
+    }
+    let temporary = TempDir::new().unwrap();
+    let left = |directory: &Path| fs::read_dir(directory).unwrap().count();
+    let scratch = root.join(".sorrel/tmp");
+    let before = left(&scratch);
+    for args in [&["lane", "conflicts"][..], &["lane", "test", "test"]] {
+        let mut run = Command::new(assert_cmd::cargo::cargo_bin("sorrel"))
+            .current_dir(root)
+            .env("TMPDIR", temporary.path())
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The scratch objects are the first thing they write.
+        while left(&scratch) == before && run.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let kill = format!("kill -s TERM {}", run.id());
+        let _ = Command::new("sh").args(["-c", &kill]).status();
+        run.wait().unwrap();
+        assert_eq!(
+            (left(&scratch), left(temporary.path())),
+            (before, 0),
+            "{args:?}"
+        );
+    }
 }

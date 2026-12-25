@@ -118,14 +118,42 @@ pub fn merge_snapshots_with_worktree(
     ))
 }
 
-fn merge_snapshots_inner(
+/// Every path that would be a file and a directory after the merge. `merge_snapshots`
+/// fails for the first of them, or does not get there because of other conflicts.
+pub fn merge_path_collisions(
     store: &impl ObjectStore,
     base: &ObjectId,
     ours: &ObjectId,
     theirs: &ObjectId,
     options: &MergeOptions,
-    include_worktree: bool,
-) -> Result<(MergeResult, Option<ObjectId>), MergeError> {
+) -> Result<Vec<PathBuf>, MergeError> {
+    let merged = merge_files(store, base, ours, theirs, options)?;
+    Ok(collisions(&merged.files).into_iter().collect())
+}
+
+/// Files whose path is also a directory of another file.
+fn collisions(files: &BTreeMap<PathBuf, FileEntry>) -> BTreeSet<PathBuf> {
+    files
+        .keys()
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|ancestor| files.contains_key(*ancestor))
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+struct MergedFiles {
+    files: BTreeMap<PathBuf, FileEntry>,
+    empty_directories: BTreeSet<PathBuf>,
+    conflicts: BTreeMap<PathBuf, Conflict>,
+}
+
+fn merge_files(
+    store: &impl ObjectStore,
+    base: &ObjectId,
+    ours: &ObjectId,
+    theirs: &ObjectId,
+    options: &MergeOptions,
+) -> Result<MergedFiles, MergeError> {
     let (base_files, base_directories) = collect_entries(store, base)?;
     let (our_files, our_directories) = collect_entries(store, ours)?;
     let (their_files, their_directories) = collect_entries(store, theirs)?;
@@ -171,6 +199,27 @@ fn merge_snapshots_inner(
             }
         }
     }
+
+    Ok(MergedFiles {
+        files: merged,
+        empty_directories,
+        conflicts,
+    })
+}
+
+fn merge_snapshots_inner(
+    store: &impl ObjectStore,
+    base: &ObjectId,
+    ours: &ObjectId,
+    theirs: &ObjectId,
+    options: &MergeOptions,
+    include_worktree: bool,
+) -> Result<(MergeResult, Option<ObjectId>), MergeError> {
+    let MergedFiles {
+        files: merged,
+        empty_directories,
+        conflicts,
+    } = merge_files(store, base, ours, theirs, options)?;
 
     let working_snapshot = if conflicts.is_empty() || include_worktree {
         let root_tree = write_merged_tree(store, &merged, &empty_directories)?;
@@ -514,14 +563,8 @@ fn write_merged_tree(
     files: &BTreeMap<PathBuf, FileEntry>,
     empty_directories: &BTreeSet<PathBuf>,
 ) -> Result<Tree, MergeError> {
-    for path in files.keys() {
-        for ancestor in path.ancestors().skip(1) {
-            if files.contains_key(ancestor) {
-                return Err(MergeError::PathCollision {
-                    path: ancestor.to_path_buf(),
-                });
-            }
-        }
+    if let Some(path) = collisions(files).pop_first() {
+        return Err(MergeError::PathCollision { path });
     }
     let mut root: BTreeMap<String, Node> = BTreeMap::new();
     let components = |path: &Path| -> Vec<String> {

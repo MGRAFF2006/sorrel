@@ -863,10 +863,7 @@ fn only_shows(command: &Commands) -> bool {
         Commands::Workspace { command } => matches!(command, WorkspaceCommand::List),
         Commands::Checkpoint { command } => matches!(command, CheckpointCommand::List),
         Commands::Change { command } => matches!(command, ChangeCommand::List),
-        Commands::Lane { command } => matches!(
-            command,
-            LaneCommand::List | LaneCommand::Conflicts | LaneCommand::Test(_)
-        ),
+        Commands::Lane { command } => matches!(command, LaneCommand::List),
         Commands::Stack { command } => {
             matches!(
                 command,
@@ -887,9 +884,11 @@ fn only_checks(command: &Commands) -> bool {
         Commands::Checkpoint { command } => {
             matches!(command, CheckpointCommand::Restore { dry_run: true, .. })
         }
-        Commands::Lane { command } => {
-            matches!(command, LaneCommand::Switch(args) if args.dry_run)
-        }
+        Commands::Lane { command } => match command {
+            LaneCommand::Conflicts | LaneCommand::Test(_) => true,
+            LaneCommand::Switch(args) => args.dry_run,
+            _ => false,
+        },
         Commands::Stack { command } => {
             matches!(command, StackCommand::Restack { dry_run: true })
         }
@@ -1044,7 +1043,11 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             LaneCommand::Conflicts => sorrel_cli::lane_conflicts::output(),
             LaneCommand::Test(args) => match lane_test::combine(&args)? {
                 Combined::Conflict(output) => Ok(output),
-                Combined::Files { directory, parts } => {
+                Combined::Files {
+                    directory,
+                    parts,
+                    signals: _signals,
+                } => {
                     drop(workspace_lock);
                     lane_test::run(args, directory, &parts)
                 }
