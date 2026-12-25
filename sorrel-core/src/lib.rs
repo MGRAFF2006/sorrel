@@ -64,7 +64,7 @@ pub use policy::{
     PrincipalDescriptor, PrincipalId, PrincipalKind, RedactionMarker, ResourceKind,
     ResourceRef as PolicyResourceRef, SecretRef,
 };
-pub use restore::{record_originals, undo_restore, Original, Originals};
+pub use restore::{record_originals, undo_restore, Original, Originals, UndoneRestore};
 pub use snapshot::{
     materialize_snapshot, materialize_snapshot_excluding,
     materialize_snapshot_excluding_with_stat_cache, materialize_snapshot_with_stat_cache,

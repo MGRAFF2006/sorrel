@@ -1262,17 +1262,25 @@ pub(crate) fn replace_file_with_mode(
     }
 
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temporary = scratch.join(format!(
-        "restore-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let written = (|| {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
+    let (temporary, file) = loop {
+        let temporary = scratch.join(format!(
+            "restore-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temporary)?;
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => return Err(SnapshotError::io(&temporary, source)),
+        }
+    };
+    let written = (|| {
+        use std::io::Write;
+        let mut file = file;
         // Before the content, so a private file is never readable by others.
         #[cfg(unix)]
         {
@@ -1321,19 +1329,56 @@ fn same_access(temporary: &Path, path: &Path, existing: Option<&fs::Metadata>) -
         return Ok((old.uid(), old.gid()) == (new.uid(), new.gid())
             && extended_attributes(path)? == attributes);
     }
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let directory = fs::metadata(parent)?;
-    // On Linux only a set-group-id directory hands on its group.
-    let hands_on_group = !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0;
     let has = |attributes: &BTreeMap<Vec<u8>, Vec<u8>>, name: &str| {
         attributes.contains_key(name.as_bytes())
     };
-    Ok((!hands_on_group || directory.gid() == new.gid())
+    Ok(group_from(path)?.is_none_or(|group| group == new.gid())
         && !has(&attributes, "system.posix_acl_access")
-        && !has(&extended_attributes(parent)?, "system.posix_acl_default"))
+        && !has(
+            &extended_attributes(parent_of(path))?,
+            "system.posix_acl_default",
+        ))
+}
+
+/// Whether someone else than a new file or directory at `path` would let in has
+/// access to the one that is there, or could have by its permissions.
+#[cfg(unix)]
+pub(crate) fn has_other_access(path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)?;
+    let group = match group_from(path)? {
+        Some(group) => group,
+        None => rustix::process::getegid().as_raw(),
+    };
+    let owner = rustix::process::geteuid().as_raw();
+    Ok((metadata.uid(), metadata.gid()) != (owner, group)
+        || extended_attributes(path)?
+            .keys()
+            .any(|name| name.starts_with(b"system.posix_acl_")))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn has_other_access(_: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// The group that the parent directory hands on to what is created at `path`.
+#[cfg(unix)]
+fn group_from(path: &Path) -> io::Result<Option<u32>> {
+    use std::os::unix::fs::MetadataExt;
+    let directory = fs::metadata(parent_of(path))?;
+    // On Linux only a set-group-id directory does.
+    let hands_on = !cfg!(target_os = "linux") || directory.mode() & 0o2000 != 0;
+    Ok(hands_on.then(|| directory.gid()))
+}
+
+#[cfg(unix)]
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 #[cfg(not(unix))]

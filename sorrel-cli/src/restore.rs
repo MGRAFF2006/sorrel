@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sorrel_core::{
     parse_object_id_hex, read_snapshot_files, record_originals, replace_file,
     restore_snapshot_replacing, undo_restore, validate_snapshot_restore, write_blob,
-    FileObjectStore, ObjectId, Original, Originals,
+    FileObjectStore, ObjectId, Original, Originals, UndoneRestore,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -73,6 +73,8 @@ pub struct Undone {
     pub kept: Vec<PathBuf>,
     /// Where the unrecorded contents went that stood at such paths before.
     pub recovered: Option<PathBuf>,
+    /// Paths that others could use before and only their owner can now.
+    pub restricted: Vec<PathBuf>,
 }
 
 fn state_path() -> PathBuf {
@@ -188,13 +190,14 @@ pub fn recover() -> io::Result<Option<Undone>> {
         clear().map_err(explain)?;
         return Ok(None);
     }
-    let kept = undo(&state).map_err(explain)?;
+    let UndoneRestore { kept, restricted } = undo(&state).map_err(explain)?;
     let recovered = keep_saved(&state.originals, &kept).map_err(explain)?;
     clear().map_err(explain)?;
     Ok(Some(Undone {
         command: state.command,
         kept,
         recovered,
+        restricted,
     }))
 }
 
@@ -234,7 +237,7 @@ fn keep_saved(originals: &Originals, kept: &[PathBuf]) -> io::Result<Option<Path
     Ok(directory)
 }
 
-fn undo(state: &RestoreState) -> io::Result<Vec<PathBuf>> {
+fn undo(state: &RestoreState) -> io::Result<UndoneRestore> {
     let store = engine(FileObjectStore::open_existing(repo::object_store_root()))?;
     let files = state
         .files
@@ -347,30 +350,40 @@ pub fn transition(
         // The next command first finishes a started publication.
         Err(error) if repo::metadata_transaction_pending() => Err(error),
         Err(error) => Err(match recover() {
-            Ok(Some(undone)) if !undone.kept.is_empty() => {
-                io::Error::new(error.kind(), format!("{error}; {}", undone.describe_kept()))
-            }
-            Ok(_) => error,
+            Ok(Some(undone)) => match undone.describe_rest() {
+                rest if rest.is_empty() => error,
+                rest => io::Error::new(error.kind(), format!("{error}{rest}")),
+            },
+            Ok(None) => error,
             Err(second) => io::Error::new(error.kind(), format!("{error}; {second}")),
         }),
     }
 }
 
 impl Undone {
-    fn describe_kept(&self) -> String {
-        let paths: Vec<_> = self
-            .kept
-            .iter()
-            .map(|path| repo::display_path(path))
-            .collect();
-        let mut text = format!(
-            "these paths no longer had the content it wrote and were left as they are: {}",
+    /// What is not as before. Empty, or begins with a semicolon.
+    fn describe_rest(&self) -> String {
+        let list = |paths: &[PathBuf]| {
+            let paths: Vec<_> = paths.iter().map(|path| repo::display_path(path)).collect();
             paths.join(", ")
-        );
+        };
+        let mut text = String::new();
+        if !self.kept.is_empty() {
+            text.push_str(&format!(
+                "; these paths no longer had the content it wrote and were left as they are: {}",
+                list(&self.kept)
+            ));
+        }
         if let Some(directory) = &self.recovered {
             text.push_str(&format!(
                 "; the unrecorded contents they had before are in {}",
                 repo::display_path(directory)
+            ));
+        }
+        if !self.restricted.is_empty() {
+            text.push_str(&format!(
+                "; these had been deleted and are back for their owner only, because others had access through a group or an access list; give it to them again: {}",
+                list(&self.restricted)
             ));
         }
         text
@@ -384,10 +397,7 @@ impl std::fmt::Display for Undone {
             "undid the working-tree changes of an interrupted `sorrel {}`",
             self.command
         )?;
-        if !self.kept.is_empty() {
-            write!(f, "; {}", self.describe_kept())?;
-        }
-        Ok(())
+        f.write_str(&self.describe_rest())
     }
 }
 

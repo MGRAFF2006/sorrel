@@ -6,7 +6,7 @@
 //! kept.
 
 use crate::snapshot::{
-    blob_id, file_mode, parse_object_id, read_blob, read_snapshot, read_tree,
+    blob_id, file_mode, has_other_access, parse_object_id, read_blob, read_snapshot, read_tree,
     replace_file_with_mode, safe_target_path, EntryMode, EntryType, FileMode, SnapshotError,
     SnapshotResult,
 };
@@ -84,13 +84,18 @@ pub enum Original {
     Missing,
     /// A directory.
     Directory {
-        /// Permission bits.
+        /// Permission bits, with those that new entries inherit from.
         mode: u32,
+        /// See [`Original::File`].
+        shared: bool,
     },
     /// A regular file.
     File {
         /// Permission bits.
         mode: u32,
+        /// It has another owner or group than a new one would, or an access
+        /// list. For a new one the same permission bits would let in others.
+        shared: bool,
         /// Object id of its content as a blob.
         blob: String,
         /// The content is not in the object store but in the `saved` directory,
@@ -128,9 +133,7 @@ pub fn record_originals(
         .chain(directories_for(&new, extra))
     {
         let original = match look(root, path)? {
-            Found::Directory => Original::Directory {
-                mode: permission_bits(&root.join(path))?,
-            },
+            Found::Directory => directory(&root.join(path))?,
             Found::Missing | Found::Blocked => Original::Missing,
             // Replaced by a directory, and recorded with the files, or not
             // touched at all.
@@ -142,9 +145,7 @@ pub fn record_originals(
         let target = safe_target_path(root, path)?;
         let original = match look(root, path)? {
             Found::Missing | Found::Blocked => Original::Missing,
-            Found::Directory => Original::Directory {
-                mode: permission_bits(&target)?,
-            },
+            Found::Directory => directory(&target)?,
             Found::Other => return Err(SnapshotError::UnsupportedFileType { path: target }),
             Found::File(content) => {
                 let id = blob_id(&content);
@@ -159,6 +160,7 @@ pub fn record_originals(
                 }
                 Original::File {
                     mode: permission_bits(&target)?,
+                    shared: is_shared(&target)?,
                     blob: id.to_hex(),
                     saved: !recorded,
                 }
@@ -167,6 +169,25 @@ pub fn record_originals(
         originals.insert(path.clone(), original);
     }
     Ok(originals)
+}
+
+fn directory(path: &Path) -> SnapshotResult<Original> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| SnapshotError::io(path, source))?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::MetadataExt::mode(&metadata) & 0o7777;
+    #[cfg(not(unix))]
+    let mode = {
+        let _ = metadata;
+        0
+    };
+    Ok(Original::Directory {
+        mode,
+        shared: is_shared(path)?,
+    })
+}
+
+fn is_shared(path: &Path) -> SnapshotResult<bool> {
+    has_other_access(path).map_err(|source| SnapshotError::io(path, source))
 }
 
 /// Directories that exist once `new` and `extra` are written.
@@ -224,12 +245,21 @@ fn create_private_dir(path: &Path) -> SnapshotResult<()> {
         .map_err(|source| SnapshotError::io(path, source))
 }
 
+/// What [`undo_restore`] could not put back completely.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UndoneRestore {
+    /// Paths that have other content by now and were left alone.
+    pub kept: Vec<PathBuf>,
+    /// Paths that had to be created again and are now only for their owner,
+    /// because others had access in a way that is not recorded.
+    pub restricted: Vec<PathBuf>,
+}
+
 /// Puts back what `originals` recorded at `root`, after a restore of `to` and
 /// writing `extra` stopped anywhere.
 ///
-/// Only paths with content that the restore wrote or removed are changed. The
-/// returned paths have other content and were left alone. Can be repeated if it
-/// is itself interrupted. `scratch` is as for
+/// Only paths with content that the restore wrote or removed are changed. Can be
+/// repeated if it is itself interrupted. `scratch` is as for
 /// [`crate::restore_snapshot_replacing`].
 pub fn undo_restore(
     store: &impl ObjectStore,
@@ -239,7 +269,7 @@ pub fn undo_restore(
     extra: &BTreeMap<PathBuf, ObjectId>,
     saved: &Path,
     scratch: &Path,
-) -> SnapshotResult<Vec<PathBuf>> {
+) -> SnapshotResult<UndoneRestore> {
     let new = read_entries(store, to)?;
     let created: BTreeSet<&Path> = directories_for(&new, extra).collect();
     let written = |path: &Path, content: &[u8]| {
@@ -277,13 +307,17 @@ pub fn undo_restore(
     // Only these get their mode back. A restore never changes that of a directory
     // it finds, so another mode is someone's wish or that of a new directory.
     let mut recreated = Vec::new();
+    let mut restricted = Vec::new();
     for (path, original) in originals {
-        if let Original::Directory { mode } = original {
+        if let Original::Directory { mode, shared } = original {
             match look(root, path)? {
                 Found::Directory => {}
                 Found::Missing => {
                     create_private_dir(&safe_target_path(root, path)?)?;
-                    recreated.push((path, *mode));
+                    if *shared {
+                        restricted.push(path.clone());
+                    }
+                    recreated.push((path, if *shared { mode & 0o700 } else { *mode }));
                 }
                 Found::File(_) | Found::Blocked | Found::Other => {
                     kept.insert(path.clone());
@@ -294,6 +328,7 @@ pub fn undo_restore(
     for (path, original) in originals {
         let Original::File {
             mode,
+            shared,
             blob,
             saved: is_saved,
         } = original
@@ -308,8 +343,10 @@ pub fn undo_restore(
             Found::File(_) => {
                 permission_bits(&safe_target_path(root, path)?)? & !0o111 | mode & 0o111
             }
+            _ if *shared => mode & 0o700,
             _ => *mode,
         };
+        let missing = matches!(found, Found::Missing);
         let restore = match found {
             // A restore never leaves a path missing that it writes over.
             Found::Missing => !new.files.contains_key(path),
@@ -332,6 +369,9 @@ pub fn undo_restore(
         };
         let target = safe_target_path(root, path)?;
         replace_file_with_mode(&target, &content, FileMode::Exact(mode), scratch)?;
+        if missing && *shared {
+            restricted.push(path.clone());
+        }
     }
     // Last, because the mode may forbid creating what belongs inside.
     #[cfg(unix)]
@@ -340,7 +380,10 @@ pub fn undo_restore(
         fs::set_permissions(root.join(path), fs::Permissions::from_mode(mode))
             .map_err(|source| SnapshotError::io(root.join(path), source))?;
     }
-    Ok(kept.into_iter().collect())
+    Ok(UndoneRestore {
+        kept: kept.into_iter().collect(),
+        restricted,
+    })
 }
 
 #[cfg(test)]
@@ -475,7 +518,8 @@ mod tests {
                 saved.path(),
                 scratch.path(),
             )
-            .unwrap();
+            .unwrap()
+            .kept;
             assert_eq!(kept, Vec::<PathBuf>::new(), "{steps:b}");
             assert_eq!(listing(root), before, "{steps:b}");
         }
@@ -502,8 +546,9 @@ mod tests {
         );
         fs::remove_file(root.join("same")).unwrap();
         fs::remove_file(root.join("removed/file")).unwrap();
-        let kept =
-            undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path()).unwrap();
+        let kept = undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path())
+            .unwrap()
+            .kept;
 
         let kept: Vec<_> = kept.iter().map(|path| path.to_str().unwrap()).collect();
         // `same` was not the restore's to change, so its removal is not reported.
@@ -519,6 +564,53 @@ mod tests {
             assert_eq!(after[Path::new(path)].as_deref(), Some(content));
         }
         assert!(!after.contains_key(Path::new("same")));
+    }
+
+    /// The same permission bits would let in others than before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deleted_file_with_an_access_list_comes_back_for_its_owner_only() {
+        use rustix::fs::{lsetxattr, XattrFlags};
+        use std::os::unix::fs::PermissionsExt;
+        let store = InMemoryObjectStore::new();
+        let (tree, saved) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let root = tree.path();
+        let to = snapshot(&store, root);
+        put(root, &[("plain", "old"), ("team", "old")]);
+        for path in ["plain", "team"] {
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o640)).unwrap();
+        }
+        let from = snapshot(&store, root);
+        // user::rw-, user:12345:r--, group::---, mask::r--, other::---
+        let entries: [(u16, u16, u32); 5] = [
+            (1, 6, u32::MAX),
+            (2, 4, 12345),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ];
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for (tag, permissions, id) in entries {
+            list.extend(tag.to_le_bytes());
+            list.extend(permissions.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        let name = "system.posix_acl_access";
+        // Not every filesystem has them.
+        if lsetxattr(root.join("team"), name, &list, XattrFlags::empty()).is_err() {
+            return;
+        }
+        let extra = BTreeMap::new();
+        let from = (&from, &from);
+        let originals = record_originals(&store, root, from, &to, &extra, saved.path()).unwrap();
+        for path in ["plain", "team"] {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        let (saved, scratch) = (saved.path(), saved.path());
+        let undone = undo_restore(&store, root, &originals, &to, &extra, saved, scratch).unwrap();
+        assert_eq!(undone.restricted, [PathBuf::from("team")]);
+        assert_eq!(permission_bits(&root.join("plain")).unwrap(), 0o640);
+        assert_eq!(permission_bits(&root.join("team")).unwrap(), 0o600);
     }
 
     #[cfg(unix)]
@@ -580,8 +672,9 @@ mod tests {
         fs::remove_dir_all(root.join("private")).unwrap();
         fs::remove_dir_all(root.join("dir")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("dir")).unwrap();
-        let kept =
-            undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path()).unwrap();
+        let kept = undo_restore(&store, root, &originals, &to, &extra, saved, scratch.path())
+            .unwrap()
+            .kept;
 
         assert_eq!(kept, [PathBuf::from("dir"), PathBuf::from("dir/file")]);
         assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"new");

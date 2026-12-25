@@ -697,6 +697,15 @@ on. All others stop there with an error and do nothing else, because they were
 given for other files. Look at `sorrel status` and run them again.
 
 Each file is replaced in one step, so it has either its old or its new content.
+There are two exceptions, which are written in place: files on another
+filesystem than `.sorrel`, and files that belong to another owner or group or
+have an access list, which a replacement would lose. If the process is killed
+while it writes one of these, the file is incomplete and treated like one that
+someone changed.
+
+A deleted file or directory that others could use through its group or an access
+list comes back for its owner only, and the message names it.
+
 A path with any other content was changed by someone else since: it is left alone
 and named in the message. If it had unrecorded contents before, these are copied
 to a new directory in `.sorrel/recovered/`, also named there; delete it when you
@@ -712,5 +721,3 @@ case is refused before anything changes.
 
 This covers failed writes and killed processes. After a power loss or a crash of
 the operating system, file contents that had not reached the disk can be missing.
-On a mounted filesystem inside the workspace, files are written in place, and one
-that was only partly written is reported instead of undone.
