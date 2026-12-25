@@ -662,7 +662,7 @@ struct RemoteAddArgs {
     /// Sync transport base URL.
     url: String,
 
-    /// Remote repository id (defaults to local manifest repoId).
+    /// Remote repository id (defaults to the `repoId` that `sorrel status --json` shows).
     #[arg(long)]
     repo_id: Option<String>,
 }
@@ -1354,12 +1354,9 @@ fn status_output() -> io::Result<CommandOutput> {
         });
     };
 
-    let repo_id = manifest
-        .get("repoId")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
     let head = repo::load_head()?;
+    let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
+    let repo_id = repository_id(&manifest, head.as_ref(), &store);
     let lane = head
         .as_ref()
         .map(|head| head.lane.clone())
@@ -1371,7 +1368,6 @@ fn status_output() -> io::Result<CommandOutput> {
 
     // Real working-tree dirty detection: snapshot the current tree (minus
     // `.sorrel/`) and diff it against HEAD.
-    let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
     let merge_in_progress = repo::merge_in_progress();
     // A damaged MERGE_STATE (directory, symlink) still blocks writers as a
     // pending merge, but has no conflicts to count. Report it instead of
@@ -1496,17 +1492,13 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
             "workspace is not initialized; run `sorrel init`",
         ));
     };
-    let repo_id = manifest
-        .get("repoId")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
 
     let head = repo::load_head()?.ok_or_else(|| io::Error::other("missing HEAD pointer"))?;
     let base_id =
         head_snapshot_id(&head)?.ok_or_else(|| io::Error::other("HEAD has no base snapshot"))?;
 
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
+    let repo_id = repository_id(&manifest, Some(&head), &store);
 
     let everything = args.paths.is_empty() && args.hunks.is_empty();
     if everything {
@@ -1651,6 +1643,16 @@ struct RepoContext {
     store: FileObjectStore,
 }
 
+/// The repository that the work here belongs to: that of the recorded HEAD. After a
+/// first pull it is not the one that `init` made up for this directory.
+fn repository_id(manifest: &Value, head: Option<&repo::Head>, store: &FileObjectStore) -> String {
+    head.and_then(|head| head.snapshot.parse::<ObjectId>().ok())
+        .and_then(|id| read_snapshot(store, &id).ok())
+        .map(|snapshot| snapshot.repo)
+        .or_else(|| manifest["repoId"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 /// Loads manifest + HEAD + object store, or errors if uninitialized.
 fn open_repo() -> io::Result<RepoContext> {
     let Some(manifest) = repo::load_manifest()? else {
@@ -1658,13 +1660,9 @@ fn open_repo() -> io::Result<RepoContext> {
             "workspace is not initialized; run `sorrel init`",
         ));
     };
-    let repo_id = manifest
-        .get("repoId")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
     let head = repo::load_head()?.ok_or_else(|| io::Error::other("missing HEAD pointer"))?;
     let store = to_io(FileObjectStore::new(repo::object_store_root()))?;
+    let repo_id = repository_id(&manifest, Some(&head), &store);
     Ok(RepoContext {
         repo_id,
         head,
@@ -2636,7 +2634,7 @@ fn submit_lane(
 
     let project_id = match args.project_id {
         Some(id) => id,
-        None => hub::ensure_project(&remote.url, &args.organization_id, &repo_id)?,
+        None => hub::ensure_project(&remote, &args.organization_id, &repo_id)?,
     };
 
     let title = args
@@ -3232,7 +3230,11 @@ fn git_sync_finish_pull(
         None,
     )?;
     let current = materialize_worktree(store, repo_id, None, &[], None)?;
-    let matches_target = to_io(snapshot_diff(store, &target, &current))?.is_empty();
+    let mut matches_target = to_io(snapshot_diff(store, &target, &current))?.is_empty();
+    if cfg!(not(unix)) && !matches_target {
+        // The files do not say whether they are executable. That comes from HEAD.
+        matches_target = to_io(sorrel_core::differ_only_in_modes(store, &target, &current))?;
+    }
     if !matches_target {
         let clean = match baseline {
             Some(base) => to_io(snapshot_diff(store, &base, &current))?.is_empty(),
@@ -4710,16 +4712,7 @@ fn remote_add_output(args: RemoteAddArgs) -> io::Result<CommandOutput> {
 
     let repo_id = match args.repo_id {
         Some(id) => id,
-        None => {
-            let manifest = repo::load_manifest()?.ok_or_else(|| {
-                io::Error::other("workspace is not initialized; run `sorrel init`")
-            })?;
-            manifest
-                .get("repoId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| io::Error::other("manifest missing repoId"))?
-                .to_owned()
-        }
+        None => open_repo()?.repo_id,
     };
 
     repo::add_remote(&args.name, &args.url, &repo_id)?;

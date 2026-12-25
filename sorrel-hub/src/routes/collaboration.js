@@ -8,6 +8,7 @@
 import { HttpError, readJsonBody, sendJson, sendMethodNotAllowed } from '../http.js';
 import { StoreNotFoundError } from '../store.js';
 import { assertCoreAccess, assertCollectionRead, assertCollectionWrite, filterCollection, projectScope } from '../policy-guard.js';
+import { LANE_SUBMIT, isSubmission } from '../models.js';
 import { createProposal } from '../proposal-mutations.js';
 
 /**
@@ -79,7 +80,8 @@ async function laneSubmit(request, response, context) {
   const trimmed = (value) => (typeof value === 'string' ? value.trim() : value ?? undefined);
   const targetLane = trimmed(body.targetLane) ?? 'lane_main';
   const targetSnapshot = trimmed(body.targetSnapshot);
-  // Prefer reusing an open/draft proposal for the same lane tip and target.
+  const targetBranch = trimmed(body.targetBranch) ?? (targetLane === 'lane_main' ? 'main' : targetLane);
+  // Prefer reusing an open/draft submission of the same lane tip and target.
   const existing = store
     .listProposals({
       projectId: projectId.trim(),
@@ -91,6 +93,9 @@ async function laneSubmit(request, response, context) {
         proposal.syncRepoId === syncRepoId &&
         proposal.sourceSnapshot === sourceSnapshot.trim() &&
         proposal.targetLane === targetLane &&
+        proposal.targetBranch === targetBranch &&
+        // Others follow their source ref instead of being about this snapshot.
+        isSubmission(proposal) &&
         // Lanes of a stack ask for a review against exactly this state of the target.
         (body.exactTarget !== true ||
           proposal.targetSnapshot === targetSnapshot) &&
@@ -122,7 +127,7 @@ async function laneSubmit(request, response, context) {
       sourceSnapshot: sourceSnapshot.trim(),
       targetSnapshot,
       sourceBranch: body.sourceBranch ?? sourceLane.trim(),
-      targetBranch: body.targetBranch ?? (targetLane === 'lane_main' ? 'main' : targetLane),
+      targetBranch,
       status: open ? 'open' : 'draft',
       policyRefs: body.policyRefs,
       grantRefs: body.grantRefs,
@@ -130,7 +135,7 @@ async function laneSubmit(request, response, context) {
       auditEventRefs: body.auditEventRefs,
       metadata: {
         ...(body.metadata ?? {}),
-        submittedVia: 'collaboration.lane-submit',
+        submittedVia: LANE_SUBMIT,
       },
     }, context);
   } catch (error) {

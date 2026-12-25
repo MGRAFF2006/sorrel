@@ -973,12 +973,18 @@ pub(crate) fn write_tree_from_dir(
                 write_blob(store, &content)?
             };
 
+            let recorded = selection
+                .as_deref()
+                .and_then(|selection| selection.recorded_mode(&relative_path));
+            let mode = file_mode(&child_path)?
+                .or(recorded)
+                .unwrap_or(EntryMode::Normal);
             entries.push(TreeEntry {
                 name,
                 path: relative_path,
                 entry_type: EntryType::File,
                 object: ObjectRef::new(ObjectKind::Blob, blob.id),
-                mode: file_mode(&child_path)?,
+                mode,
                 size: Some(blob.size()),
                 content_hash: Some(blob.content_hash),
             });
@@ -1208,21 +1214,36 @@ pub(crate) fn parse_object_id(value: &str) -> SnapshotResult<ObjectId> {
         })
 }
 
-#[cfg(unix)]
-pub(crate) fn file_mode(path: &Path) -> SnapshotResult<EntryMode> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = fs::metadata(path).map_err(|source| SnapshotError::io(path, source))?;
-    if metadata.permissions().mode() & 0o111 != 0 {
-        Ok(EntryMode::Executable)
-    } else {
-        Ok(EntryMode::Normal)
-    }
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread see files as on a system without executable bits.
+    pub(crate) static NO_EXECUTABLE_BITS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
-#[cfg(not(unix))]
-pub(crate) fn file_mode(_path: &Path) -> SnapshotResult<EntryMode> {
-    Ok(EntryMode::Normal)
+/// Whether the file is executable, or `None` where files have no such bit, as on
+/// Windows. What is recorded then has to come from an earlier snapshot.
+pub(crate) fn file_mode(path: &Path) -> SnapshotResult<Option<EntryMode>> {
+    #[cfg(test)]
+    if NO_EXECUTABLE_BITS.get() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = fs::metadata(path).map_err(|source| SnapshotError::io(path, source))?;
+        Ok(Some(if metadata.permissions().mode() & 0o111 != 0 {
+            EntryMode::Executable
+        } else {
+            EntryMode::Normal
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// Which permissions a written file gets.
@@ -1302,7 +1323,7 @@ pub(crate) fn replace_file_with_mode(
         {
             let keeps = match mode {
                 FileMode::Keep => true,
-                FileMode::Recorded(mode) => file_mode(path)? == mode,
+                FileMode::Recorded(mode) => file_mode(path)?.is_none_or(|current| current == mode),
                 FileMode::Exact(_) => false,
             };
             if keeps {

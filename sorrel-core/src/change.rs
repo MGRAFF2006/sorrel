@@ -206,6 +206,22 @@ pub struct Change {
     pub description: Option<String>,
 }
 
+/// Whether two snapshots have the same files with the same contents, so that at
+/// most executable modes differ.
+pub fn differ_only_in_modes(
+    store: &impl ObjectStore,
+    one: &ObjectId,
+    other: &ObjectId,
+) -> ChangeResult<bool> {
+    let contents = |id| -> ChangeResult<Vec<_>> {
+        Ok(snapshot_entry_fingerprints(store, id)?
+            .into_iter()
+            .map(|(path, entry)| (path, entry.entry_type, entry.object))
+            .collect())
+    };
+    Ok(contents(one)? == contents(other)?)
+}
+
 /// Creates and stores a deterministic change object from two snapshots.
 pub fn create_change(
     store: &impl ObjectStore,

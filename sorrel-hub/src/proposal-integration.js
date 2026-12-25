@@ -3,6 +3,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { coreIntegration } from './core-integration.js';
 import { FsRepoSyncStore, encodePathSegment } from './fs-sync-store.js';
 import { HttpError, readJsonBody, sendJson } from './http.js';
+import { isSubmission } from './models.js';
 import { mirrorProposal } from './proposal-mutations.js';
 import { browseSnapshotChanges } from './sync-browser.js';
 import { assertCollectionRead, assertCoreAccess, assertProposalReferences } from './policy-guard.js';
@@ -19,6 +20,13 @@ export function resolveRequiredChecks(env = process.env) {
   // Core strictly validates each versioned repository configuration at use time.
   return config;
 }
+// The id of the default lane in a checkout. Submissions name it as their target.
+const DEFAULT_LANE = 'lane_main';
+// Where that lane may be published. The first is the default of the CLI.
+const DEFAULT_LANE_REFS = ['HEAD', 'main', DEFAULT_LANE];
+// Generation of a source that is a submitted snapshot rather than a ref.
+const SUBMITTED = 'submitted';
+
 export function createProposalIntegration(store, options) {
   const requiredChecks = options.requiredChecks ?? resolveRequiredChecks(options.env);
   const available = store.sync instanceof FsRepoSyncStore && typeof store.rootDir === 'string';
@@ -31,6 +39,29 @@ export function createProposalIntegration(store, options) {
     if (binding.inputs.repositoryId) await assertCoreAccess(context, 'repo.read', { kind: 'repo', id: binding.inputs.repositoryId });
   };
   const lookup = (collection, id) => store[collection].get(id);
+  function sameRef(branch, lane) {
+    if (branch && lane && branch !== lane) throw blocked('branch and lane must name the same canonical ref');
+    return branch || lane;
+  }
+  function findTargetRef({ syncRepoId, targetBranch, targetLane }) {
+    if (targetLane !== DEFAULT_LANE) return sameRef(targetBranch, targetLane);
+    // Submissions have the branch `main` by default, which nobody chose.
+    if (targetBranch && targetBranch !== 'main') return targetBranch;
+    const isPublished = name => store.sync.getRefRecord(syncRepoId, name) !== undefined;
+    if (!targetBranch && isPublished(DEFAULT_LANE)) return DEFAULT_LANE;
+    const published = DEFAULT_LANE_REFS.filter(isPublished);
+    if (published.length > 1) {
+      throw blocked(`the default lane could be ref ${published.join(' or ')}; set targetLane and targetBranch of the proposal to the one to integrate into`);
+    }
+    return published[0] ?? DEFAULT_LANE_REFS[0];
+  }
+  /** Refs whose absence decided what the inputs name, so publication checks it again. */
+  function absentRefs({ targetBranch, targetLane }, { sourceRef, sourceGeneration, targetRef }) {
+    const absent = sourceGeneration === SUBMITTED ? [sourceRef] : [];
+    const isNamed = targetBranch ? targetBranch !== 'main' : targetRef === DEFAULT_LANE;
+    if (targetLane !== DEFAULT_LANE || isNamed) return absent;
+    return [...absent, ...DEFAULT_LANE_REFS.filter(name => name !== targetRef)];
+  }
   function proposalInputs(proposal) {
     const provenance = lookup('proposalAuthors', proposal.id);
     if (!provenance || !proposal.authorPrincipal || provenance.principal.type !== proposal.authorPrincipal.type || provenance.principal.id !== proposal.authorPrincipal.id) {
@@ -39,22 +70,29 @@ export function createProposalIntegration(store, options) {
     if (!proposal.syncRepoId) throw blocked('proposal requires a sync repository');
     const project = store.getProject(proposal.projectId);
     if (!project?.repositoryIds?.includes(proposal.syncRepoId) && store.getRepository(proposal.syncRepoId)?.projectId !== proposal.projectId) throw blocked('sync repository must be linked to the proposal project');
-    const ref = (branch, lane) => {
-      if (branch && lane && branch !== lane) throw blocked('branch and lane must name the same canonical ref');
-      return branch || lane;
-    };
-    const sourceRef = ref(proposal.sourceBranch, proposal.sourceLane);
-    const targetRef = ref(proposal.targetBranch, proposal.targetLane);
+    const sourceRef = sameRef(proposal.sourceBranch, proposal.sourceLane);
+    const targetRef = findTargetRef(proposal);
     if (!sourceRef || !targetRef) throw blocked('proposal requires explicit source and target refs');
-    const sourceSnapshot = store.sync.getRef(proposal.syncRepoId, sourceRef);
-    const targetSnapshot = store.sync.getRef(proposal.syncRepoId, targetRef);
-    if (!sourceSnapshot || !targetSnapshot) throw blocked('source or target ref is missing');
-    const sourceGeneration = store.sync.getRefRecord(proposal.syncRepoId, sourceRef).generation ?? 'legacy';
-    const targetGeneration = store.sync.getRefRecord(proposal.syncRepoId, targetRef).generation ?? 'legacy';
+    const target = store.sync.getRefRecord(proposal.syncRepoId, targetRef);
+    if (!target) throw blocked(`target ref ${targetRef} is missing; publish it first`);
+    // A submission uploads its snapshot without publishing a ref for the lane.
+    const source = store.sync.getRefRecord(proposal.syncRepoId, sourceRef)
+      ?? (proposal.sourceSnapshot && { snapshot: proposal.sourceSnapshot, generation: SUBMITTED });
+    if (!source) throw blocked(`source ref ${sourceRef} is missing and the proposal has no source snapshot`);
+    const { snapshot: sourceSnapshot, generation: sourceGeneration = 'legacy' } = source;
+    const { snapshot: targetSnapshot, generation: targetGeneration = 'legacy' } = target;
     return { sourceGeneration, targetGeneration, proposalId: proposal.id, projectId: proposal.projectId, repositoryId: proposal.repositoryId ?? null,
       repoId: proposal.syncRepoId, sourceRef, targetRef, sourceSnapshot, targetSnapshot, author: provenance.principal,
       review: { proposal, workflows: (proposal.workflowRunIds ?? []).map(id => store.getWorkflowRun(id)),
         comments: store.listReviewComments({ proposalId: proposal.id }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0) } };
+  }
+  /** A submission is about one snapshot. Other proposals follow their ref. */
+  const isAboutOther = (proposal, inputs) => isSubmission(proposal) && proposal.sourceSnapshot !== inputs.sourceSnapshot;
+  function checkSubmitted(proposal, inputs) {
+    const { sourceRef } = inputs;
+    if (isAboutOther(proposal, inputs)) {
+      throw blocked(`source ref ${sourceRef} is not at the snapshot of this proposal; submit the lane again, or publish that snapshot there`);
+    }
   }
   function request(context, proposal, operation, extra = {}) {
     const inputs = proposalInputs(proposal);
@@ -119,6 +157,10 @@ export function createProposalIntegration(store, options) {
       if (!binding) return sendJson(response, 200, { data: { state: 'unprepared', requiredChecksConfigured: Boolean(requiredChecks[proposal.syncRepoId]?.checks?.length) } });
       await authorizeBinding(context, binding);
       const readiness = await coreIntegration(request(context, proposal, 'readiness', evidence(binding)), context.datasetLease);
+      if (isAboutOther(proposal, binding.inputs)) {
+        readiness.ready = false;
+        readiness.blockers = [...new Set([...readiness.blockers, 'superseded_source'])];
+      }
       return sendJson(response, 200, { data: { state: binding.conflicts.length ? 'conflicted' : readiness.ready ? 'ready' : 'blocked', binding: publicBinding(binding), ...readiness } });
     }
     if (requestMessage.method !== 'POST') throw new HttpError(405, 'integration subresource requires GET or POST', 'method_not_allowed');
@@ -137,13 +179,15 @@ export function createProposalIntegration(store, options) {
       if (completed) throw blocked('proposal already has a publication receipt');
       const binding = lookup('proposalBindings', proposalId)?.binding;
       if (!binding || binding.id !== body.bindingId || binding.inputs.targetSnapshot !== body.expectedTargetSnapshot) throw blocked('binding or expected target mismatch');
+      checkSubmitted(proposal, binding.inputs);
       const evaluation = request(context, proposal, 'integrate', evidence(binding));
       const evaluatedInputs = JSON.stringify(evaluation);
       const result = await coreIntegration(evaluation, context.datasetLease);
       if (!result.ready) throw blocked('integration remains blocked', { blockers: result.blockers });
       // All ref writers and proposal/evidence mutations share the enclosing queue.
       // Re-read after the asynchronous Core evaluation immediately before CAS.
-      if (store.sync.getRef(binding.inputs.repoId, binding.inputs.targetRef) !== body.expectedTargetSnapshot || store.sync.getRef(binding.inputs.repoId, binding.inputs.sourceRef) !== binding.inputs.sourceSnapshot) throw blocked('source or target moved');
+      const current = proposalInputs(store.getProposal(proposalId));
+      if (current.targetRef !== binding.inputs.targetRef || current.targetSnapshot !== body.expectedTargetSnapshot || current.sourceSnapshot !== binding.inputs.sourceSnapshot) throw blocked('source or target moved');
       if (evaluatedInputs !== JSON.stringify(request(context, store.getProposal(proposalId), 'integrate', evidence(binding)))) throw blocked('review inputs, requirements or authority changed during evaluation');
       context.datasetLease?.assert();
       const receipt = { version: 1, operationId, bindingId: binding.id, proposalId, repoId: binding.inputs.repoId,
@@ -157,7 +201,8 @@ export function createProposalIntegration(store, options) {
       store.sync.publishRef(receipt.repoId, receipt.targetRef, body.expectedTargetSnapshot, receipt.candidateSnapshot, result.closure, receipt, () => {
         context.datasetLease?.assert();
         if (result.authorityValidUntil && Date.now() >= Date.parse(result.authorityValidUntil)) throw blocked('authority lifetime changed; retry with fresh validation');
-      }, { targetGeneration: binding.inputs.targetGeneration, sourceRef: binding.inputs.sourceRef, sourceSnapshot: binding.inputs.sourceSnapshot, sourceGeneration: binding.inputs.sourceGeneration, authorityValidUntil: result.authorityValidUntil });
+      }, { targetGeneration: binding.inputs.targetGeneration, sourceRef: binding.inputs.sourceRef, sourceSnapshot: binding.inputs.sourceSnapshot, sourceGeneration: binding.inputs.sourceGeneration,
+        absentRefs: absentRefs(proposal, binding.inputs), authorityValidUntil: result.authorityValidUntil });
       options.integrationFault?.('ref');
       const outcome = finish(operation, receipt).outcome;
       options.integrationFault?.('metadata');
@@ -167,12 +212,15 @@ export function createProposalIntegration(store, options) {
     if (subResource === 'integration') {
       fields(body, []);
       if (!['open', 'approved'].includes(proposal.status)) throw blocked('open the proposal before preparing integration');
-      const result = await coreIntegration(request(context, proposal, 'prepare', { nonce: randomUUID() }), context.datasetLease);
+      const preparation = request(context, proposal, 'prepare', { nonce: randomUUID() });
+      checkSubmitted(proposal, preparation.inputs);
+      const result = await coreIntegration(preparation, context.datasetLease);
       write('proposalBindings', { id: proposalId, binding: result.binding });
       return sendJson(response, 201, { data: { state: result.binding.conflicts.length ? 'conflicted' : 'prepared', binding: publicBinding(result.binding) } });
     }
     const binding = lookup('proposalBindings', proposalId)?.binding;
     if (!binding || binding.id !== body.bindingId) throw blocked('explicit current bindingId is required');
+    checkSubmitted(proposal, binding.inputs);
     if (subResource === 'approvals') {
       fields(body, ['bindingId', 'candidateSnapshot']);
       if (body.candidateSnapshot !== binding.candidateSnapshot) throw blocked('approval candidate mismatch');

@@ -111,8 +111,9 @@ cd sorrel-hub-web && npm run dev
 # http://127.0.0.1:5180
 ```
 
-Create or note the hub repository id (must match your local `manifest.json`
-`repoId`, or pass `--repo-id` explicitly when adding the remote).
+Create or note the hub repository id (must match the `repoId` that `sorrel status --json`
+shows, or pass `--repo-id` explicitly when adding the remote). A new checkout gets
+the id of the repository with its first pull.
 
 ## 2. Add a remote
 

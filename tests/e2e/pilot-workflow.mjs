@@ -73,7 +73,8 @@ export async function runPilotWorkflow() {
     root = await mkdtemp(path.join(tmpdir(), 'sorrel-pilot-workflow-'));
     const work = path.join(root, 'author');
     const privateWork = path.join(root, 'other-team');
-    await Promise.all([mkdir(work), mkdir(privateWork)]);
+    const plainWork = path.join(root, 'defaults');
+    await Promise.all([mkdir(work), mkdir(privateWork), mkdir(plainWork)]);
     const cli = async (cwd, args, actor = 'alice') => JSON.parse((await execute(binary, [...args, '--json'], {
       cwd, env: { ...env, SORREL_HUB_TOKEN: tokens[actor] }, timeout: 30000, maxBuffer: 1024 * 1024,
     })).stdout);
@@ -81,6 +82,7 @@ export async function runPilotWorkflow() {
     const tokens = {};
     const alpha = (await cli(work, ['init'])).repoId;
     const beta = (await cli(privateWork, ['init'])).repoId;
+    const gamma = (await cli(plainWork, ['init'])).repoId;
     const movedRepo = `${alpha}_moved`;
 
     const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -107,7 +109,8 @@ export async function runPilotWorkflow() {
     grant('alice', 'repo', movedRepo, ['repo.read']);
     grant('moved-reader', 'project', 'project_alpha', ['proposal.read']);
     grant('moved-reader', 'repo', movedRepo, ['repo.read']);
-    for (const [actor, team, repo] of [['alice', 'alpha', alpha], ['bob', 'alpha', alpha], ['ci', 'alpha', alpha], ['eve', 'beta', beta]]) {
+    for (const [actor, team, repo] of [['alice', 'alpha', alpha], ['bob', 'alpha', alpha], ['ci', 'alpha', alpha], ['eve', 'beta', beta],
+      ['alice', 'gamma', gamma], ['bob', 'gamma', gamma], ['ci', 'gamma', gamma]]) {
       if (actor !== 'ci') grant(actor, 'org', `org_${team}`, ['org.read', 'org.write', 'project.create']);
       grant(actor, 'project', `project_${team}`, actor === 'ci' ? ['proposal.read'] : [
         'project.read', 'project.write', 'proposal.read', 'proposal.write', 'proposal.review',
@@ -122,7 +125,8 @@ export async function runPilotWorkflow() {
     const hubEnv = { ...env, SORREL_PILOT_TEST_ROOT: root, SORREL_HUB_AUTH: 'oidc',
       SORREL_OIDC_ISSUER: issuer, SORREL_OIDC_AUDIENCE: 'pilot-test', SORREL_OIDC_JWKS_URI: `${issuer}/jwks`,
       SORREL_HUB_TRUSTED_GRANTS_FILE: grantsFile,
-      SORREL_HUB_REQUIRED_CHECKS_JSON: JSON.stringify({ [alpha]: { version: 1, checks: [{ id: 'test', reporter: principal('ci') }] } }),
+      SORREL_HUB_REQUIRED_CHECKS_JSON: JSON.stringify(Object.fromEntries([alpha, gamma].map(repo =>
+        [repo, { version: 1, checks: [{ id: 'test', reporter: principal('ci') }] }]))),
     };
     hub = await startHub(hubEnv, aborter.signal);
     log(`disposable Hub ready ${JSON.stringify({ root, pid: hub.pid })}`);
@@ -144,6 +148,7 @@ export async function runPilotWorkflow() {
     };
     await project('alpha', 'alice', alpha);
     await project('beta', 'eve', beta);
+    await project('gamma', 'alice', gamma);
     expect(await call('/session', undefined, null), 200);
     expect(await call('/projects', undefined, null), 401);
     expect(await call('/projects', undefined, null, undefined, { authorization: 'Bearer invalid' }), 401);
@@ -427,6 +432,41 @@ export async function runPilotWorkflow() {
     await execute(process.execPath, ['verify.mjs'], { cwd: recoveredWork, env: { PATH: env.PATH }, timeout: 10000 });
     await isolation();
     log('fresh reviewer CLI pull matches tested candidate after recovery; isolation persists');
+
+    // Submit, review and integrate with the default refs and lanes of the CLI.
+    await cli(plainWork, ['remote', 'add', 'origin', hub.url, '--repo-id', gamma]);
+    await writeFile(path.join(plainWork, 'base.txt'), 'base\n');
+    await cli(plainWork, ['change', 'create', '-m', 'base']);
+    await cli(plainWork, ['push', 'origin']);
+    await cli(plainWork, ['lane', 'switch', (await cli(plainWork, ['lane', 'create', '--name', 'feature'])).object.id]);
+    await writeFile(path.join(plainWork, 'feature.txt'), 'feature\n');
+    const feature = (await cli(plainWork, ['change', 'create', '-m', 'feature'])).object.resultingSnapshot.id;
+    const submitted = (await cli(plainWork, ['lane', 'submit', '--project-id', 'project_gamma'])).proposal;
+    const plainEndpoint = `/admin/proposals/${submitted.id}`;
+    const plain = expect(await call(`${plainEndpoint}/integration`, {}), 201).data.binding;
+    assert.equal(plain.inputs.sourceSnapshot, feature);
+    expect(await call(`${plainEndpoint}/integrate`, integrateBody(plain)), 409);
+    expect(await approve(plain), 201);
+    expect(await call(`${plainEndpoint}/check-reports`, reportBody(plain, 'succeeded'), 'ci'), 201);
+    assert.equal(expect(await call(`${plainEndpoint}/integrate`, integrateBody(plain)), 200).data.state, 'integrated');
+    assert.equal((await cli(plainWork, ['proposal', 'show', submitted.id])).integration.state, 'integrated');
+    const plainCheckout = await mkdtemp(path.join(root, 'defaults-pulled-'));
+    await cli(plainCheckout, ['init'], 'bob');
+    await cli(plainCheckout, ['remote', 'add', 'origin', hub.url, '--repo-id', gamma], 'bob');
+    for (const [cwd, actor] of [[plainCheckout, 'bob'], [plainWork, 'alice']]) {
+      if (cwd === plainWork) await cli(cwd, ['lane', 'switch', 'lane_main']);
+      assert.equal((await cli(cwd, ['pull', 'origin'], actor)).snapshot.id, plain.candidateSnapshot);
+      assert.equal(await readFile(path.join(cwd, 'feature.txt'), 'utf8'), 'feature\n');
+    }
+    // The next change can come from the checkout that only pulled.
+    await cli(plainCheckout, ['lane', 'switch', (await cli(plainCheckout, ['lane', 'create', '--name', 'next'])).object.id]);
+    await writeFile(path.join(plainCheckout, 'next.txt'), 'next\n');
+    const next = (await cli(plainCheckout, ['change', 'create', '-m', 'next'])).object.resultingSnapshot.id;
+    const second = (await cli(plainCheckout, ['lane', 'submit', '--project-id', 'project_gamma'])).proposal;
+    const prepared = expect(await call(`/admin/proposals/${second.id}/integration`, {}), 201).data.binding;
+    assert.equal(prepared.inputs.sourceSnapshot, next);
+    assert.ok(prepared.candidateSnapshot);
+    log('push, lane submit, review, integration and pull work with the default refs and lanes of the CLI');
     log('LOCAL protocol/OIDC proof passed; live identity, public edge and hosted workflow require separate evidence');
   } finally {
     try {

@@ -48,7 +48,10 @@ struct RefGuard {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Guard {
     target: RefGuard,
-    source: RefGuard,
+    /// `None` if the source is a submitted snapshot, without a ref.
+    source: Option<RefGuard>,
+    /// Refs that must not exist.
+    absent: Vec<PathBuf>,
     authority_valid_until: Option<String>,
 }
 struct WriteFailure {
@@ -91,6 +94,14 @@ pub(super) fn contained(root: &Path, path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+fn check_absent(root: &Path, path: &Path) -> io::Result<()> {
+    contained(root, path)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::other("a ref appeared before publication")),
+    }
 }
 fn check_ref(root: &Path, guard: &RefGuard) -> io::Result<()> {
     contained(root, &guard.path)?;
@@ -143,7 +154,12 @@ fn atomic_write(
             drop(file);
             if let Some(guard) = guard {
                 check_ref(root, &guard.target)?;
-                check_ref(root, &guard.source)?;
+                if let Some(source) = &guard.source {
+                    check_ref(root, source)?;
+                }
+                for path in &guard.absent {
+                    check_absent(root, path)?;
+                }
                 if let Some(until) = guard.authority_valid_until {
                     let until = until.parse::<jiff::Timestamp>().map_err(io::Error::other)?;
                     if jiff::Timestamp::now() >= until {
@@ -364,11 +380,12 @@ mod tests {
                     snapshot: "target".into(),
                     generation: "one".into(),
                 },
-                source: RefGuard {
+                source: Some(RefGuard {
                     path: source.clone(),
                     snapshot: "source".into(),
                     generation: "two".into(),
-                },
+                }),
+                absent: Vec::new(),
                 authority_valid_until: Some("2000-01-01T00:00:00Z".into()),
             })
         };
@@ -410,6 +427,9 @@ mod tests {
         );
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
         let outside = root.path().join("../outside");
+        assert!(check_absent(root.path(), &source).is_err());
+        assert!(check_absent(root.path(), &root.path().join("missing")).is_ok());
+        assert!(check_absent(root.path(), &outside).is_err());
         assert!(atomic_write(root.path(), &outside, b"never", None, None).is_err());
     }
     #[cfg(target_os = "linux")]

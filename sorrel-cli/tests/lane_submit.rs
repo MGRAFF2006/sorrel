@@ -241,6 +241,9 @@ fn default_pull_stays_on_published_snapshot_until_merged_work_is_pushed() {
     assert_eq!(pull(), published["snapshot"]);
     assert_eq!(readme(), "main\n");
 
+    // Work in a checkout belongs to the repository it was pulled from.
+    assert_eq!(run(reader.path(), &["status"])["repoId"], repo_id.as_str());
+
     let feature = run(author.path(), &["lane", "create", "--name", "feature"]);
     let lane = feature["object"]["id"].as_str().unwrap();
     run(author.path(), &["lane", "switch", lane]);
@@ -402,6 +405,10 @@ fn run_lane_submit(authenticated: bool) {
             request
         }
     };
+    let projects: Value = hub_get("/projects").call().unwrap().into_json().unwrap();
+    let project = &projects["data"][0];
+    assert_eq!(project["id"], submit["projectId"]);
+    assert_eq!(project["repositoryIds"], serde_json::json!([repo_id]));
     let comparison: Value = hub_get(&format!("/admin/proposals/{proposal_id}/changes"))
         .call()
         .unwrap()

@@ -564,11 +564,12 @@ Proposal records may carry lane-submit fields: `syncRepoId`, `sourceLane`,
 
 - `POST /collaboration/lane-submit` — create (or reuse) an open proposal for a
   lane tip. Required: `projectId`, `title`, `sourceLane`, `sourceSnapshot`.
-  Optional: `syncRepoId`, `targetLane`, `targetSnapshot`, `exactTarget`,
+  Optional: `syncRepoId`, `targetLane`, `targetBranch`, `targetSnapshot`, `exactTarget`,
   `authorPrincipal`, Core refs.
   Idempotent for the same `projectId` + `syncRepoId` + `sourceLane` +
-  `sourceSnapshot` + `targetLane`, and with `exactTarget: true` also the same
-  `targetSnapshot`, while status is `open` or `draft` (`{ data, reused }`).
+  `sourceSnapshot` + `targetLane` + `targetBranch`, and with `exactTarget: true` also the same
+  `targetSnapshot`, while status is `open` or `draft` (`{ data, reused }`). Proposals
+  made in other ways are not reused, as they follow their source ref.
 - `GET /collaboration/proposal-summary?projectId=&syncRepoId=` — counts by
   status plus open/draft list.
 
@@ -637,7 +638,8 @@ required test checks. Unknown config fields fail closed. Increment the version
 when requirements change. Standalone configuration/grants/policies load on start;
 apply operator changes by restarting the sole writer, never editing data files.
 
-The proposal's sync repository must belong to its project. The initiating actor
+The proposal's sync repository must belong to its project; `sorrel lane submit` links
+it when it creates the project, others need `POST /projects/:id/repositories`. The initiating actor
 needs `proposal.read` and `proposal.review` on the actual project, plus `repo.read`,
 `repo.object.write`, `repo.ref.write` and explicit `proposal.integrate` on the
 actual repository. A reviewer needs project `proposal.read`/`proposal.review`
@@ -669,6 +671,19 @@ identical delivery is idempotent, and a new attempt cannot reuse an earlier run
 identity. Producers must execute the actual candidate and attest real results.
 Hub trusts configured producers' attestations; it does not independently execute
 or verify their test harness.
+
+A lane is not a ref. The source is the ref named like the source lane if there is
+one, otherwise the proposal's `sourceSnapshot`, which `sorrel lane submit` uploads
+without publishing a ref. A proposal of `sorrel lane submit` keeps its
+`sourceSnapshot`, and preparation is refused if that ref is not at the submitted
+snapshot; other proposals follow their ref. A ref that appears later invalidates
+the binding. For the target lane `lane_main`, a `targetBranch` other than `main`
+names the ref. Otherwise it is `HEAD`, where `sorrel push` publishes by default,
+`main` or `lane_main`. If the repository has more than one of them, preparation is
+refused until `targetLane` and `targetBranch` of the proposal both name one.
+Without any `targetBranch`, which only other clients than the CLI leave out, a
+published `lane_main` is used directly. Every other target lane must be a
+published ref.
 
 The binding covers project/repository/proposal identities, canonical source and
 target refs, exact tips and ref generations, merge base/result/candidate, the

@@ -551,6 +551,9 @@ Work that needs a lane still in review can build on it: `sorrel lane create
 
 After review, run `sorrel merge "$LANE" && sorrel push origin` on `lane_main`
 to integrate locally and publish the result for other checkouts to pull.
+A filesystem Hub with [required checks](../sorrel-hub/README.md#consequential-proposal-integration)
+can do that instead: it integrates the submitted snapshot into the ref that
+`sorrel push` publishes, and `sorrel pull origin` gets the result.
 Hub's “Mark as merged” only records the decision.
 Without `jq`, copy the lane id from `sorrel lane list`.
 
