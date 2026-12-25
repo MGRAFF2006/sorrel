@@ -14,6 +14,7 @@ pub mod doctor;
 pub mod env_cmd;
 pub mod hub;
 pub mod linediff;
+pub mod mcp;
 pub mod preview;
 pub mod repo;
 pub mod restore;

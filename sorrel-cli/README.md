@@ -310,6 +310,37 @@ such a repository. Optional fields in supported v0 manifests remain intact.
 { "lane": "lane_main", "snapshot": "<64-hex object id>" }
 ```
 
+## Tools for agents (MCP)
+
+`sorrel mcp` offers everyday commands as tools of the
+[Model Context Protocol](https://modelcontextprotocol.io) over standard input and
+output. Start it in the workspace. For a client that reads `.mcp.json`:
+
+```json
+{"mcpServers": {"sorrel": {"command": "sorrel", "args": ["mcp"]}}}
+```
+
+| Tools | Command |
+| --- | --- |
+| `status`, `diff`, `log` | the same |
+| `change_create` | `change create`, also for selected paths and hunks |
+| `lane_list`, `lane_create`, `lane_switch` | `lane …` |
+| `merge`, `merge_continue`, `merge_abort` | `merge` |
+| `undo`, `checkpoint_create`, `checkpoint_list`, `checkpoint_restore` | `undo`, `checkpoint …` |
+| `lane_submit` | `lane submit`, with the sign-in of `sorrel login` |
+| `workflow_run`, `run_list`, `run_logs` | `workflow run`, `run …` |
+
+Each call runs the command itself, so it refuses the same things, reports the same
+JSON and leaves the same operation log. `lane_switch`, `merge`, `undo` and
+`checkpoint_restore` accept `dryRun`. `sorrel mcp --read-only` offers only tools
+that change nothing. There are no tools for secrets, grants, sign-in, Git or
+`--force`; a workflow that needs a secret still needs its grant.
+
+Calls that use the workspace wait for each other; a running workflow does not
+block them. A client that cancels a call gets no answer, but the command
+finishes. The server speaks protocol revision 2026-07-28, and 2025-11-25 and
+2025-06-18 for clients that open with `initialize`.
+
 ## Workflow file
 
 Create `sorrel.workflow.yml` in the repository root (or pass `--file`):

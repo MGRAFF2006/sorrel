@@ -49,8 +49,8 @@ separate from receipt-backed integration.
 
 ## 4. Give agents a small, useful integration surface
 
-Start a narrow MCP adapter over tested CLI/Core contracts: status, diff, lane
-operations, submission, checks and run results. Add handoff bundles pinned to a
+Extend the MCP adapter (`sorrel mcp`), which covers local work, submission and run
+results, with the state of proposals and checks. Add handoff bundles pinned to a
 base snapshot, with task context, paths, open questions and verification results.
 Explain policy denials with effective scope, expiry and the next approval step;
 explanations never grant access.

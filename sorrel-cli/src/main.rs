@@ -140,6 +140,12 @@ enum Commands {
         #[command(subcommand)]
         command: sorrel_cli::run_log::RunCommand,
     },
+    /// Offer everyday commands to agents as MCP tools over standard input and output.
+    Mcp {
+        /// Offer only tools that change nothing.
+        #[arg(long)]
+        read_only: bool,
+    },
     /// Configure and inspect sync remotes.
     Remote {
         #[command(subcommand)]
@@ -663,6 +669,10 @@ fn run(cli: Cli) -> io::Result<ExitCode> {
         Commands::Login(args) => sorrel_cli::auth_cmd::login(args)?,
         Commands::Logout(args) => sorrel_cli::auth_cmd::logout(args)?,
         Commands::Auth { command } => sorrel_cli::auth_cmd::status(&command)?,
+        Commands::Mcp { read_only } => {
+            // The commands it runs lock the workspace, each for itself.
+            return sorrel_cli::mcp::serve(read_only).map(|()| ExitCode::SUCCESS);
+        }
         command => return run_workspace(cli.json, command),
     };
     if cli.json {
@@ -933,7 +943,7 @@ fn execute(command: Commands) -> io::Result<CommandOutput> {
             RemoteCommand::Add(args) => remote_add_output(args),
             RemoteCommand::List => remote_list_output(),
         },
-        Commands::Login(_) | Commands::Logout(_) | Commands::Auth { .. } => {
+        Commands::Login(_) | Commands::Logout(_) | Commands::Auth { .. } | Commands::Mcp { .. } => {
             unreachable!("account commands run before workspace setup")
         }
         Commands::Push(args) => push_output(args),

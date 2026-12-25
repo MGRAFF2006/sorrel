@@ -162,6 +162,14 @@ that a provider path protects would no longer be protected at the new place. The
 and no SDK linkage. See
 [the opt-in and backup guide](https://github.com/MGRAFF2006/sorrel/blob/main/sorrel-cli/README.md#isolated-lane-directories-source-builds-only).
 
+## MCP server
+
+`sorrel mcp` (`sorrel-cli/src/mcp.rs`) translates tool calls to command lines and
+runs the same executable with `--json` for each. It holds no engine state and
+takes no lock, so its tools cannot do more than the commands, and policy,
+recovery and output have one implementation. Values are passed as `--flag=value`
+or after `--` and never become options.
+
 ## Change, lane, and merge flow
 
 `status`, `diff`, and `change create` use Core's `materialize_workspace_snapshot`,
@@ -185,8 +193,8 @@ publication. Containing directories retain normal ignore/secret filtering;
 file/directory replacements require selecting the replaced path. The normal
 change objects, durable operation journal and active-lane publication still apply.
 Omitting selectors keeps full-workspace behavior. Selective recording rejects a
-pending merge and does not bypass recovery's dirty-work guard. This source-only
-feature provides no hunk staging or separate lane checkout.
+pending merge and does not bypass recovery's dirty-work guard. There is no staging
+area.
 
 Files named `.env` or `.env.*` are always protected, except `.env.example`, which
 follows ordinary ignore rules unless explicitly configured as a secret source.
