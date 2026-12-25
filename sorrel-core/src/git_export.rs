@@ -177,8 +177,9 @@ pub struct GitExportOptions {
     pub branch: String,
     /// Tip snapshot to export (inclusive ancestors).
     pub tip_snapshot: ObjectId,
-    /// Optional snapshot id → existing Git SHA map (skip re-export).
-    pub snapshot_to_git: BTreeMap<ObjectId, String>,
+    /// Git SHA → snapshot id of commits exported or imported before. Those that
+    /// exist at the destination are reused instead of written again.
+    pub known_commits: BTreeMap<String, ObjectId>,
     /// When true, create the destination repo with `git init` if missing.
     pub init_if_missing: bool,
 }
@@ -191,7 +192,7 @@ impl GitExportOptions {
             git_path: git_path.into(),
             branch: "main".to_owned(),
             tip_snapshot,
-            snapshot_to_git: BTreeMap::new(),
+            known_commits: BTreeMap::new(),
             init_if_missing: true,
         }
     }
@@ -217,8 +218,10 @@ pub struct ExportResult {
     pub commits: Vec<ExportedCommit>,
     /// Git SHA of the tip commit after export.
     pub head_git_sha: String,
-    /// Updated snapshot → Git SHA map (includes reused entries).
-    pub snapshot_to_git: BTreeMap<ObjectId, String>,
+    /// Git SHA → snapshot id for every known commit, including
+    /// [`GitExportOptions::known_commits`]. A snapshot has several commits when
+    /// repositories hold different ones for it.
+    pub git_to_snapshot: BTreeMap<String, ObjectId>,
     /// Branch that was updated.
     pub branch: String,
 }
@@ -264,26 +267,21 @@ pub fn git_export_recorded(
         open_or_init_repository(&options.git_path, &options.branch, options.init_if_missing)?;
     let ordered = topological_ancestors(store, options.tip_snapshot)?;
 
-    let mut snapshot_to_git = options.snapshot_to_git.clone();
+    let mut exported = commits_at_destination(&repo, &options.branch, &options.known_commits)?;
+    let mut git_to_snapshot = options.known_commits;
     let mut commits = Vec::with_capacity(ordered.len());
     let mut tree_cache: BTreeMap<ObjectId, git2::Oid> = BTreeMap::new();
 
     for snapshot_id in ordered {
-        if let Some(existing) = snapshot_to_git.get(&snapshot_id).cloned() {
-            if let Ok(oid) = git2::Oid::from_str(&existing) {
-                if repo.find_commit(oid).is_ok() {
-                    let snapshot = read_snapshot(store, &snapshot_id)?;
-                    commits.push(ExportedCommit {
-                        snapshot_id,
-                        git_sha: existing,
-                        message: snapshot_message(&snapshot),
-                        created: false,
-                    });
-                    continue;
-                }
-            }
-            // Mapped SHA is missing in this destination repo — re-export.
-            snapshot_to_git.remove(&snapshot_id);
+        if let Some(existing) = exported.get(&snapshot_id) {
+            let snapshot = read_snapshot(store, &snapshot_id)?;
+            commits.push(ExportedCommit {
+                snapshot_id,
+                git_sha: existing.to_string(),
+                message: snapshot_message(&snapshot),
+                created: false,
+            });
+            continue;
         }
 
         let snapshot = read_snapshot(store, &snapshot_id)?;
@@ -292,12 +290,8 @@ pub fn git_export_recorded(
 
         let mut parent_commits = Vec::new();
         for parent in &snapshot.parents {
-            if let Some(sha) = snapshot_to_git.get(&parent.id) {
-                if let Ok(oid) = git2::Oid::from_str(sha) {
-                    if let Ok(commit) = repo.find_commit(oid) {
-                        parent_commits.push(commit);
-                    }
-                }
+            if let Some(oid) = exported.get(&parent.id) {
+                parent_commits.push(repo.find_commit(*oid)?);
             }
         }
         let parent_refs: Vec<&git2::Commit<'_>> = parent_commits.iter().collect();
@@ -313,7 +307,8 @@ pub fn git_export_recorded(
             &parent_refs,
         )?;
         let git_sha = commit_oid.to_string();
-        snapshot_to_git.insert(snapshot_id, git_sha.clone());
+        exported.insert(snapshot_id, commit_oid);
+        git_to_snapshot.insert(git_sha.clone(), snapshot_id);
         commits.push(ExportedCommit {
             snapshot_id,
             git_sha,
@@ -322,9 +317,9 @@ pub fn git_export_recorded(
         });
     }
 
-    let head_git_sha = snapshot_to_git
+    let head_git_sha = exported
         .get(&options.tip_snapshot)
-        .cloned()
+        .map(ToString::to_string)
         .ok_or_else(|| GitExportError::UnsupportedEntry {
             path: String::new(),
             detail: "tip snapshot missing from export map".to_owned(),
@@ -333,7 +328,7 @@ pub fn git_export_recorded(
     let result = ExportResult {
         commits,
         head_git_sha,
-        snapshot_to_git,
+        git_to_snapshot,
         branch: options.branch,
     };
     update_branch(&repo, &result, force, || {
@@ -379,22 +374,52 @@ fn open_repository(path: &Path) -> GitExportResult<Option<git2::Repository>> {
         }
         Err(error) => return Err(error.into()),
     };
-    // libgit2 assumes the directory around a Git directory is its checkout.
-    // With `git init --separate-git-dir` it is not.
+    // A Git directory can serve a checkout elsewhere: through `core.worktree`,
+    // or because `git init --separate-git-dir` created it, where libgit2
+    // assumes the directory around it. Its index describes that checkout.
     if let Some(workdir) = repo.workdir() {
-        let same = |checkout: git2::Repository| {
-            Some(
-                std::fs::canonicalize(checkout.path()).ok()?
-                    == std::fs::canonicalize(repo.path()).ok()?,
-            )
-        };
-        if git2::Repository::open(workdir).ok().and_then(same) != Some(true) {
+        let named = std::fs::canonicalize(path).ok();
+        let is_named = |place: &Path| named.is_some() && std::fs::canonicalize(place).ok() == named;
+        if !is_named(workdir) && !is_named(&workdir.join(".git")) {
             return Err(unusable(
                 "this Git directory belongs to a checkout elsewhere; export to that checkout",
             ));
         }
     }
     Ok(Some(repo))
+}
+
+/// The commit in `repo` for each known snapshot that has one. If there are
+/// several, one that `branch` contains is chosen, so the export continues it.
+fn commits_at_destination(
+    repo: &git2::Repository,
+    branch: &str,
+    known: &BTreeMap<String, ObjectId>,
+) -> GitExportResult<BTreeMap<ObjectId, git2::Oid>> {
+    let tip = repo
+        .find_reference(&branch_ref_name(branch)?)
+        .and_then(|reference| reference.peel_to_commit())
+        .ok()
+        .map(|commit| commit.id());
+    let on_branch = |oid: git2::Oid| -> GitExportResult<bool> {
+        Ok(match tip {
+            Some(tip) => tip == oid || repo.graph_descendant_of(tip, oid)?,
+            None => false,
+        })
+    };
+    let mut commits: BTreeMap<ObjectId, git2::Oid> = BTreeMap::new();
+    for (sha, snapshot_id) in known {
+        let Ok(oid) = git2::Oid::from_str(sha) else {
+            continue;
+        };
+        if repo.find_commit(oid).is_err() {
+            continue;
+        }
+        if !commits.contains_key(snapshot_id) || on_branch(oid)? {
+            commits.insert(*snapshot_id, oid);
+        }
+    }
+    Ok(commits)
 }
 
 /// Completes or discards an export that was killed while it moved the branch
@@ -1448,7 +1473,7 @@ mod tests {
             let store = InMemoryObjectStore::new();
             let tip = snapshot_of_files(&store, &[("unused.txt", b"unused\n")]);
             let mut options = GitExportOptions::new(&dest, tip);
-            options.snapshot_to_git.insert(tip, commit.to_string());
+            options.known_commits.insert(commit.to_string(), tip);
 
             let error = git_export(&store, options).unwrap_err();
 
@@ -1692,7 +1717,7 @@ mod tests {
             let mut options = GitExportOptions::new(dest.path(), tip);
             if !first {
                 let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
-                options.snapshot_to_git = export.snapshot_to_git;
+                options.known_commits = export.git_to_snapshot;
             }
             let before = repo.refname_to_id("refs/heads/main").ok();
             let index = dest.path().join(".git/index");
@@ -1728,7 +1753,7 @@ mod tests {
         let dest = TempDir::new().unwrap();
         let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
         let mut options = GitExportOptions::new(dest.path(), tip);
-        options.snapshot_to_git = export.snapshot_to_git;
+        options.known_commits = export.git_to_snapshot;
         let index = dest.path().join(".git/index");
         let staged = std::fs::read(&index).unwrap();
 
@@ -1777,7 +1802,7 @@ mod tests {
         let dest = TempDir::new().unwrap();
         let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
         let mut options = GitExportOptions::new(dest.path(), tip);
-        options.snapshot_to_git = export.snapshot_to_git;
+        options.known_commits = export.git_to_snapshot;
         (store, dest, options)
     }
 
@@ -1891,6 +1916,54 @@ mod tests {
         git_export(&store, options).unwrap();
         assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
         assert_eq!(git_out(dest.path(), &["show", ":a.txt"]), "two\n");
+    }
+
+    #[test]
+    fn a_leftover_record_after_the_index_moved_does_not_undo_the_export() {
+        let (store, dest, options) = exported_once();
+        let record = dest.path().join(".git/sorrel-export");
+        {
+            let record = record.clone();
+            AFTER_BRANCH_MOVE.set(Some(Box::new(move || {
+                std::fs::remove_file(&record).unwrap();
+                std::fs::create_dir(record).unwrap();
+            })));
+        }
+        let export = git_export(&store, options).unwrap();
+
+        assert!(record.is_dir(), "the record could not be removed");
+        assert_eq!(
+            git_out(dest.path(), &["rev-parse", "main"]).trim(),
+            export.head_git_sha
+        );
+        assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
+        assert!(!dest.path().join(".git/index.lock").exists());
+    }
+
+    #[test]
+    fn a_git_directory_configured_for_another_checkout_is_refused() {
+        let store = InMemoryObjectStore::new();
+        let tip = make_sorrel_history(&store);
+        let parent = TempDir::new().unwrap();
+        let other = parent.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        let repo = parent.path().join("repo");
+        git(parent.path(), &["init", "--quiet", "repo"]);
+
+        for elsewhere in [other.to_str().unwrap(), "../../other"] {
+            git(&repo, &["config", "core.worktree", elsewhere]);
+            for path in [repo.join(".git"), repo.clone()] {
+                assert!(matches!(
+                    git_export(&store, GitExportOptions::new(path, tip)),
+                    Err(GitExportError::UnusableDestination { .. })
+                ));
+            }
+        }
+        assert_eq!(files_named(parent.path(), "a.txt"), Vec::<PathBuf>::new());
+
+        git(&repo, &["config", "core.worktree", ".."]);
+        git_export(&store, GitExportOptions::new(repo.join(".git"), tip)).unwrap();
+        assert!(repo.join("a.txt").exists());
     }
 
     #[test]
@@ -2074,7 +2147,7 @@ mod tests {
         let dest = TempDir::new().unwrap();
         let export = git_export(&store, GitExportOptions::new(dest.path(), older)).unwrap();
         let mut options = GitExportOptions::new(dest.path(), tip);
-        options.snapshot_to_git = export.snapshot_to_git;
+        options.known_commits = export.git_to_snapshot;
 
         git(dest.path(), &["config", "core.sparseCheckout", "true"]);
         assert!(matches!(
@@ -2143,7 +2216,7 @@ mod tests {
 
         let first = git_export(&store, GitExportOptions::new(dest.path(), tip)).expect("export");
         let mut options = GitExportOptions::new(dest.path(), tip);
-        options.snapshot_to_git = first.snapshot_to_git.clone();
+        options.known_commits = first.git_to_snapshot.clone();
         let second = git_export(&store, options).expect("re-export");
         assert!(second.commits.iter().all(|c| !c.created));
         assert_eq!(second.head_git_sha, first.head_git_sha);
@@ -2162,7 +2235,7 @@ mod tests {
         let repo = git2::Repository::open(dest.path()).unwrap();
         let git_only_tip = repo.refname_to_id("refs/heads/main").unwrap();
         let mut options = GitExportOptions::new(dest.path(), tip);
-        options.snapshot_to_git = first.snapshot_to_git;
+        options.known_commits = first.git_to_snapshot;
         assert!(matches!(
             git_export(&store, options.clone()),
             Err(GitExportError::NonFastForward { .. })
@@ -2223,11 +2296,7 @@ mod tests {
 
         let dest = TempDir::new().unwrap();
         let mut options = GitExportOptions::new(dest.path(), imported.head_snapshot);
-        options.snapshot_to_git = imported
-            .git_to_snapshot
-            .iter()
-            .map(|(sha, id)| (*id, sha.clone()))
-            .collect();
+        options.known_commits = imported.git_to_snapshot;
         let exported = git_export(&store, options).expect("export");
         assert!(exported.commits.iter().any(|c| c.created));
         git(dest.path(), &["checkout", "main"]);

@@ -607,3 +607,53 @@ fn export_refuses_a_destination_workspace_with_a_pending_merge() {
         }
     }
 }
+
+#[test]
+fn exporting_elsewhere_keeps_the_first_mirror_in_sync() {
+    let source_temp = TempDir::new().expect("source temp");
+    let source = source_temp.path();
+    git(source, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(source.join("a.txt"), "one\n").unwrap();
+    git(source, &["add", "a.txt"]);
+    // The body is not part of a snapshot, so a new export gets another SHA.
+    git(source, &["commit", "--quiet", "-m", "first", "-m", "body"]);
+    let original = git_stdout(source, &["rev-parse", "main"]);
+
+    let temp = TempDir::new().expect("temp");
+    let root = temp.path();
+    let from = source.to_str().unwrap();
+    sorrel_json(root, &["init", "--json"]);
+    sorrel_json(root, &["git", "sync", from, "--json"]);
+    record(root, "a.txt", "two\n", "second");
+
+    // A failed export and a successful one, both to another repository.
+    let other_temp = TempDir::new().expect("other temp");
+    let other = other_temp.path();
+    let to = other.to_str().unwrap();
+    git(other, &["init", "--quiet", "-b", "main"]);
+    let lock = other.join(".git/refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    sorrel_error(root, &["git", "export", to, "--branch", "main"]);
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(
+        sorrel_json(root, &["git", "sync", from, "--json"])["status"],
+        "pushed"
+    );
+    assert_eq!(
+        git_stdout(source, &["rev-parse", "main~1"]),
+        original,
+        "the mirror's own history continues"
+    );
+    sorrel_json(root, &["git", "export", to, "--branch", "main", "--json"]);
+
+    // Both repositories keep advancing from their own commits, even once the
+    // second one also holds the first one's.
+    git(other, &["fetch", "--quiet", from, "main:refs/heads/theirs"]);
+    record(root, "a.txt", "three\n", "third");
+    for mirror in [to, from, to] {
+        let status = &sorrel_json(root, &["git", "sync", mirror, "--json"])["status"];
+        assert!(status == "pushed" || status == "up-to-date", "{status}");
+    }
+    assert_eq!(git_stdout(other, &["rev-list", "--count", "main"]), "3\n");
+    assert_eq!(git_stdout(source, &["rev-list", "--count", "main"]), "3\n");
+}

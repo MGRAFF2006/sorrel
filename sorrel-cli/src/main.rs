@@ -2279,35 +2279,10 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
             .ok_or_else(|| io::Error::other("HEAD has no snapshot to export"))?
     };
 
-    let mut snapshot_to_git: std::collections::BTreeMap<ObjectId, String> =
-        std::collections::BTreeMap::new();
-    if let Some(map) = load_git_map_fields()? {
-        if let Some(obj) = map.git_to_snapshot.as_object() {
-            for (sha, snap) in obj {
-                if let Some(hex) = snap.as_str() {
-                    if let Ok(id) = parse_object_id_hex(hex) {
-                        snapshot_to_git.insert(id, sha.clone());
-                    }
-                }
-            }
-        }
-        if let Some(commits) = map.commits.as_array() {
-            for commit in commits {
-                let sha = commit.get("gitSha").and_then(Value::as_str);
-                let snap = commit.get("snapshot").and_then(Value::as_str);
-                if let (Some(sha), Some(hex)) = (sha, snap) {
-                    if let Ok(id) = parse_object_id_hex(hex) {
-                        snapshot_to_git.insert(id, sha.to_owned());
-                    }
-                }
-            }
-        }
-    }
-
     refuse_pending_merge_at_destination(&git_path)?;
     let mut options = GitExportOptions::new(&git_path, tip);
     options.branch = git_branch_or_current(&git_path, args.branch)?;
-    options.snapshot_to_git = snapshot_to_git;
+    options.known_commits = load_git_sha_map()?;
 
     let exported = to_io(git_export_recorded(
         &store,
@@ -2348,7 +2323,8 @@ fn git_export_output(args: GitExportArgs) -> io::Result<CommandOutput> {
     })
 }
 
-/// Replaces `.sorrel/git-map.json` with the commits of a finished export.
+/// Writes `.sorrel/git-map.json` for a finished export. It keeps the commits
+/// known from other repositories, whose next sync needs them.
 fn write_git_export_map(exported: &ExportResult) -> io::Result<()> {
     let commits_json: Vec<Value> = exported
         .commits
@@ -2364,9 +2340,9 @@ fn write_git_export_map(exported: &ExportResult) -> io::Result<()> {
         .collect();
 
     let git_to_snapshot: serde_json::Map<String, Value> = exported
-        .snapshot_to_git
+        .git_to_snapshot
         .iter()
-        .map(|(id, sha)| (sha.clone(), Value::String(id.to_hex())))
+        .map(|(sha, id)| (sha.clone(), Value::String(id.to_hex())))
         .collect();
 
     let map_value = json!({
@@ -2651,18 +2627,12 @@ fn git_sync_push(
     tip: ObjectId,
     sha_map: &std::collections::BTreeMap<String, ObjectId>,
 ) -> io::Result<CommandOutput> {
-    let snapshot_to_git: std::collections::BTreeMap<ObjectId, String> =
-        sha_map.iter().map(|(sha, id)| (*id, sha.clone())).collect();
     refuse_pending_merge_at_destination(git_path)?;
     let mut options = GitExportOptions::new(git_path, tip);
     options.branch = branch.to_owned();
-    options.snapshot_to_git = snapshot_to_git;
+    options.known_commits = sha_map.clone();
     let exported = to_io(git_export_recorded(store, options, false, |exported| {
-        let mut merged = sha_map.clone();
-        for (id, sha) in &exported.snapshot_to_git {
-            merged.insert(sha.clone(), *id);
-        }
-        write_git_sync_map(branch, &merged)
+        write_git_sync_map(branch, &exported.git_to_snapshot)
     }))?;
 
     let created = exported.commits.iter().filter(|c| c.created).count();

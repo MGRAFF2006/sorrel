@@ -126,7 +126,9 @@ and show as modified until you update them in Git.
 If any of these stop the export, the branch and index stay unchanged. If the
 process is killed part-way, run the export or sync again: it completes or
 discards the unfinished step and keeps your staged work. Until then Git reports
-that `index.lock` exists.
+that `index.lock` exists. A kill in the instant Git writes the branch itself can
+also leave `.git/refs/heads/<branch>.lock`, as with any Git command; if the
+retry reports it, delete that file once no Git process is running there.
 
 ### Which repository and branch
 

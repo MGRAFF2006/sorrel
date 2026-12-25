@@ -485,8 +485,11 @@ impl LockedIndex {
             "could not update {}",
             self.index.display()
         )))?;
+        // The export is complete. A record that cannot be removed now does no
+        // harm: without `index.lock`, the next export discards it.
         self.released = true;
-        self.journal.clear()
+        let _ = self.journal.clear();
+        Ok(())
     }
 
     /// Leaves the finished index and its record for the next export or sync.
@@ -510,9 +513,10 @@ fn create_with_content(path: &Path, content: &[u8]) -> io::Result<()> {
     let scratch = path.with_file_name(format!("sorrel-lock-{}", unique_suffix()));
     fs::write(&scratch, content)?;
     let linked = fs::hard_link(&scratch, path);
-    let removed = fs::remove_file(&scratch);
+    // A leftover scratch file is harmless; `path` decides the outcome.
+    let _ = fs::remove_file(&scratch);
     match linked {
-        Ok(()) => removed,
+        Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
         Err(_) => fs::File::create_new(path)?.write_all(content),
     }
