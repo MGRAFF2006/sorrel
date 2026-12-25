@@ -1312,11 +1312,12 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
         options.message = Some(args.message.clone());
         options.parents = vec![ObjectRef::new(ObjectKind::Snapshot, base_id)];
         let paths = &args.paths;
-        let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
         let mut hunks = if args.hunks.is_empty() {
             None
         } else {
-            Some(select_hunks(&preview, &repo_id, &base_id, &args.hunks)?)
+            let preview = StatusPreview::new(&store, &repo::sorrel_dir().join("tmp"))?;
+            let hunks = select_hunks(&preview, &repo_id, &base_id, &args.hunks)?;
+            Some((preview, hunks))
         };
         // A path selected as a whole includes its hunks. `./a` and `.` are such
         // paths too.
@@ -1329,7 +1330,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                 file.starts_with(path)
             })
         };
-        if let Some(hunks) = &mut hunks {
+        if let Some((_, hunks)) = &mut hunks {
             hunks.whole.retain(|file| !by_path(file));
             hunks.partial.retain(|file, _| !by_path(file));
         }
@@ -1348,7 +1349,7 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
             )?
             .id;
         }
-        if let Some(hunks) = hunks {
+        if let Some((preview, hunks)) = hunks {
             // Exactly what was compared: the files may have changed since.
             if !hunks.whole.is_empty() {
                 snapshot = to_io(sorrel_core::record_selected_paths(
@@ -1370,8 +1371,8 @@ fn change_create_output(args: ChangeCreateArgs) -> io::Result<CommandOutput> {
                 ))?
                 .id;
             }
+            preview.close()?;
         }
-        preview.close()?;
         snapshot
     };
     let diff = to_io(snapshot_diff(&store, &base_id, &new_snapshot))?;
