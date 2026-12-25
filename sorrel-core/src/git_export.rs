@@ -626,6 +626,11 @@ fn update_branch(
         Some(workdir) => Some((LockedIndex::acquire(repo)?, workdir)),
         None => None,
     };
+    let head_target = || -> GitExportResult<Option<String>> {
+        let head = repo.find_reference("HEAD")?;
+        Ok(head.symbolic_target()?.map(str::to_owned))
+    };
+    let previous_head = head_target()?;
     refuse_branch_in_use(repo, &refname)?;
     let current = branch_commit(repo, &refname)?;
     // The first commit on the branch HEAD names, or in the whole repository.
@@ -699,8 +704,13 @@ fn update_branch(
     };
 
     record()?;
-    let previous_head = repo.find_reference("HEAD")?;
-    let previous_head = previous_head.symbolic_target()?.map(str::to_owned);
+    // `git switch` waits for the index lock; `git symbolic-ref` does not.
+    if index.is_some() && head_target()? != previous_head {
+        return Err(git2::Error::from_str(
+            "the checkout switched branches during the export; run it again",
+        )
+        .into());
+    }
     let restore_head = first_commit && previous_head.as_deref() != Some(refname.as_str());
     if restore_head {
         // Naming an unborn branch changes nothing until the branch exists.
@@ -709,15 +719,6 @@ fn update_branch(
     let mut moved = false;
     let published = (|| {
         refuse_branch_in_use(repo, &refname)?;
-        // `git switch` waits for the index lock; `git symbolic-ref` does not.
-        if let Some((_, moves_with_branch)) = &index {
-            if (resolve_ref_name(repo, "HEAD")? == refname) != *moves_with_branch {
-                return Err(git2::Error::from_str(
-                    "the checkout switched branches during the export; run it again",
-                )
-                .into());
-            }
-        }
         move_branch(repo, &refname, current, oid)?;
         moved = true;
         #[cfg(test)]
@@ -1997,6 +1998,24 @@ mod tests {
         }
         git_export(&store, options).unwrap();
         assert_eq!(git_out(dest.path(), &["diff", "--cached"]), "");
+
+        // Also when the export would name the first branch.
+        let empty = TempDir::new().unwrap();
+        git(empty.path(), &["init", "--quiet", "-b", "main"]);
+        let tip = make_sorrel_history(&store);
+        let error = git_export_recorded(
+            &store,
+            GitExportOptions::new(empty.path(), tip),
+            false,
+            |_| {
+                git(empty.path(), &["symbolic-ref", "HEAD", "refs/heads/other"]);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("switched branches"), "{error}");
+        let head = git_out(empty.path(), &["symbolic-ref", "HEAD"]);
+        assert_eq!(head.trim(), "refs/heads/other");
     }
 
     #[test]
