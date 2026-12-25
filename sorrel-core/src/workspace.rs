@@ -410,6 +410,13 @@ pub fn record_copied_files(
         .iter()
         .filter_map(|path| path.strip_prefix(&lowercase).ok().map(Path::to_owned));
     let mut in_copy: BTreeSet<_> = from_workspace.collect();
+    for name in PROVIDER_CONFIGS {
+        // A link could lead to a secret, which an error would quote.
+        let path = directory.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_file()) {
+            return Err(config_error(&path, "must be a regular file"));
+        }
+    }
     // What the copy names may be meant for either place.
     for at in [&canonical, &root] {
         in_copy.extend(secret_provider_paths(directory, at, secret_registry)?);
@@ -1109,7 +1116,13 @@ fn normalize(path: &Path) -> PathBuf {
 fn parse_provider_config(file: &Path, bytes: &[u8]) -> SnapshotResult<Value> {
     if file.file_name() == Some("secretspec.toml".as_ref()) {
         let text = std::str::from_utf8(bytes).map_err(|error| config_error(file, error))?;
-        toml::from_str(text).map_err(|error| config_error(file, error))
+        toml::from_str(text).map_err(|error| {
+            // Its text would quote the line, which may hold a secret.
+            let start = error.span().map_or(0, |span| span.start);
+            let before = text.get(..start).unwrap_or_default();
+            let line = before.matches('\n').count() + 1;
+            config_error(file, format!("line {line}: {}", error.message()))
+        })
     } else {
         serde_yaml_ng::from_slice(bytes).map_err(|error| config_error(file, error))
     }

@@ -462,3 +462,25 @@ fn an_unchanged_slice_leaves_nothing_behind() {
         "move it back",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn errors_do_not_quote_what_a_link_leads_to() {
+    let dir = workspace();
+    let root = &dir.path().join("repo");
+    let context = materialized(&dir);
+    fs::write(context.join(".env"), "TOKEN = hidden value\n").unwrap();
+    std::os::unix::fs::symlink(".env", context.join("secretspec.toml")).unwrap();
+    let refused = |reason: &str| {
+        let output = sorrel(root, &RECORD);
+        assert!(!output.status.success());
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.contains(reason), "{text}");
+        assert!(!text.contains("hidden"), "{text}");
+    };
+    refused("must be a regular file");
+    // Nor what somebody has put in the file itself.
+    fs::rename(context.join(".env"), context.join("secretspec.toml")).unwrap();
+    refused("secretspec.toml");
+}

@@ -255,11 +255,16 @@ pub fn record(args: &SliceRecordArgs) -> io::Result<CommandOutput> {
     let path = directory.join(REPORT_FILE);
     // Opening a FIFO would wait for a writer.
     let regular = fs::symlink_metadata(&path).and_then(|metadata| {
-        if metadata.is_file() {
-            Ok(())
-        } else {
-            Err(invalid("not a regular file".to_owned()))
+        if !metadata.is_file() {
+            return Err(invalid("not a regular file".to_owned()));
         }
+        // Where case does not count, another spelling would be recorded.
+        for entry in fs::read_dir(&directory)? {
+            if entry?.file_name() == REPORT_FILE {
+                return Ok(());
+            }
+        }
+        Err(invalid("its name has another spelling".to_owned()))
     });
     let (found, report): (Value, Report) = regular
         .and_then(|()| fs::read(&path))

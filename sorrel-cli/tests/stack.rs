@@ -272,3 +272,18 @@ fn a_parent_that_is_no_id_counts_as_lost() {
     let error = fail(root, &["lane", "submit"]);
     assert!(error.contains("builds on lane `42`"), "{error}");
 }
+
+#[test]
+fn a_copy_of_a_lane_record_does_not_replace_it() {
+    let dir = stack();
+    let root = dir.path();
+    let head: Value =
+        serde_json::from_slice(&fs::read(root.join(".sorrel/HEAD")).unwrap()).unwrap();
+    let lanes = root.join(".sorrel/lanes");
+    let path = lanes.join(format!("{}.json", head["lane"].as_str().unwrap()));
+    let mut lane: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    lane.as_object_mut().unwrap().remove("parent");
+    fs::write(lanes.join("z-backup.json"), lane.to_string()).unwrap();
+    let error = fail(root, &["lane", "submit"]);
+    assert!(error.contains("two records"), "{error}");
+}

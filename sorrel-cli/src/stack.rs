@@ -86,7 +86,12 @@ impl Lanes {
                 },
                 head: head.parse().map_err(io::Error::other)?,
             };
-            lanes.insert(id, lane);
+            if lanes.insert(id.clone(), lane).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("lane {id} has two records in `.sorrel/lanes`; remove the one whose file is not named after it"),
+                ));
+            }
         }
         Ok(Self { store, lanes })
     }
