@@ -265,6 +265,7 @@ fn export_and_sync_leave_a_colocated_checkout_clean() {
         colocated_workspace(root);
         // No index refresh by `git status` in between: the export itself must
         // record the files, or `git diff-files` lists every one of them.
+        #[cfg(unix)]
         assert_eq!(git_stdout(root, &["diff-files"]), "", "{command}");
 
         std::fs::create_dir(root.join("dir")).unwrap();
@@ -272,6 +273,7 @@ fn export_and_sync_leave_a_colocated_checkout_clean() {
         record(root, "a.txt", "two\n", "second");
         sorrel_json(root, &["git", command, "--json"]);
 
+        #[cfg(unix)]
         assert_eq!(git_stdout(root, &["diff-files"]), "", "{command}");
         assert_eq!(tracked_status(root), Vec::<String>::new(), "{command}");
         assert_eq!(git_stdout(root, &["show", ":dir/new.txt"]), "new\n");
@@ -589,14 +591,19 @@ fn export_refuses_a_destination_workspace_with_a_pending_merge() {
     let temp = TempDir::new().expect("temp");
     let root = temp.path();
     plain_workspace(root);
-    let other = TempDir::new().expect("other");
-    git(other.path(), &["init", "--quiet"]);
-    std::fs::create_dir(other.path().join(".sorrel")).unwrap();
-    std::fs::write(other.path().join(".sorrel/MERGE_STATE"), "{}").unwrap();
+    for with_git in [true, false] {
+        let other = TempDir::new().expect("other");
+        if with_git {
+            git(other.path(), &["init", "--quiet"]);
+        }
+        std::fs::create_dir(other.path().join(".sorrel")).unwrap();
+        std::fs::write(other.path().join(".sorrel/MERGE_STATE"), "{}").unwrap();
 
-    for command in ["export", "sync"] {
-        let error = sorrel_error(root, &["git", command, other.path().to_str().unwrap()]);
-        assert!(error.contains("a merge is in progress in"), "{error}");
-        assert!(!other.path().join("a.txt").exists());
+        for command in ["export", "sync"] {
+            let error = sorrel_error(root, &["git", command, other.path().to_str().unwrap()]);
+            assert!(error.contains("a merge is in progress in"), "{error}");
+            assert!(!other.path().join("a.txt").exists());
+            assert_eq!(other.path().join(".git").exists(), with_git);
+        }
     }
 }

@@ -110,29 +110,36 @@ before exporting again.
 
 If the exported branch is checked out at the destination, its Git index moves
 with it, so `git status` does not show the export reversed as staged changes.
-Working-tree files are not changed: in a colocated checkout they already have
-the exported contents; in a separate mirror, run `git restore .` to update them.
+Working-tree files are not changed. In a colocated checkout they already have
+the exported contents; in a separate mirror they keep their previous contents
+and show as modified until you update them in Git.
 
 - Paths the export does not change keep whatever you staged. Staged content at
   a path the export changes must already equal the old or the exported version;
-  otherwise the export stops and names the paths. `git reset` unstages them and
-  keeps the files.
+  otherwise the export stops and names the paths.
 - The export holds Git's `index.lock` while it works. It stops if the lock
   already exists, during a merge, rebase or similar operation in that checkout,
   and in a sparse checkout.
 - It also stops if another worktree has the branch checked out or is rebasing
   or bisecting it, as Git's own branch commands do.
 
-If any of these stop the export, the branch, index and mapping stay unchanged.
-The mapping is written just before the branch moves, so an export interrupted
-after that point is completed by running it again. If the process is killed
-between moving the branch and replacing the index, `index.lock` remains, as
-with an interrupted `git commit`: remove it and run `git reset`.
+If any of these stop the export, the branch and index stay unchanged. If the
+process is killed part-way, run the export or sync again: it completes or
+discards the unfinished step and keeps your staged work. Until then Git reports
+that `index.lock` exists.
+
+### Which repository and branch
 
 The destination is always the repository at the given path. Parent directories
-and `GIT_DIR`-style environment variables are ignored. A detached `HEAD` has no
-default branch; pass `--branch`. Exporting into another Sorrel workspace is
-refused while that workspace has a pending merge.
+and `GIT_DIR`-style environment variables are ignored, and a Git directory
+whose checkout is elsewhere, or with damaged metadata, is refused.
+
+Without `--branch`, export and sync use the branch checked out there. For a
+bare repository that is the branch its `HEAD` names, and for a path without a
+repository it is `main`. A detached `HEAD` has no default; pass `--branch`.
+
+Exporting into another Sorrel workspace is refused while that workspace has a
+pending merge.
 
 ## Colocated sync
 

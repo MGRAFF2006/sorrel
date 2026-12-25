@@ -76,6 +76,9 @@ pub struct GitImportOptions {
     /// commits. Root commits among the new ones still base on the empty
     /// snapshot.
     pub known_commits: BTreeMap<String, ObjectId>,
+    /// Require the repository to be at `git_path` itself instead of also
+    /// searching parent directories.
+    pub exact_path: bool,
 }
 
 impl GitImportOptions {
@@ -88,6 +91,7 @@ impl GitImportOptions {
             limit: None,
             repo_id: repo_id.into(),
             known_commits: BTreeMap::new(),
+            exact_path: false,
         }
     }
 }
@@ -129,7 +133,7 @@ pub fn git_import(
     store: &impl ObjectStore,
     options: GitImportOptions,
 ) -> GitImportResult<ImportResult> {
-    let repo = open_repository(&options.git_path)?;
+    let repo = open_repository(&options)?;
     let (tip_sha, mut oids) = select_commits(store, &repo, &options)?;
 
     let empty_tree = write_tree(store, Vec::new())?;
@@ -224,7 +228,7 @@ pub fn git_import(
 /// This runs the same checks [`git_import`] runs before it writes objects, so
 /// a caller can refuse an import before creating any workspace state.
 pub fn validate_git_import(options: &GitImportOptions) -> GitImportResult<()> {
-    let repo = open_repository(&options.git_path)?;
+    let repo = open_repository(options)?;
     select_commits(&HashOnlyStore::default(), &repo, options)?;
     Ok(())
 }
@@ -383,8 +387,12 @@ fn validate_import_tree(
     Ok(())
 }
 
-fn open_repository(path: &Path) -> GitImportResult<git2::Repository> {
-    Ok(git2::Repository::discover(path)?)
+fn open_repository(options: &GitImportOptions) -> GitImportResult<git2::Repository> {
+    Ok(if options.exact_path {
+        git2::Repository::open(&options.git_path)?
+    } else {
+        git2::Repository::discover(&options.git_path)?
+    })
 }
 
 fn resolve_commit<'a>(

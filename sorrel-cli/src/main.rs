@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sorrel_core::merge3::{merge3, MergeOutcome};
 use sorrel_core::{
     create_change, create_lane, create_stack, git_branch_tip, git_checkout_root,
-    git_current_branch, git_export_recorded, git_import, is_descendant,
+    git_current_branch, git_export_recorded, git_import, git_recover_export, is_descendant,
     materialize_workspace_snapshot_with_registry, merge_base, merge_snapshots_with_worktree,
     parse_object_id_hex, read_conflict, read_merge_result, read_snapshot, read_snapshot_files,
     read_stack, read_tree, restore_snapshot_to_directory, snapshot_diff, validate_snapshot_restore,
@@ -2389,14 +2389,15 @@ fn git_branch_or_current(git_path: &Path, branch: Option<String>) -> io::Result<
 /// Refuses to export into another Sorrel workspace that has a pending merge:
 /// a first Git checkout there writes files a resolution may have deleted.
 fn refuse_pending_merge_at_destination(git_path: &Path) -> io::Result<()> {
-    let Some(root) = to_io(git_checkout_root(git_path))? else {
-        return Ok(());
-    };
-    if repo::merge_in_progress_at(&root) {
-        return Err(io::Error::other(format!(
-            "a merge is in progress in {}; finish it there with `sorrel merge --continue` or `sorrel merge --abort` before exporting to it",
-            root.display()
-        )));
+    // The path itself too: Git may not be initialized there yet.
+    let checkout = to_io(git_checkout_root(git_path))?;
+    for root in std::iter::once(git_path).chain(checkout.as_deref()) {
+        if repo::merge_in_progress_at(root) {
+            return Err(io::Error::other(format!(
+                "a merge is in progress in {}; finish it there with `sorrel merge --continue` or `sorrel merge --abort` before exporting to it",
+                root.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -2422,6 +2423,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
     } = open_repo()?;
     refuse_during_pending_merge("syncing with Git")?;
     let branch = git_branch_or_current(&git_path, args.branch)?;
+    to_io(git_recover_export(&git_path))?;
     let git_tip = to_io(git_branch_tip(&git_path, &branch))?;
     repo::ensure_heads_migrated()?;
     let head_id = head_snapshot_id(&head)?;
@@ -2436,7 +2438,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
         (None, Some(tip)) => git_sync_push(&store, &repo_id, &git_path, &branch, tip, &sha_map),
         // Git has history, Sorrel HEAD is unborn → pull everything.
         (Some(tip_sha), None) => {
-            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, tip_sha, &sha_map)?;
             write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             git_sync_finish_pull(
                 &store,
@@ -2524,7 +2526,7 @@ fn git_sync_output(args: GitSyncArgs) -> io::Result<CommandOutput> {
             }
 
             // The Git tip is unmapped → Git gained new commits; import them.
-            let imported = git_sync_import(&store, &repo_id, &git_path, &branch, &sha_map)?;
+            let imported = git_sync_import(&store, &repo_id, &git_path, tip_sha, &sha_map)?;
             write_git_sync_map(&branch, &imported.git_to_snapshot)?;
             let theirs = imported.head_snapshot;
             if to_io(is_descendant(&store, head_snapshot, theirs))?
@@ -2581,11 +2583,13 @@ fn git_sync_import(
     store: &FileObjectStore,
     repo_id: &str,
     git_path: &Path,
-    branch: &str,
+    tip: &str,
     sha_map: &std::collections::BTreeMap<String, ObjectId>,
 ) -> io::Result<ImportResult> {
     let mut options = GitImportOptions::new(git_path, repo_id.to_owned());
-    options.git_ref = format!("refs/heads/{branch}");
+    // The commit that was compared, from the same repository.
+    options.git_ref = tip.to_owned();
+    options.exact_path = true;
     options.known_commits = sha_map.clone();
     let imported = to_io(git_import(store, options))?;
     for commit in &imported.commits {

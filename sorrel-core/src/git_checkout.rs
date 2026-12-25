@@ -15,7 +15,8 @@
 use crate::git_export::{GitExportError, GitExportResult};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fs,
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -52,7 +53,8 @@ pub(crate) fn resolve_ref_name(repo: &git2::Repository, name: &str) -> GitExport
 /// has an operation in progress that will write `refname` when it ends. These
 /// are the conditions under which Git itself refuses to move a branch
 /// (`git fetch`, `git branch --force`); that worktree's index cannot be
-/// updated from here.
+/// updated from here. The caller checks again after the move, because only the
+/// destination's own checkout is locked.
 pub(crate) fn refuse_branch_in_use(repo: &git2::Repository, refname: &str) -> GitExportResult<()> {
     let canonical =
         |path: &Path| fs::canonicalize(path).map_err(io_error(path.display().to_string()));
@@ -124,28 +126,163 @@ pub(crate) fn refuse_branch_in_use(repo: &git2::Repository, refname: &str) -> Gi
 }
 
 /// The locked index of one checkout. Dropping it before
-/// [`publish`](Self::publish) releases the lock and leaves the index alone.
+/// [`publish`](Self::publish) succeeds releases the lock and leaves the index
+/// alone.
 pub(crate) struct LockedIndex {
     index: PathBuf,
     lock: PathBuf,
+    /// Held under an OS file lock while an export runs; see [`ExportJournal`].
+    journal: ExportJournal,
+    pending: Pending,
     published: bool,
+}
+
+/// `sorrel-export` in a checkout's Git directory: empty, or what an unfinished
+/// export has in `index.lock` and which branch move that belongs to.
+///
+/// If the process is killed, the next export or sync finds the record, sees
+/// from the branch whether the move happened, and either puts the finished
+/// index in place or discards it. The OS releases the file lock when the
+/// process ends, so a running export is never mistaken for an interrupted one.
+struct ExportJournal {
+    path: PathBuf,
+    file: fs::File,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct Pending {
+    /// Unique text `index.lock` holds until the finished index replaces it.
+    placeholder: String,
+    /// Set once the finished index is known.
+    finished: Option<PendingMove>,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct PendingMove {
+    refname: String,
+    /// Commit the branch moves to.
+    target: String,
+    /// Content id of the finished index.
+    index: String,
+}
+
+impl ExportJournal {
+    const NAME: &'static str = "sorrel-export";
+
+    fn open(git_dir: &Path) -> GitExportResult<Self> {
+        let path = git_dir.join(Self::NAME);
+        let describe = || format!("could not lock {}", path.display());
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io_error(describe()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { path, file }),
+            Err(fs::TryLockError::WouldBlock) => Err(io_error(describe())(io::Error::other(
+                "another Sorrel export is using this checkout",
+            ))),
+            Err(fs::TryLockError::Error(error)) => Err(io_error(describe())(error)),
+        }
+    }
+
+    fn write(&mut self, pending: Option<&Pending>) -> GitExportResult<()> {
+        let result = (|| {
+            self.file.rewind()?;
+            self.file.set_len(0)?;
+            if let Some(pending) = pending {
+                self.file.write_all(&serde_json::to_vec(pending)?)?;
+            }
+            self.file.sync_all()
+        })();
+        result.map_err(io_error(self.path.display().to_string()))
+    }
+
+    fn read(&mut self) -> GitExportResult<Option<Pending>> {
+        let mut bytes = Vec::new();
+        self.file
+            .rewind()
+            .and_then(|()| self.file.read_to_end(&mut bytes))
+            .map_err(io_error(self.path.display().to_string()))?;
+        // An unreadable record was never completed, so nothing had moved yet.
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+}
+
+fn content_id(path: &Path) -> io::Result<String> {
+    Ok(crate::ObjectId::for_bytes(&fs::read(path)?).to_hex())
+}
+
+/// Finishes or discards an export that was killed while it moved a branch
+/// checked out in `repo`. Does nothing for a bare repository.
+pub(crate) fn recover_export(repo: &git2::Repository) -> GitExportResult<()> {
+    if repo.workdir().is_none() || !repo.path().join(ExportJournal::NAME).exists() {
+        return Ok(());
+    }
+    recover_locked(repo, &mut ExportJournal::open(repo.path())?)
+}
+
+fn recover_locked(repo: &git2::Repository, journal: &mut ExportJournal) -> GitExportResult<()> {
+    let Some(pending) = journal.read()? else {
+        return Ok(());
+    };
+    let index = repo.path().join("index");
+    let lock = repo.path().join("index.lock");
+    // A different or missing `index.lock` means the user already dealt with
+    // the interruption; the index is theirs.
+    let held = content_id(&lock).ok();
+    let is_held = |id: String| held.as_ref() == Some(&id);
+    let recovered = match pending.finished {
+        Some(finished) if is_held(finished.index.clone()) => {
+            let moved = repo.find_reference(&finished.refname).is_ok_and(|branch| {
+                branch.target().map(|id| id.to_string()) == Some(finished.target)
+            });
+            if moved && resolve_ref_name(repo, "HEAD")? == finished.refname {
+                fs::rename(&lock, &index)
+            } else {
+                fs::remove_file(&lock)
+            }
+        }
+        _ if is_held(crate::ObjectId::for_bytes(pending.placeholder.as_bytes()).to_hex()) => {
+            fs::remove_file(&lock)
+        }
+        _ => Ok(()),
+    };
+    recovered.map_err(io_error(format!("could not recover {}", index.display())))?;
+    journal.write(None)
 }
 
 impl LockedIndex {
     /// Takes `index.lock` the way Git does, refusing when it already exists.
     pub(crate) fn acquire(repo: &git2::Repository) -> GitExportResult<Self> {
+        let mut journal = ExportJournal::open(repo.path())?;
+        recover_locked(repo, &mut journal)?;
         let index = repo.path().join("index");
         let lock = repo.path().join("index.lock");
+        let pending = Pending {
+            placeholder: format!("sorrel export {}", unique_suffix()),
+            finished: None,
+        };
+        journal.write(Some(&pending))?;
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&lock)
         {
-            Ok(_) => Ok(Self {
-                index,
-                lock,
-                published: false,
-            }),
+            Ok(mut file) => {
+                let locked = Self {
+                    index,
+                    lock,
+                    journal,
+                    pending,
+                    published: false,
+                };
+                file.write_all(locked.pending.placeholder.as_bytes())
+                    .map_err(io_error(locked.lock.display().to_string()))?;
+                Ok(locked)
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Err(GitExportError::IndexLocked { lock })
             }
@@ -160,10 +297,6 @@ impl LockedIndex {
         Ok(git2::Index::open(&self.index)?.len())
     }
 
-    fn scratch(&self) -> PathBuf {
-        self.index.with_file_name("index.sorrel")
-    }
-
     /// Writes the index that belongs to `new` into the lock file, starting
     /// from an index that belongs to `old`.
     ///
@@ -172,11 +305,13 @@ impl LockedIndex {
     /// if it already equals one of the two sides; otherwise there is no result
     /// that keeps it, and the export is refused.
     pub(crate) fn stage(
-        &self,
+        &mut self,
         repo: &git2::Repository,
+        refname: &str,
+        target: git2::Oid,
         old: Option<&git2::Tree<'_>>,
-        new: &git2::Tree<'_>,
     ) -> GitExportResult<()> {
+        let new = &repo.find_commit(target)?.tree()?;
         let unsupported = |detail: &str| GitExportError::UnsupportedIndex {
             index: self.index.clone(),
             detail: detail.to_owned(),
@@ -188,17 +323,10 @@ impl LockedIndex {
             Err(error) => return Err(error.into()),
         }
 
-        // `index.lock` is held, so anything at these names is left over from an
-        // export that was killed. libgit2 locks the scratch file itself.
-        let scratch = self.scratch();
-        for stale in [&scratch, &scratch.with_extension("sorrel.lock")] {
-            match fs::remove_file(stale) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(io_error(stale.display().to_string())(error))
-                }
-                _ => {}
-            }
-        }
+        // A directory of our own next to the index: no name in it can belong
+        // to anyone else, and the finished file can be renamed into place.
+        let scratch_dir = ScratchDir::create(&self.index)?;
+        let scratch = scratch_dir.0.join("index");
         let mut written = None;
         match fs::copy(&self.index, &scratch) {
             Ok(_) => written = fs::metadata(&self.index).and_then(|m| m.modified()).ok(),
@@ -320,12 +448,22 @@ impl LockedIndex {
             }
         }
         index.write()?;
-        fs::rename(&scratch, &self.lock)
-            .map_err(io_error(format!("could not write {}", self.lock.display())))
+        let write_error = || format!("could not write {}", self.lock.display());
+        let index = content_id(&scratch).map_err(io_error(write_error()))?;
+        self.pending.finished = Some(PendingMove {
+            refname: refname.to_owned(),
+            target: target.to_string(),
+            index,
+        });
+        // Recorded first: until the rename, `index.lock` still holds the
+        // placeholder, which recovery also recognizes.
+        self.journal.write(Some(&self.pending))?;
+        fs::rename(&scratch, &self.lock).map_err(io_error(write_error()))
     }
 
-    /// Makes the staged index current and releases the lock.
-    pub(crate) fn publish(mut self) -> GitExportResult<()> {
+    /// Makes the staged index current and releases the lock. On failure the
+    /// lock is still held.
+    pub(crate) fn publish(&mut self) -> GitExportResult<()> {
         fs::rename(&self.lock, &self.index).map_err(io_error(format!(
             "could not update {}",
             self.index.display()
@@ -338,9 +476,36 @@ impl LockedIndex {
 impl Drop for LockedIndex {
     fn drop(&mut self) {
         if !self.published {
-            let _ = fs::remove_file(self.scratch());
             let _ = fs::remove_file(&self.lock);
         }
+        // A record left behind here names an index that is no longer in
+        // `index.lock`, so recovery ignores it.
+        let _ = self.journal.write(None);
+    }
+}
+
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("{}-{nanos}", std::process::id())
+}
+
+/// A uniquely named directory beside the index, removed when dropped.
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn create(index: &Path) -> GitExportResult<Self> {
+        let path = index.with_file_name(format!("sorrel-index-{}", unique_suffix()));
+        // `create_dir` refuses an existing name.
+        fs::create_dir(&path).map_err(io_error(path.display().to_string()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
