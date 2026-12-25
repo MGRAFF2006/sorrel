@@ -145,6 +145,11 @@ demo away from the addresses used below. Continue only if that reports both
 containers healthy. If ports 3000 or 5180 are already taken, startup fails;
 stop here rather than pushing to whatever is listening.
 
+Use a disposable repository. The alpha CLI moves remote `HEAD` to the proposed
+snapshot before opening the review, so another checkout can pull unreviewed
+work. The [current source CLI](sorrel-cli/SYNC.md) leaves remote refs unchanged
+on submission.
+
 ```sh
 # Back in sorrel-demo: push, then submit a lane as a review proposal
 cd ../sorrel-demo &&

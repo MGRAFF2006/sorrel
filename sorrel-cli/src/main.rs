@@ -347,7 +347,7 @@ enum LaneCommand {
     List,
     /// Switch the active lane and restore its head snapshot.
     Switch(LaneSwitchArgs),
-    /// Submit the active lane tip to Hub as a collaboration proposal.
+    /// Submit the active lane tip for review without changing remote refs.
     Submit(LaneSubmitArgs),
 }
 
@@ -386,11 +386,11 @@ struct LaneSubmitArgs {
     #[arg(long, default_value = "lane_main")]
     target_lane: String,
 
-    /// Push the active lane tip to the remote before submitting.
+    /// Upload the recorded snapshots for review without publishing remote refs.
     #[arg(long, default_value_t = true)]
     push: bool,
 
-    /// Skip pushing even if the remote is configured.
+    /// Skip uploading snapshots already available on the Hub.
     #[arg(long)]
     no_push: bool,
 }
@@ -2013,8 +2013,9 @@ fn lane_submit_output(args: LaneSubmitArgs) -> io::Result<CommandOutput> {
     let do_push = args.push && !args.no_push;
     let mut uploaded = 0usize;
     if do_push {
-        let push_result = sync::push(&store, &remote, &remote_name, "HEAD", &snapshot_id, None)?;
-        uploaded = push_result.uploaded;
+        // HEAD is only a baseline for transfer. Review must never publish a ref.
+        let client = sync::SyncClient::new(&remote)?;
+        uploaded = sync::upload_snapshot_delta(&client, &store, "HEAD", &snapshot_id)?;
         if let Some(target_hex) = target_snapshot.as_deref() {
             let target_id = target_hex.parse::<ObjectId>().map_err(|error| {
                 io::Error::other(format!("invalid target lane snapshot id: {error}"))

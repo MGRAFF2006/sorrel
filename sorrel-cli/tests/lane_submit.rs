@@ -213,7 +213,7 @@ fn lane_submit_title_ignores_record_with_mismatched_id() {
 
 /// Initializes a repository with one change on `lane_main` and adds `hub` as
 /// its `origin` remote.
-fn init_with_remote(path: &Path, hub_url: &str) {
+fn init_with_remote(path: &Path, hub_url: &str) -> String {
     sorrel(path, false).arg("init").assert().success();
     std::fs::write(path.join("README.md"), b"main\n").unwrap();
     sorrel(path, false)
@@ -233,6 +233,69 @@ fn init_with_remote(path: &Path, hub_url: &str) {
         .args(["remote", "add", "origin", hub_url, "--repo-id", repo_id])
         .assert()
         .success();
+    repo_id.to_owned()
+}
+
+#[test]
+fn default_pull_stays_on_published_snapshot_until_merged_work_is_pushed() {
+    let hub = LiveHub::start(false);
+    let author = TempDir::new().unwrap();
+    let reader = TempDir::new().unwrap();
+    let repo_id = init_with_remote(author.path(), hub.url());
+    let run = |path: &Path, args: &[&str]| -> Value {
+        let output = sorrel(path, false)
+            .args(args)
+            .arg("--json")
+            .assert()
+            .success();
+        serde_json::from_slice(&output.get_output().stdout).unwrap()
+    };
+    let published = run(author.path(), &["push", "origin"]);
+    run(reader.path(), &["init"]);
+    run(
+        reader.path(),
+        &["remote", "add", "origin", hub.url(), "--repo-id", &repo_id],
+    );
+    let pull = || run(reader.path(), &["pull", "origin"])["snapshot"].clone();
+    let readme = || std::fs::read_to_string(reader.path().join("README.md")).unwrap();
+    assert_eq!(pull(), published["snapshot"]);
+    assert_eq!(readme(), "main\n");
+
+    let feature = run(author.path(), &["lane", "create", "--name", "feature"]);
+    let lane = feature["object"]["id"].as_str().unwrap();
+    run(author.path(), &["lane", "switch", lane]);
+    std::fs::write(author.path().join("README.md"), "feature\n").unwrap();
+    run(author.path(), &["change", "create", "-m", "edit README"]);
+
+    // A rejection after object upload must not publish the proposed tip either.
+    let rejected = sorrel(author.path(), false)
+        .args(["lane", "submit", "--project-id", "missing_project"])
+        .assert()
+        .failure();
+    let error = String::from_utf8_lossy(&rejected.get_output().stderr);
+    assert!(
+        error.contains("/collaboration/lane-submit: hub HTTP 404"),
+        "{error}"
+    );
+    assert_eq!(pull(), published["snapshot"]);
+    assert_eq!(readme(), "main\n");
+
+    let submit = submit_json(author.path());
+    assert_eq!(submit["proposal"]["status"], "open");
+    assert_eq!(
+        submit["proposal"]["targetSnapshot"],
+        published["snapshot"]["id"]
+    );
+    assert_ne!(submit["snapshot"], published["snapshot"]);
+    assert_eq!(pull(), published["snapshot"]);
+    assert_eq!(readme(), "main\n");
+
+    run(author.path(), &["lane", "switch", "lane_main"]);
+    run(author.path(), &["merge", lane]);
+    assert_eq!(pull(), published["snapshot"]);
+    let merged = run(author.path(), &["push", "origin"]);
+    assert_eq!(pull(), merged["snapshot"]);
+    assert_eq!(readme(), "feature\n");
 }
 
 /// Runs `lane submit --json`, asserting success, and returns its output.
@@ -382,13 +445,10 @@ fn run_lane_submit(authenticated: bool) {
         .into_json()
         .unwrap();
     let refs = refs["refs"].as_array().unwrap();
-    assert_eq!(
-        refs.len(),
-        1,
-        "uploading the target must not publish another ref"
+    assert!(
+        refs.is_empty(),
+        "submitting to a fresh Hub must not create refs"
     );
-    assert_eq!(refs[0]["name"], "HEAD");
-    assert_eq!(refs[0]["snapshot"], submit["proposal"]["sourceSnapshot"]);
 
     let again: Value = serde_json::from_slice(
         &sorrel(path, authenticated)
@@ -399,5 +459,7 @@ fn run_lane_submit(authenticated: bool) {
     )
     .unwrap();
     assert_eq!(again["status"], "reused");
+    assert_eq!(again["pushed"], false);
+    assert_eq!(again["uploaded"], 0);
     assert_eq!(again["proposal"]["id"], submit["proposal"]["id"]);
 }
