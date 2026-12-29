@@ -4,6 +4,7 @@
 | --- | --- |
 | [STATUS.md](STATUS.md) | What works and what is still missing |
 | [GETTING_STARTED.md](GETTING_STARTED.md) | Clone, run CLI, Hub, and compose |
+| [DEMO.md](DEMO.md) | Hub review, undo and lane directories step by step |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Current system boundaries, data flow, and trust model |
 | [DEVELOPMENT.md](DEVELOPMENT.md) | Complete human/AI contributor and debugging guide |
 | [AGENT_WORKSPACE.md](AGENT_WORKSPACE.md) | Compact AI-agent quick reference |
