@@ -139,7 +139,7 @@ After checks pass on `main`:
    omits internal-only PRs; unrecognized title formats fall back to `Changed`.
 3. Update `release/manifest.json` and all package versions together. Leave the
    install commands, download links and "latest release" statements (README,
-   GETTING_STARTED, STATUS, landing page) at the previous release for now: they are
+   DEMO, GETTING_STARTED, STATUS, landing page) at the previous release for now: they are
    public as soon as they are on `main`, and the new files do not exist yet.
 4. Confirm the release note extraction:
 
