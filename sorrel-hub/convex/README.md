@@ -69,6 +69,6 @@ mirror insert, status update, and removal. It writes a synthetic proposal and
 expects an initially empty deployment; use no persistent or production backend.
 The script accepts only a `127.0.0.1` backend. The protocol follows Convex's
 [internal functions](https://docs.convex.dev/functions/internal-functions) and
-[admin HTTP client](https://github.com/get-convex/convex-js/blob/main/src/browser/http_client.ts)
+[admin HTTP client](https://github.com/convex/convex-js/blob/main/src/browser/http_client.ts)
 behavior; self-host setup follows the
-[official guide](https://github.com/get-convex/convex-backend/tree/main/self-hosted).
+[official guide](https://github.com/convex/convex-backend/tree/main/self-hosted).

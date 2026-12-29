@@ -10,7 +10,7 @@ services:
 
   # Change this to :${REV} if you want to pin to a specific version
   convex-backend:
-    image: ghcr.io/get-convex/convex-backend:latest
+    image: ghcr.io/convex/convex-backend:latest
     stop_grace_period: 10s
     stop_signal: SIGINT
     profiles: ["convex"]
@@ -31,7 +31,7 @@ services:
       start_period: 10s
 
   convex-dashboard:
-    image: ghcr.io/get-convex/convex-dashboard:latest
+    image: ghcr.io/convex/convex-dashboard:latest
     stop_grace_period: 10s
     stop_signal: SIGINT
     profiles: ["convex"]
